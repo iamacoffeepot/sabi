@@ -1,7 +1,25 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/wasm-rustc-digest",
+    "crates/wasm-rustc-contracts",
+    "crates/wasm-rustc-program",
+    "crates/wasm-rustc-store",
+    "crates/wasm-rustc-wasi",
+    "crates/wasm-rustc-run",
+    "crates/wasm-rustc-pipe",
+    "crates/wasm-rustc-diff",
     "xtask",
+]
+default-members = [
+    "crates/wasm-rustc-digest",
+    "crates/wasm-rustc-contracts",
+    "crates/wasm-rustc-program",
+    "crates/wasm-rustc-store",
+    "crates/wasm-rustc-wasi",
+    "crates/wasm-rustc-run",
+    "crates/wasm-rustc-pipe",
+    "crates/wasm-rustc-diff",
 ]
 
 [workspace.package]
@@ -10,8 +28,24 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+wasm-rustc-digest = { path = "crates/wasm-rustc-digest" }
+wasm-rustc-contracts = { path = "crates/wasm-rustc-contracts" }
+wasm-rustc-store = { path = "crates/wasm-rustc-store" }
+wasm-rustc-wasi = { path = "crates/wasm-rustc-wasi" }
+wasm-rustc-run = { path = "crates/wasm-rustc-run" }
+
 [profile.dev]
 debug = "line-tables-only"
+
+# Keep Wasmtime/Cranelift and BLAKE3 hashing fast in dev and test profiles.
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.wasm-rustc-digest]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

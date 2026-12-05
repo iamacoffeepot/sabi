@@ -1,0 +1,10 @@
+[package]
+name = "wasm-rustc-digest"
+description = "BLAKE3 digests of artifacts, with no dependencies, for hosts and programs alike."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
