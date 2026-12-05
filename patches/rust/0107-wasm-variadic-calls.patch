@@ -1,0 +1,76 @@
+# 0107-wasm-variadic-calls: branch rp/wasm-variadic-calls of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: on a WASM target a call of a C variadic function passes its variadic arguments in a buffer
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+index 7f46b19f7..7e47f9ea2 100644
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -43,11 +43,20 @@ fn clif_sig_from_fn_abi<'tcx>(
+ ) -> Signature {
+     let call_conv = conv_to_call_conv(tcx.sess, fn_abi.conv, default_call_conv);
+ 
+-    let inputs = fn_abi.args.iter().flat_map(|arg_abi| arg_abi.get_abi_param(tcx).into_iter());
++    // The C ABI of a WASM target passes variadic arguments in a buffer the caller makes, whose
++    // address is one last parameter: a variadic function's signature is its fixed parameters and
++    // that pointer, at its declaration and at every call (`adjust_call_for_c_variadic`).
++    let variadic_buffer = fn_abi.c_variadic && tcx.sess.target.is_like_wasm;
++    let fixed_args =
++        if variadic_buffer { &fn_abi.args[..fn_abi.fixed_count as usize] } else { &fn_abi.args[..] };
++    let inputs = fixed_args.iter().flat_map(|arg_abi| arg_abi.get_abi_param(tcx).into_iter());
+ 
+     let (return_ptr, returns) = fn_abi.ret.get_abi_return(tcx);
+     // Sometimes the first param is a pointer to the place where the return value needs to be stored.
+-    let params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
++    let mut params: Vec<_> = return_ptr.into_iter().chain(inputs).collect();
++    if variadic_buffer {
++        params.push(AbiParam::new(pointer_ty(tcx)));
++    }
+ 
+     Signature { params, returns, call_conv }
+ }
+@@ -653,6 +662,45 @@ fn adjust_call_for_c_variadic<'tcx>(
+                 format!("Variadic call for non-C abi {:?}", fn_abi.conv),
+             );
+         }
++        if fx.tcx.sess.target.is_like_wasm {
++            // The signature already ends in the buffer's address (`clif_sig_from_fn_abi`). Store
++            // the variadic arguments in a buffer on this frame, each at its own alignment, and
++            // pass its address; zero when there are none. This is the layout LLVM's
++            // `WebAssemblyTargetLowering::LowerCall` writes and `va_arg` in C reads.
++            let has_return_arg = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
++            let fixed_value_count = usize::from(has_return_arg)
++                + fn_abi.args[..fn_abi.fixed_count as usize]
++                    .iter()
++                    .map(|arg_abi| arg_abi.get_abi_param(fx.tcx).len())
++                    .sum::<usize>();
++            let variadic_values = call_args.split_off(fixed_value_count);
++
++            let mut size = 0u32;
++            let mut offsets = Vec::with_capacity(variadic_values.len());
++            for &value in &variadic_values {
++                let value_size = fx.bcx.func.dfg.value_type(value).bytes();
++                size = size.next_multiple_of(value_size);
++                offsets.push(size);
++                size += value_size;
++            }
++
++            let buffer = if size == 0 {
++                fx.bcx.ins().iconst(fx.pointer_type, 0)
++            } else {
++                let buffer = fx.create_stack_slot(size.next_multiple_of(16), 16);
++                for (&value, &offset) in variadic_values.iter().zip(&offsets) {
++                    buffer.offset_i64(fx, i64::from(offset)).store(
++                        fx,
++                        value,
++                        MemFlagsData::trusted(),
++                    );
++                }
++                buffer.get_addr(fx)
++            };
++            call_args.push(buffer);
++            return;
++        }
++
+         let sig_ref = match target {
+             CallTarget::Direct(func_ref) => fx.bcx.func.dfg.ext_funcs[func_ref].signature,
+             CallTarget::Indirect(sig_ref, _) => sig_ref,

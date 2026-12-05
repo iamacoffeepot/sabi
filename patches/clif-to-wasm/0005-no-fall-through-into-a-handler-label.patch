@@ -1,0 +1,43 @@
+diff --git a/src/structure.rs b/src/structure.rs
+index a29f64a..6abca62 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -59,6 +59,9 @@ enum Task {
+         call: BlockCall,
+         payload: bool,
+     },
++    /// Say that the code before the `end` of a handler's label never falls
++    /// through it.
++    Unreachable,
+ }
+ 
+ struct Structurer<'ctx> {
+@@ -134,6 +137,7 @@ impl Structurer<'_> {
+                     self.branch(src, call)?;
+                 }
+                 Task::Else => self.e.ins(I::Else),
++                Task::Unreachable => self.e.ins(I::Unreachable),
+                 Task::End => {
+                     self.labels.pop();
+                     self.e.ins(I::End);
+@@ -505,7 +509,11 @@ impl Structurer<'_> {
+         self.try_payload[b] = payload_locals;
+         self.try_sp[b] = saved_sp;
+ 
+-        // After the i-th `end` comes the edge of the i-th entry.
++        // After the i-th `end` comes the edge of the i-th entry. The code
++        // before that `end` (the normal edge, or the entry before) never
++        // falls through it, but it may end in an `if` both of whose arms
++        // leave, after which validation counts the code as reachable and
++        // wants the label's payload on the stack.
+         for &(tag, call) in entries.iter().rev() {
+             self.tasks.push(Task::Catch {
+                 src: b,
+@@ -513,6 +521,7 @@ impl Structurer<'_> {
+                 payload: tag.is_some(),
+             });
+             self.tasks.push(Task::End);
++            self.tasks.push(Task::Unreachable);
+         }
+         self.tasks.push(Task::Branch {
+             src: b,

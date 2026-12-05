@@ -1,0 +1,135 @@
+# 0001-hash-as-a-64-bit-host: branch rp/hash-as-a-64-bit-host of the local repository of the published crate source.
+# Its commits, oldest first:
+#   the hasher computes on every host what it computes on a 64-bit one
+diff --git a/src/lib.rs b/src/lib.rs
+index 03117c9..3da3b5b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,7 +57,7 @@ pub use seeded_state::{FxHashMapSeed, FxHashSetSeed};
+ /// bit rotation as a finishing step designed by Orson Peters.
+ #[derive(Clone)]
+ pub struct FxHasher {
+-    hash: usize,
++    hash: u64,
+ }
+ 
+ // One might view a polynomial hash
+@@ -69,15 +69,15 @@ pub struct FxHasher {
+ // constant that was found to be good for a MCG in:
+ //     "Computationally Easy, Spectrally Good Multipliers for Congruential
+ //     Pseudorandom Number Generators" by Guy Steele and Sebastiano Vigna.
+-#[cfg(target_pointer_width = "64")]
+-const K: usize = 0xf1357aea2e62a9c5;
+-#[cfg(target_pointer_width = "32")]
+-const K: usize = 0x93d765dd;
++#[cfg(all())]
++const K: u64 = 0xf1357aea2e62a9c5;
++#[cfg(any())]
++const K: u64 = 0x93d765dd;
+ 
+ impl FxHasher {
+     /// Creates a `fx` hasher with a given seed.
+     pub const fn with_seed(seed: usize) -> FxHasher {
+-        FxHasher { hash: seed }
++        FxHasher { hash: seed as u64 }
+     }
+ 
+     /// Creates a default `fx` hasher.
+@@ -95,7 +95,7 @@ impl Default for FxHasher {
+ 
+ impl FxHasher {
+     #[inline]
+-    fn add_to_hash(&mut self, i: usize) {
++    fn add_to_hash(&mut self, i: u64) {
+         self.hash = self.hash.wrapping_add(i).wrapping_mul(K);
+     }
+ }
+@@ -109,39 +109,45 @@ impl Hasher for FxHasher {
+ 
+     #[inline]
+     fn write_u8(&mut self, i: u8) {
+-        self.add_to_hash(i as usize);
++        self.add_to_hash(i as u64);
+     }
+ 
+     #[inline]
+     fn write_u16(&mut self, i: u16) {
+-        self.add_to_hash(i as usize);
++        self.add_to_hash(i as u64);
+     }
+ 
+     #[inline]
+     fn write_u32(&mut self, i: u32) {
+-        self.add_to_hash(i as usize);
++        self.add_to_hash(i as u64);
+     }
+ 
+     #[inline]
+     fn write_u64(&mut self, i: u64) {
+-        self.add_to_hash(i as usize);
+-        #[cfg(target_pointer_width = "32")]
+-        self.add_to_hash((i >> 32) as usize);
++        self.add_to_hash(i as u64);
++        #[cfg(any())]
++        self.add_to_hash((i >> 32) as u64);
+     }
+ 
+     #[inline]
+     fn write_u128(&mut self, i: u128) {
+-        self.add_to_hash(i as usize);
+-        #[cfg(target_pointer_width = "32")]
+-        self.add_to_hash((i >> 32) as usize);
+-        self.add_to_hash((i >> 64) as usize);
+-        #[cfg(target_pointer_width = "32")]
+-        self.add_to_hash((i >> 96) as usize);
++        self.add_to_hash(i as u64);
++        #[cfg(any())]
++        self.add_to_hash((i >> 32) as u64);
++        self.add_to_hash((i >> 64) as u64);
++        #[cfg(any())]
++        self.add_to_hash((i >> 96) as u64);
++    }
++
++    #[inline]
++    fn write_isize(&mut self, i: isize) {
++        // A 64-bit host sign-extends; the default would go through `usize` and zero-extend.
++        self.add_to_hash(i as i64 as u64);
+     }
+ 
+     #[inline]
+     fn write_usize(&mut self, i: usize) {
+-        self.add_to_hash(i);
++        self.add_to_hash(i as u64);
+     }
+ 
+     #[cfg(feature = "nightly")]
+@@ -174,9 +180,9 @@ impl Hasher for FxHasher {
+         // entropy up until 2^26 table sizes. On 32-bit hosts we'll dial it
+         // back down a bit to 15 bits.
+ 
+-        #[cfg(target_pointer_width = "64")]
++        #[cfg(all())]
+         const ROTATE: u32 = 26;
+-        #[cfg(target_pointer_width = "32")]
++        #[cfg(any())]
+         const ROTATE: u32 = 15;
+ 
+         self.hash.rotate_left(ROTATE) as u64
+@@ -197,7 +203,7 @@ const PREVENT_TRIVIAL_ZERO_COLLAPSE: u64 = 0xa4093822299f31d0;
+ 
+ #[inline]
+ fn multiply_mix(x: u64, y: u64) -> u64 {
+-    #[cfg(target_pointer_width = "64")]
++    #[cfg(all())]
+     {
+         // We compute the full u64 x u64 -> u128 product, this is a single mul
+         // instruction on x86-64, one mul plus one mulhi on ARM64.
+@@ -218,7 +224,7 @@ fn multiply_mix(x: u64, y: u64) -> u64 {
+         // Multiplicative hashing is universal in a field (like mod p).
+     }
+ 
+-    #[cfg(target_pointer_width = "32")]
++    #[cfg(any())]
+     {
+         // u64 x u64 -> u128 product is prohibitively expensive on 32-bit.
+         // Decompose into 32-bit parts.

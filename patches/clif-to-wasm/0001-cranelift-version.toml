@@ -1,0 +1,4 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:Cargo.toml:19-22"
+hole = "The manifest asks for the one Cranelift minor version upstream develops against. The patch widens the requirement to any 0.x and says no version itself: programs/emit/bin/lock fixes the version to the one the pinned Rust source's Cranelift backend locks. No source line changes. A manifest patch is the lowest step there is here: Cargo has no way to widen a dependency's requirement from outside."
+filled_by = "programs/emit/bin/lock"
+upstream_candidate = false

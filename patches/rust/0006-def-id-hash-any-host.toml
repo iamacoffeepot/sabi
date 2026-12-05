@@ -1,0 +1,6 @@
+upstream = "rust@1.100.1:compiler/rustc_span/src/def_id.rs:227-228"
+also = ["rust@1.100.1:compiler/rustc_span/src/def_id.rs:267-267"]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a redirect: two cfg lines and no fill. Upstream hashes a DefId as one u64 on a 64-bit host and derives Hash (two u32 writes) on any other, so the same DefIds land in different buckets of a hash table on a 32-bit host, a table is walked in another order, and the three tables that are written to crate metadata in the order they are walked (generics_of's param_def_id_to_index, the two impl-trait-in-trait DefIdMaps, the hygiene tables) come out as different bytes than native rustc writes. Under cfg(rp_fills) every host takes upstream's own 64-bit impl. It works only together with patches/rustc-hash/0001-hash-as-a-64-bit-host.patch, which makes the hasher itself compute as on a 64-bit host. It cannot live in our crates: the impl is chosen by cfg inside rustc_span."
+filled_by = "patches/rust/0006-def-id-hash-any-host.patch"
+tested_by = "factory/bin/prove, cases metadata-traits and metadata-core: the module's metadata byte for byte against official native rustc's. Without this patch metadata-core differs in 12,653 bytes."
+upstream_candidate = true

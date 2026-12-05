@@ -1,0 +1,420 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index 92f9717..7f7e454 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -5,7 +5,7 @@ use crate::env::Env;
+ use crate::error::Result;
+ use crate::{analysis, expr_trees, legalize_i128, locals, structure};
+ use alloc::vec::Vec;
+-use cranelift_codegen::ir::Function;
++use cranelift_codegen::ir::{Function, SourceLoc};
+ use wasm_encoder::ValType;
+ 
+ /// A compiled wasm function.
+@@ -23,6 +23,23 @@ pub struct CompiledFunction {
+     /// Code relocations within `body` when
+     /// [`ModuleLayout::relocatable`](crate::ModuleLayout::relocatable) is set.
+     pub relocs: Vec<Reloc>,
++    /// Which Cranelift instruction each part of `body` was lowered from, in
++    /// ascending offset order. Bytes before the first entry are the prologue.
++    pub srclocs: Vec<BodySrcLoc>,
++}
++
++/// A run of [`CompiledFunction::body`] and where it came from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++#[non_exhaustive]
++pub struct BodySrcLoc {
++    /// Byte offset within [`CompiledFunction::body`] where the run starts. It
++    /// ends where the next entry starts, or at the end of the body.
++    pub offset: u32,
++    /// The source location of the Cranelift instruction the run was lowered
++    /// from, which is the default location when the instruction has none. An
++    /// instruction that legalization created has the location of the one it
++    /// replaces.
++    pub srcloc: SourceLoc,
+ }
+ 
+ impl CompiledFunction {
+@@ -40,7 +57,22 @@ impl CompiledFunction {
+             locals,
+             body,
+             relocs: Vec::new(),
++            srclocs: Vec::new(),
++        }
++    }
++
++    /// Encoded size in bytes of the local declarations, which stand before
++    /// `body` in a code section entry. An offset into `body` plus this is an
++    /// offset from the start of the function as DWARF for wasm counts it.
++    pub fn locals_size(&self) -> u32 {
++        use wasm_encoder::Encode;
++        let mut head = Vec::new();
++        (self.locals.len() as u32).encode(&mut head);
++        for &(n, ty) in &self.locals {
++            n.encode(&mut head);
++            ty.encode(&mut head);
+         }
++        head.len() as u32
+     }
+ 
+     /// Convert into a `wasm_encoder::Function` for a code section.
+diff --git a/src/emit.rs b/src/emit.rs
+index 1633249..6613fd9 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -25,16 +25,16 @@ use crate::analysis::{self, FuncInfo};
+ use crate::expr_trees::{self, ExprTrees, Operand};
+ use crate::locals::{Local, Locals};
+ use crate::{
+-    AddressType, CompiledFunction, Config, Env, FuncIndex, GlobalIndex, Name, Reloc, RelocKind,
+-    Result, TableIndex, TypeIndex, error, wasm_types,
++    AddressType, BodySrcLoc, CompiledFunction, Config, Env, FuncIndex, GlobalIndex, Name, Reloc,
++    RelocKind, Result, TableIndex, TypeIndex, error, wasm_types,
+ };
+ use alloc::format;
+ use alloc::vec::Vec;
+ use cranelift_codegen::entity::SecondaryMap;
+ use cranelift_codegen::ir::{
+     AbiParam, ArgumentExtension, ArgumentPurpose, Endianness, FuncRef, Function, Inst,
+-    InstructionData as D, MemFlags, Opcode, SigRef, Signature, StackSlot, Type, Value, ValueDef,
+-    types,
++    InstructionData as D, MemFlags, Opcode, SigRef, Signature, SourceLoc, StackSlot, Type, Value,
++    ValueDef, types,
+ };
+ use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, MemArgTarget, ValType};
+ 
+@@ -92,6 +92,9 @@ pub(crate) struct Emitter<'ctx> {
+     operand_stack: Vec<Value>,
+     cursors: Vec<(usize, usize)>,
+     ops_tmp: Vec<Operand>,
++    /// Source location of the instruction whose own code is being emitted:
++    /// the innermost of the instructions being lowered.
++    srcloc: SourceLoc,
+ }
+ 
+ pub(crate) fn is64(ty: Type) -> bool {
+@@ -145,6 +148,7 @@ impl<'ctx> Emitter<'ctx> {
+             operand_stack: Vec::new(),
+             cursors: Vec::new(),
+             ops_tmp: Vec::new(),
++            srcloc: SourceLoc::default(),
+         };
+         e.emit_prologue()?;
+         Ok(e)
+@@ -357,7 +361,7 @@ impl<'ctx> Emitter<'ctx> {
+             wasm_types::wasm_signature(&self.func.signature, &self.config.module)?;
+         self.ins(I::Unreachable);
+         self.ins(I::End);
+-        let (body, relocs) = self.body.finish();
++        let (body, relocs, srclocs) = self.body.finish();
+         let mut decls: Vec<(u32, ValType)> = Vec::new();
+         for &ty in self.locals.decls.iter().chain(self.extra.types()) {
+             match decls.last_mut() {
+@@ -371,6 +375,7 @@ impl<'ctx> Emitter<'ctx> {
+             locals: decls,
+             body,
+             relocs,
++            srclocs,
+         })
+     }
+ 
+@@ -752,8 +757,17 @@ impl<'ctx> Emitter<'ctx> {
+ 
+     // ---- Instructions -------------------------------------------------------
+ 
++    /// Code emitted from here on, outside any nested instruction, was lowered
++    /// from `inst`. For a terminator, whose branches are emitted later, the
++    /// structurer calls this again before each branch.
++    pub fn at(&mut self, inst: Inst) {
++        self.srcloc = self.func.srcloc(inst);
++        self.body.mark(self.srcloc);
++    }
++
+     /// Emit a root instruction and store or drop its results.
+     pub fn root(&mut self, inst: Inst) -> Result<()> {
++        self.at(inst);
+         self.inst(inst)?;
+         for &r in self.func.dfg.inst_results(inst).iter().rev() {
+             let l = self.locals.local_of[r];
+@@ -779,7 +793,14 @@ impl<'ctx> Emitter<'ctx> {
+         self.ops_tmp = ops;
+         self.cursors.push((start, self.operand_stack.len()));
+         let scratch_mark = self.extra.mark();
++        // The instruction's operands are instructions lowered inside it, so
++        // its own code resumes each time one of them is done.
++        let srcloc = self.func.srcloc(inst);
++        let outer = core::mem::replace(&mut self.srcloc, srcloc);
++        self.body.mark(srcloc);
+         let res = self.lower(inst);
++        self.srcloc = outer;
++        self.body.mark(outer);
+         self.extra.free_since(scratch_mark);
+         res?;
+         let (next, end) = self.cursors.pop().expect("cursor pushed above");
+@@ -798,6 +819,11 @@ struct Body {
+     pending_set: Option<u32>,
+     use_tee: bool,
+     relocs: Vec<Reloc>,
++    /// Where each run of `bytes` lowered from one instruction starts.
++    srclocs: Vec<BodySrcLoc>,
++    /// How many trailing `srclocs` were marked while a `local.set` was
++    /// pending, and so do not know yet whether they start before or after it.
++    unplaced: usize,
+ }
+ 
+ impl Body {
+@@ -807,12 +833,40 @@ impl Body {
+             pending_set: None,
+             use_tee,
+             relocs: Vec::new(),
++            srclocs: Vec::new(),
++            unplaced: 0,
++        }
++    }
++
++    /// The bytes written from here on were lowered from an instruction at
++    /// `srcloc`.
++    fn mark(&mut self, srcloc: SourceLoc) {
++        self.srclocs.push(BodySrcLoc {
++            offset: self.bytes.len() as u32,
++            srcloc,
++        });
++        if self.pending_set.is_some() {
++            self.unplaced += 1;
+         }
+     }
+ 
++    /// The pending `local.set` was written as itself. It belongs to the
++    /// instruction before the runs marked since, so they start after it. A
++    /// set fused into a `local.tee` leaves them where they are: the tee is
++    /// also the first instruction of the run that follows.
++    fn place_marks_after_set(&mut self) {
++        let offset = self.bytes.len() as u32;
++        let first = self.srclocs.len() - self.unplaced;
++        for m in &mut self.srclocs[first..] {
++            m.offset = offset;
++        }
++        self.unplaced = 0;
++    }
++
+     fn flush(&mut self) {
+         if let Some(l) = self.pending_set.take() {
+             I::LocalSet(l).encode(&mut self.bytes);
++            self.place_marks_after_set();
+         }
+     }
+ 
+@@ -852,9 +906,11 @@ impl Body {
+         if let Some(l) = self.pending_set.take() {
+             if self.use_tee && matches!(i, I::LocalGet(g) if g == l) {
+                 I::LocalTee(l).encode(&mut self.bytes);
++                self.unplaced = 0;
+                 return;
+             }
+             I::LocalSet(l).encode(&mut self.bytes);
++            self.place_marks_after_set();
+         }
+         if let I::LocalSet(l) = i {
+             self.pending_set = Some(l);
+@@ -863,9 +919,23 @@ impl Body {
+         i.encode(&mut self.bytes);
+     }
+ 
+-    fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
++    fn finish(mut self) -> (Vec<u8>, Vec<Reloc>, Vec<BodySrcLoc>) {
+         self.flush();
+-        (self.bytes, self.relocs)
++        // Drop the runs with no bytes (an instruction whose first code is its
++        // first operand's) and join neighbours from one location.
++        let mut srclocs: Vec<BodySrcLoc> = Vec::new();
++        for (i, m) in self.srclocs.iter().enumerate() {
++            let end = match self.srclocs.get(i + 1) {
++                Some(next) => next.offset,
++                None => self.bytes.len() as u32,
++            };
++            let empty = end == m.offset;
++            let joins = srclocs.last().is_some_and(|prev| prev.srcloc == m.srcloc);
++            if !empty && !joins {
++                srclocs.push(*m);
++            }
++        }
++        (self.bytes, self.relocs, srclocs)
+     }
+ }
+ 
+diff --git a/src/legalize_abi.rs b/src/legalize_abi.rs
+index fbaa7a9..bd72664 100644
+--- a/src/legalize_abi.rs
++++ b/src/legalize_abi.rs
+@@ -93,6 +93,8 @@ pub(crate) fn demote(func: &mut Function, ptr: Type) -> Result<()> {
+     let mut pos = FuncCursor::new(func);
+     while pos.next_block().is_some() {
+         while let Some(inst) = pos.next_inst() {
++            // What is inserted for `inst` is at its source location.
++            pos.set_srcloc(pos.func.srcloc(inst));
+             let op = pos.func.dfg.insts[inst].opcode();
+             let Some(sig_ref) = pos.func.dfg.call_signature(inst) else {
+                 if op == Opcode::Return
+diff --git a/src/legalize_i128.rs b/src/legalize_i128.rs
+index 463c13d..8489549 100644
+--- a/src/legalize_i128.rs
++++ b/src/legalize_i128.rs
+@@ -163,7 +163,17 @@ fn legalize(func: &mut Function, lock_table_addr: Option<u64>) -> Result<()> {
+         l.block_params(block);
+         let insts: Vec<Inst> = l.func.layout.block_insts(block).collect();
+         for inst in insts {
++            let first_new = l.func.dfg.num_insts();
++            let srcloc = l.func.srcloc(inst);
+             l.inst(inst)?;
++            // The instructions created for `inst` replace it, so they are at
++            // its source location.
++            for new in first_new..l.func.dfg.num_insts() {
++                let new = Inst::from_u32(new as u32);
++                if !srcloc.is_default() && l.func.srcloc(new).is_default() {
++                    l.func.set_srcloc(new, srcloc);
++                }
++            }
+         }
+     }
+     l.func.dfg.resolve_all_aliases();
+diff --git a/src/lib.rs b/src/lib.rs
+index 8a28ea2..8771b87 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -112,7 +112,9 @@ pub mod object_module;
+ mod structure;
+ mod wasm_types;
+ 
+-pub use compile::{AddendKind, CompiledFunction, Reloc, RelocKind, compile_function};
++pub use compile::{
++    AddendKind, BodySrcLoc, CompiledFunction, Reloc, RelocKind, compile_function,
++};
+ pub use config::{AddressType, Config, EngineFeatures, ModuleLayout, Optimizations};
+ pub use env::{Env, Name, SymbolValue};
+ pub use error::{Error, Result};
+diff --git a/src/module.rs b/src/module.rs
+index 70b3ef7..60b58b1 100644
+--- a/src/module.rs
++++ b/src/module.rs
+@@ -585,6 +585,7 @@ mod tests {
+             locals: Vec::new(),
+             body,
+             relocs: Vec::new(),
++            srclocs: Vec::new(),
+         }
+     }
+ 
+diff --git a/src/object.rs b/src/object.rs
+index dfbbd9f..8e4f9d4 100644
+--- a/src/object.rs
++++ b/src/object.rs
+@@ -1009,6 +1009,7 @@ mod tests {
+                     index: target.0,
+                     addend,
+                 }],
++                srclocs: Vec::new(),
+             },
+         );
+         let bytes = obj.finish();
+diff --git a/src/object_module.rs b/src/object_module.rs
+index 0d07e30..f180c0d 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -19,8 +19,8 @@ use crate::object::{
+     Binding, DataDef, DataReloc, DataStorage, Mutability, ObjectBuilder, SymbolFlags, SymbolId,
+ };
+ use crate::{
+-    AddressType, CompiledFunction, Config, Env, Error, FuncIndex, Name, Result, SymbolValue,
+-    TypeIndex, compile, wasm_types,
++    AddressType, BodySrcLoc, CompiledFunction, Config, Env, Error, FuncIndex, Name, Result,
++    SymbolValue, TypeIndex, compile, wasm_types,
+ };
+ use alloc::boxed::Box;
+ use alloc::string::{String, ToString};
+@@ -160,6 +160,7 @@ pub struct WasmObjectModule {
+     used_data: SecondaryMap<DataId, bool>,
+     libcalls: HashMap<LibCall, SymbolId>,
+     warnings: Vec<String>,
++    srclocs: Vec<(FuncId, Vec<BodySrcLoc>)>,
+ }
+ 
+ impl core::fmt::Debug for WasmObjectModule {
+@@ -300,9 +301,20 @@ impl WasmObjectModule {
+             used_data: SecondaryMap::new(),
+             libcalls: HashMap::new(),
+             warnings: Vec::new(),
++            srclocs: Vec::new(),
+         }
+     }
+ 
++    /// Which Cranelift instruction each part of each defined function was
++    /// lowered from, in definition order, for a caller that writes a line
++    /// table. Unlike [`CompiledFunction::srclocs`], offsets count from the
++    /// start of the function's code section entry after its size field (the
++    /// local declarations come first), which is the function's address in
++    /// DWARF for wasm.
++    pub fn function_srclocs(&self) -> &[(FuncId, Vec<BodySrcLoc>)] {
++        &self.srclocs
++    }
++
+     /// Why functions were replaced by traps (`stub_unsupported`).
+     pub fn warnings(&self) -> &[String] {
+         &self.warnings
+@@ -563,12 +575,19 @@ impl Module for WasmObjectModule {
+                     locals: Vec::new(),
+                     body: vec![0x00, 0x0b], // unreachable; end
+                     relocs: Vec::new(),
++                    srclocs: Vec::new(),
+                 }
+             }
+             Err(e) => return Err(unsupported_err(format!("{name}: {e}"))),
+         };
+         // Only now, with nothing left to fail, does the definition count.
+         self.defined_funcs[func_id] = true;
++        let locals_size = compiled.locals_size();
++        let mut srclocs = compiled.srclocs.clone();
++        for s in &mut srclocs {
++            s.offset += locals_size;
++        }
++        self.srclocs.push((func_id, srclocs));
+         self.obj.define_function(sym, compiled);
+         Ok(())
+     }
+diff --git a/src/structure.rs b/src/structure.rs
+index b1e1634..642e295 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -117,6 +117,7 @@ impl Structurer<'_> {
+                 Task::Tree(x) => self.tree(x)?,
+                 Task::Branch { src, call } => self.branch(src, call)?,
+                 Task::Catch { src, call, payload } => {
++                    self.at_terminator(src);
+                     if payload {
+                         for i in (0..self.try_payload[src].len()).rev() {
+                             let l = self.try_payload[src][i];
+@@ -219,6 +220,7 @@ impl Structurer<'_> {
+         let info = self.e.info;
+         let term = func.layout.last_inst(b).expect("block has a terminator");
+         let dests = &info.dests[b];
++        self.e.at(term);
+         match func.dfg.insts[term] {
+             InstructionData::Jump { .. } => self.tasks.push(Task::Branch {
+                 src: b,
+@@ -482,9 +484,17 @@ impl Structurer<'_> {
+         Ok(())
+     }
+ 
++    /// The code that follows belongs to the terminator of `b`: its branches
++    /// are emitted as tasks, after the code of other blocks.
++    fn at_terminator(&mut self, b: Block) {
++        let term = self.e.func.layout.last_inst(b);
++        self.e.at(term.expect("block has a terminator"));
++    }
++
+     /// Move the block arguments into the target's parameters and transfer
+     /// control.
+     fn branch(&mut self, src: Block, call: BlockCall) -> Result<()> {
++        self.at_terminator(src);
+         let func = self.e.func;
+         let info = self.e.info;
+         let pool = &func.dfg.value_lists;

@@ -1,0 +1,13 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1376-1404"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1331-1334",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:13-32",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:422-433",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:490-495",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2722-2724",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6808-6821",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. Wild reads the inputs' .debug_* sections and has a writer that concatenates them (build_debug_section), switched off behind 'if false' because the values inside them were never relocated, and its relocation resolver refuses the two kinds that make up 99 percent of them (R_WASM_FUNCTION_OFFSET_I32, R_WASM_SECTION_OFFSET_I32). The patch keeps each debug section's relocations with it (DebugSectionInput), resolves them when the sections are merged from the linker's own layout (where each input piece landed, where each function body landed, what was removed), and turns the writer on. It cannot live in our crate: the layout it needs is private to libwild and gone once the module is written (teams/link/findings/debug-information.md, way C)."
+filled_by = "patches/wild/0001-apply-relocations-to-debug-sections-and-emit-them.patch"
+tested_by = "programs/link/tests/debug-positions and the trap-location case, through programs/link/bin/prove"
+upstream_candidate = true

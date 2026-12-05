@@ -1,0 +1,54 @@
+# 0007-option-path-hash-any-host: branch rp/option-path-hash-any-host of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   rustc_session: under cfg(rp_fills) the tracked options that hold a path are hashed by a fill
+diff --git a/compiler/rustc_session/src/config.rs b/compiler/rustc_session/src/config.rs
+index 753a4ed0d..031ef5962 100644
+--- a/compiler/rustc_session/src/config.rs
++++ b/compiler/rustc_session/src/config.rs
+@@ -3299,6 +3299,10 @@ pub enum WasiExecModel {
+     Reactor,
+ }
+ 
++#[cfg(rp_fills)]
++#[path = "rp_fills/option_path_hash.rs"]
++mod rp_option_path_hash;
++
+ /// Command-line arguments passed to the compiler have to be incorporated with
+ /// the dependency tracking system for incremental compilation. This module
+ /// provides some utilities to make this more convenient.
+@@ -3399,7 +3403,6 @@ fn hash(
+         u64,
+         Hash64,
+         String,
+-        PathBuf,
+         lint::Level,
+         WasiExecModel,
+         u32,
+@@ -3430,17 +3433,14 @@ fn hash(
+         CFProtection,
+         TargetTuple,
+         Edition,
+-        LinkerPluginLto,
+         ResolveDocLinks,
+         SplitDebuginfo,
+         SplitDwarfKind,
+         StackProtector,
+-        SwitchWithOptPath,
+         SymbolManglingVersion,
+         SymbolVisibility,
+         RemapPathScopeComponents,
+         SourceFileHashAlgorithm,
+-        OutFileName,
+         OutputType,
+         RealFileName,
+         LocationDetail,
+@@ -3457,6 +3457,9 @@ fn hash(
+         RustcVersion,
+         PointerAuthOption,
+     );
++    // The four that hold a path: under cfg(rp_fills) a fill hashes them as a 64-bit host does.
++    #[cfg(not(rp_fills))]
++    impl_dep_tracking_hash_via_hash!(PathBuf, LinkerPluginLto, SwitchWithOptPath, OutFileName);
+ 
+     impl<T1, T2> DepTrackingHash for (T1, T2)
+     where

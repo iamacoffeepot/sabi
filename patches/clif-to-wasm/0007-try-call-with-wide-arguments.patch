@@ -1,0 +1,64 @@
+diff --git a/src/legalize_i128.rs b/src/legalize_i128.rs
+index 8489549..bff0674 100644
+--- a/src/legalize_i128.rs
++++ b/src/legalize_i128.rs
+@@ -40,7 +40,7 @@ use cranelift_codegen::ir::immediates::{Ieee64, Offset32};
+ use cranelift_codegen::ir::types::{F32, F64, F128, I32, I64, I64X2, I128, INVALID};
+ use cranelift_codegen::ir::{
+     AbiParam, AtomicRmwOp, Block, BlockArg, BlockCall, Endianness, Function, Inst, InstBuilder,
+-    InstructionData as D, MemFlagsData, Opcode, Signature, TrapCode, Type, Value,
++    InstructionData as D, MemFlagsData, Opcode, Signature, TrapCode, Type, Value, ValueList,
+ };
+ 
+ type Pair = (Value, Value);
+@@ -143,6 +143,16 @@ enum Access {
+ /// The function must be alias-free; aliases are created for replaced
+ /// scalar results and must be resolved afterwards.
+ fn legalize(func: &mut Function, lock_table_addr: Option<u64>) -> Result<()> {
++    // Splitting a try_call's 128-bit results would renumber the `ret`
++    // arguments of its edges; not supported. Read before the signatures are
++    // split, after which none is 128-bit.
++    let wide_result = func.dfg.exception_tables.values().any(|et| {
++        let sig = &func.dfg.signatures[et.signature()];
++        sig.returns.iter().any(|p| is_pair(p.value_type))
++    });
++    if wide_result {
++        return error::unsupported("128-bit result of a try_call");
++    }
+     legalize_signature(&mut func.signature);
+     for sig in func.dfg.signatures.values_mut() {
+         legalize_signature(sig);
+@@ -289,18 +299,22 @@ impl Legalizer<'_> {
+                 c.args(&dfg.value_lists)
+                     .any(|a| a.as_value().is_some_and(|v| is_pair(dfg.value_type(v))))
+             });
+-        // Splitting a try_call's 128-bit results or payload would renumber the
+-        // `ret`/`exn` arguments of its edges; not supported.
+-        if let Some(et) = data.exception_table() {
+-            let sig = &dfg.signatures[dfg.exception_tables[et].signature()];
+-            let wide_sig = sig
+-                .params
+-                .iter()
+-                .chain(&sig.returns)
+-                .any(|p| is_pair(p.value_type));
+-            if wide_sig || wide_arg || wide_branch_arg {
+-                return error::unsupported("128-bit scalar in try_call");
++        // A try_call's 128-bit arguments, and the 128-bit values its edges
++        // pass on, split as a call's and a jump's do. Its results are never
++        // 128-bit here (`legalize` refuses that), so the `ret`/`exn`
++        // arguments of its edges keep their numbers.
++        if data.exception_table().is_some() {
++            if wide_arg {
++                let vals = self.expand(&inst_args.to_vec())?;
++                let dfg = &mut self.func.dfg;
++                match &mut dfg.insts[inst] {
++                    D::TryCall { args, .. } | D::TryCallIndirect { args, .. } => {
++                        *args = ValueList::from_slice(&vals, &mut dfg.value_lists);
++                    }
++                    _ => unreachable!("not a try_call"),
++                }
+             }
++            return self.branch_args(inst);
+         }
+         if !wide_arg && !wide_res && !wide_branch_arg {
+             return Ok(());

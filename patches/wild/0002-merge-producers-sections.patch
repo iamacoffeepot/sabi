@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Fri, 4 Dec 2026 21:19:51 -0700
+Subject: [PATCH] feat(wasm): Merge producers sections
+
+The producers section of each input was discarded, so a linked module
+did not say which language and compiler it came from.
+
+Carry the sections to the writer as custom sections and merge them there
+the way wasm-ld does: one entry per name within a field, the first
+version seen winning, with the language, processed-by and sdk fields
+first. --strip-all omits the section, as it does the name section.
+
+The merged section is its own output section after the name section, where
+wasm-ld writes it: LLVM readers refuse a module whose producers section
+comes before its name section.
+---
+ libwild/src/wasm.rs        |  6 +++-
+ libwild/src/wasm_writer.rs | 74 +++++++++++++++++++++++++++++++++-----
+ 2 files changed, 70 insertions(+), 10 deletions(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index 515e8340..14c17997 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -150,6 +150,7 @@ define_wasm_sections! {
+     (WasmCustom, WASM_CUSTOM, b"WASM_CUSTOM"),
+     (WasmDebug, WASM_DEBUG, b"WASM_DEBUG"),
+     (WasmName, WASM_NAME, b"name"),
++    (WasmProducers, WASM_PRODUCERS, b"WASM_PRODUCERS"),
+     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
+ }
+ 
+@@ -972,7 +973,6 @@ const DEFAULT_SECTION_RULES: &[SectionRule<'static>] = &[
+     SectionRule::exact(b"linking", SectionRuleOutcome::Discard),
+     SectionRule::prefix(b"reloc.", SectionRuleOutcome::Discard),
+     SectionRule::exact(b"name", SectionRuleOutcome::Discard),
+-    SectionRule::exact(b"producers", SectionRuleOutcome::Discard),
+     SectionRule::exact(b"target_features", SectionRuleOutcome::Discard),
+     SectionRule::exact(b"dylink", SectionRuleOutcome::Discard),
+     SectionRule::exact(b"dylink.0", SectionRuleOutcome::Discard),
+@@ -6801,9 +6801,13 @@ where
+         .collect();
+     layout.extra_features = &symbol_db.args.extra_features;
+     layout.features = symbol_db.args.features.as_deref();
++    // `producers` reaches the writer as a custom section and is merged there by field. Like
++    // `name`, `--strip-all` omits it.
++    let emit_producers = symbol_db.args.emit_stripped_section("producers");
+     layout.custom_sections = layout_inputs
+         .iter()
+         .flat_map(|input| input.custom_sections.iter().copied())
++        .filter(|section| emit_producers || section.name != b"producers")
+         .collect();
+     if !symbol_db.args.should_strip_debug() {
+         layout.debug_sections = layout_inputs
+diff --git a/libwild/src/wasm_writer.rs b/libwild/src/wasm_writer.rs
+index 14146de6..7d5e34cf 100644
+--- a/libwild/src/wasm_writer.rs
++++ b/libwild/src/wasm_writer.rs
+@@ -454,6 +454,10 @@ fn write_metadata_sections(
+         encoded.name.as_ref(),
+         section_buffers.get_mut(output_section_id::WASM_NAME),
+     )?;
++    copy_encoded_section(
++        encoded.producers.as_ref(),
++        section_buffers.get_mut(output_section_id::WASM_PRODUCERS),
++    )?;
+     copy_encoded_section(
+         encoded.target_features.as_ref(),
+         section_buffers.get_mut(output_section_id::WASM_TARGET_FEATURES),
+@@ -1142,6 +1146,7 @@ pub(crate) struct EncodedMetadata {
+     data_count: Option<Vec<u8>>,
+     start: Option<Vec<u8>>,
+     name: Option<Vec<u8>>,
++    producers: Option<Vec<u8>>,
+     target_features: Option<Vec<u8>>,
+     custom: Option<Vec<u8>>,
+     debug: Option<Vec<u8>>,
+@@ -1191,6 +1196,11 @@ impl EncodedMetadata {
+         );
+         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_START, self.start.as_ref());
+         add_encoded_section_size(sizes, crate::wasm::part_id::WASM_NAME, self.name.as_ref());
++        add_encoded_section_size(
++            sizes,
++            crate::wasm::part_id::WASM_PRODUCERS,
++            self.producers.as_ref(),
++        );
+         add_encoded_section_size(
+             sizes,
+             crate::wasm::part_id::WASM_TARGET_FEATURES,
+@@ -1326,7 +1336,7 @@ pub(crate) fn encode_metadata_sections(
+ 
+     {
+         timing_phase!("Encode Wasm custom sections");
+-        encoded.custom = build_custom_sections(&layout.custom_sections)?;
++        (encoded.custom, encoded.producers) = build_custom_sections(&layout.custom_sections)?;
+     }
+ 
+     {
+@@ -1337,7 +1347,11 @@ pub(crate) fn encode_metadata_sections(
+     Ok(encoded)
+ }
+ 
+-fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
++/// The inputs' custom sections, joined by name, and apart from them the merged `producers`
++/// section, which readers expect after the name section.
++fn build_custom_sections(
++    sections: &[CustomSectionInput<'_>],
++) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+     use wasm_encoder::Section as _;
+ 
+     let mut by_name: indexmap::IndexMap<&[u8], Vec<&[u8]>> = indexmap::IndexMap::new();
+@@ -1348,14 +1362,13 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
+         by_name.entry(section.name).or_default().push(section.data);
+     }
+ 
+-    if by_name.is_empty() {
+-        return Ok(None);
+-    }
+-
+     let mut out = Vec::new();
++    let mut producers = Vec::new();
+     for (name, chunks) in &by_name {
+         let name = std::str::from_utf8(name).context("custom section name is not valid UTF-8")?;
+-        let data: Cow<'_, [u8]> = if chunks.len() == 1 {
++        let data: Cow<'_, [u8]> = if name == "producers" {
++            Cow::Owned(merge_producers(chunks)?)
++        } else if chunks.len() == 1 {
+             Cow::Borrowed(chunks[0])
+         } else {
+             let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+@@ -1369,9 +1382,52 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
+             name: name.into(),
+             data,
+         };
+-        section.append_to(&mut out);
++        section.append_to(if name == "producers" {
++            &mut producers
++        } else {
++            &mut out
++        });
+     }
+-    Ok(Some(out))
++    Ok((
++        (!out.is_empty()).then_some(out),
++        (!producers.is_empty()).then_some(producers),
++    ))
++}
++
++/// Merge the `producers` sections of the inputs as wasm-ld does: one entry per producer name in
++/// each field, the first version seen winning, with the three known fields written first.
++fn merge_producers(chunks: &[&[u8]]) -> Result<Vec<u8>> {
++    use wasm_encoder::Encode as _;
++
++    let mut fields: indexmap::IndexMap<&str, indexmap::IndexMap<&str, &str>> =
++        ["language", "processed-by", "sdk"]
++            .into_iter()
++            .map(|name| (name, indexmap::IndexMap::new()))
++            .collect();
++    for chunk in chunks {
++        let reader = wasmparser::BinaryReader::new(chunk, 0);
++        for field in wasmparser::ProducersSectionReader::new(reader)? {
++            let field = field?;
++            let values = fields.entry(field.name).or_default();
++            for value in field.values {
++                let value = value?;
++                values.entry(value.name).or_insert(value.version);
++            }
++        }
++    }
++
++    fields.retain(|_, values| !values.is_empty());
++    let mut encoded = Vec::new();
++    fields.len().encode(&mut encoded);
++    for (name, values) in fields {
++        name.encode(&mut encoded);
++        values.len().encode(&mut encoded);
++        for (value, version) in values {
++            value.encode(&mut encoded);
++            version.encode(&mut encoded);
++        }
++    }
++    Ok(encoded)
+ }
+ 
+ /// What wasm-ld writes for a DWARF reference to something that is not in the output, so that a

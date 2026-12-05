@@ -1,0 +1,648 @@
+diff --git a/src/emit.rs b/src/emit.rs
+index 6613fd9..8ebe1ff 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -26,8 +26,9 @@ use crate::expr_trees::{self, ExprTrees, Operand};
+ use crate::locals::{Local, Locals};
+ use crate::{
+     AddressType, BodySrcLoc, CompiledFunction, Config, Env, FuncIndex, GlobalIndex, Name, Reloc,
+-    RelocKind, Result, TableIndex, TypeIndex, error, wasm_types,
++    RelocKind, Result, TableIndex, TagIndex, TypeIndex, error, wasm_types,
+ };
++use alloc::borrow::Cow;
+ use alloc::format;
+ use alloc::vec::Vec;
+ use cranelift_codegen::entity::SecondaryMap;
+@@ -36,7 +37,7 @@ use cranelift_codegen::ir::{
+     InstructionData as D, MemFlags, Opcode, SigRef, Signature, SourceLoc, StackSlot, Type, Value,
+     ValueDef, types,
+ };
+-use wasm_encoder::{BlockType, Encode, Instruction as I, MemArg, MemArgTarget, ValType};
++use wasm_encoder::{BlockType, Catch, Encode, Instruction as I, MemArg, MemArgTarget, ValType};
+ 
+ /// Saved position on the emitter's active scratch-local stack, returned by
+ /// [`Emitter::scratch_mark`] and passed to [`Emitter::free_scratches`].
+@@ -95,6 +96,9 @@ pub(crate) struct Emitter<'ctx> {
+     /// Source location of the instruction whose own code is being emitted:
+     /// the innermost of the instructions being lowered.
+     srcloc: SourceLoc,
++    /// In a function without a frame, the local that holds the shadow stack
++    /// pointer for exception handlers to restore.
++    saved_sp: Option<Local>,
+ }
+ 
+ pub(crate) fn is64(ty: Type) -> bool {
+@@ -149,6 +153,7 @@ impl<'ctx> Emitter<'ctx> {
+             cursors: Vec::new(),
+             ops_tmp: Vec::new(),
+             srcloc: SourceLoc::default(),
++            saved_sp: None,
+         };
+         e.emit_prologue()?;
+         Ok(e)
+@@ -314,6 +319,92 @@ impl<'ctx> Emitter<'ctx> {
+         }
+     }
+ 
++    /// `try_table` with no parameters or results.
++    pub(crate) fn try_table(&mut self, catches: Vec<Catch>) {
++        if !self.config.module.relocatable {
++            self.ins(I::TryTable(BlockType::Empty, Cow::Owned(catches)));
++            return;
++        }
++        // In an object the tag of a catch clause is a symbol, relocated as a
++        // callee is, so the instruction is written out by hand.
++        self.body.op(&[0x1f, 0x40]);
++        (catches.len() as u32).encode(&mut self.body.bytes);
++        for c in catches {
++            let label = match c {
++                Catch::One { tag, label } => {
++                    self.body.bytes.push(0x00);
++                    self.body.uleb(RelocKind::TagIndexLeb, tag);
++                    label
++                }
++                Catch::All { label } => {
++                    self.body.bytes.push(0x02);
++                    label
++                }
++                _ => unreachable!("handlers take the payload, not an exception reference"),
++            };
++            label.encode(&mut self.body.bytes);
++        }
++    }
++
++    /// A call that is a throw of `tag`, which carries `carried` values: of
++    /// the callee's arguments, already on the stack, the last `carried` are
++    /// thrown and the ones before them are dropped.
++    pub(crate) fn throw(&mut self, tag: TagIndex, sig: &Signature, carried: usize) -> Result<()> {
++        let (params, _) = wasm_types::wasm_signature(sig, &self.config.module)?;
++        let Some(dropped) = params.len().checked_sub(carried) else {
++            return error::unsupported("throw with fewer arguments than its tag carries");
++        };
++        if dropped != 0 {
++            let kept: Vec<Local> = params[dropped..].iter().map(|&t| self.scratch(t)).collect();
++            for &l in kept.iter().rev() {
++                self.local_set(l);
++            }
++            for _ in 0..dropped {
++                self.ins(I::Drop);
++            }
++            for &l in &kept {
++                self.local_get(l);
++            }
++        }
++        if self.config.module.relocatable {
++            self.body.op(&[0x08]);
++            self.body.uleb(RelocKind::TagIndexLeb, tag.0);
++        } else {
++            self.ins(I::Throw(tag.0));
++        }
++        Ok(())
++    }
++
++    /// A local holding this function's shadow stack pointer as it is when
++    /// the code emitted next runs, for [`Self::restore_stack_pointer`] in an
++    /// exception handler: the frame address, or in a function without a
++    /// frame a local that is set here. `None` if the module has no stack
++    /// pointer.
++    pub(crate) fn stack_pointer_local(&mut self) -> Option<Local> {
++        if let Some(frame) = self.frame {
++            return Some(frame.fp);
++        }
++        let sp = self.config.module.stack_pointer_global?;
++        let l = match self.saved_sp {
++            Some(l) => l,
++            None => self.new_local(self.config.module.ptr_ty()),
++        };
++        self.saved_sp = Some(l);
++        self.global_get(sp);
++        self.local_set(l);
++        Some(l)
++    }
++
++    /// Set the shadow stack pointer to the value in `saved`. A callee that
++    /// throws never runs its epilogue, so without this the frames of
++    /// everything between the throw and the handler stay allocated.
++    pub(crate) fn restore_stack_pointer(&mut self, saved: Local) {
++        if let Some(sp) = self.config.module.stack_pointer_global {
++            self.local_get(saved);
++            self.global_set(sp);
++        }
++    }
++
+     /// `call_indirect`, or `return_call_indirect` for a tail call.
+     pub(crate) fn call_indirect(&mut self, ty: TypeIndex, table: TableIndex, kind: CallKind) {
+         let tail = kind == CallKind::Tail;
+diff --git a/src/env.rs b/src/env.rs
+index 0719eda..633a85a 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -124,4 +124,28 @@ pub trait Env {
+             "exception tag {tag} requires Env::exception_tag"
+         )))
+     }
++
++    /// How many of the calling convention's exception payload values the
++    /// wasm tags of [`Env::exception_tag`] carry, counted from the first.
++    /// `None` is all of them (two pointer-sized integers). An environment
++    /// whose tag carries only the exception pointer, as the `__cpp_exception`
++    /// tag of the C++ and Rust ABIs does, answers `Some(1)`; a handler that
++    /// reads a later payload value is then unsupported.
++    fn exception_payload_len(&mut self) -> Option<usize> {
++        None
++    }
++
++    /// If a call to `name` is a throw, the wasm tag it throws and how many
++    /// values the tag carries. The call is then lowered to a `throw` of the
++    /// tag with that many of the call's last arguments; the arguments before
++    /// them are evaluated and dropped. The default implementation answers
++    /// `None` for every name.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if `name` does not name a known function.
++    fn throw_tag(&mut self, name: Name<'_>) -> Result<Option<(TagIndex, usize)>> {
++        let _ = name;
++        Ok(None)
++    }
+ }
+diff --git a/src/lower.rs b/src/lower.rs
+index e0060a5..2fb0175 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -758,6 +758,11 @@ impl Emitter<'_> {
+                 let tail = op == Opcode::ReturnCall;
+                 let copies = self.call_args(sig, args.len(), tail)?;
+                 self.byval_copies(copies);
++                let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
++                if let Some((tag, carried)) = self.env.throw_tag(name)? {
++                    // Nothing runs after a throw; code that follows is dead.
++                    return self.throw(tag, sig, carried);
++                }
+                 let idx = self.callee_index(func_ref)?;
+                 if tail {
+                     self.epilogue();
+diff --git a/src/object.rs b/src/object.rs
+index 8e4f9d4..9627b1d 100644
+--- a/src/object.rs
++++ b/src/object.rs
+@@ -188,6 +188,11 @@ enum SymKind {
+         mutability: Mutability,
+     },
+     Table,
++    Tag {
++        ty: TypeIndex,
++        /// Whether this object defines the tag. Otherwise it imports it.
++        defined: bool,
++    },
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -338,6 +343,27 @@ impl ObjectBuilder {
+         self.symbol(name, flags, SymKind::Table)
+     }
+ 
++    /// Declare an exception tag that carries values of the types `params`,
++    /// such as `__cpp_exception` with one pointer. It is imported from `env`
++    /// under its name unless defined with [`Self::define_tag`], and dropped
++    /// if nothing refers to it.
++    pub fn declare_tag(&mut self, name: &str, flags: SymbolFlags, params: &[ValType]) -> SymbolId {
++        let ty = self.type_index(params, &[]);
++        self.symbol(name, flags, SymKind::Tag { ty, defined: false })
++    }
++
++    /// Define a declared tag in this object.
++    ///
++    /// # Panics
++    ///
++    /// Panics if `sym` is not a tag symbol of this object.
++    pub fn define_tag(&mut self, sym: SymbolId) {
++        match &mut self.symbols[sym.0 as usize].kind {
++            SymKind::Tag { defined, .. } => *defined = true,
++            _ => panic!("not a tag symbol"),
++        }
++    }
++
+     /// Define a declared function with code compiled for this object.
+     ///
+     /// # Panics
+@@ -433,8 +459,8 @@ impl ObjectBuilder {
+         matches!(self.symbols[sym.0 as usize].kind, SymKind::Func { .. })
+     }
+ 
+-    /// Drop the globals and tables nothing refers to, so that an object only
+-    /// imports what it uses, and renumber the symbols.
++    /// Drop the globals, tables and undefined tags nothing refers to, so that
++    /// an object only imports what it uses, and renumber the symbols.
+     fn prune(&mut self) {
+         let mut used = vec![false; self.symbols.len()];
+         for (_, f) in &self.funcs {
+@@ -448,7 +474,13 @@ impl ObjectBuilder {
+             .symbols
+             .iter()
+             .zip(&used)
+-            .map(|(s, &u)| u || !matches!(s.kind, SymKind::Global { .. } | SymKind::Table))
++            .map(|(s, &u)| {
++                let droppable = matches!(
++                    s.kind,
++                    SymKind::Global { .. } | SymKind::Table | SymKind::Tag { defined: false, .. }
++                );
++                u || !droppable
++            })
+             .collect();
+         if keep.iter().all(|&k| k) {
+             return;
+@@ -495,6 +527,8 @@ impl ObjectBuilder {
+         let mut func_imports = Vec::new();
+         let mut global_imports = Vec::new();
+         let mut table_imports = Vec::new();
++        let mut tag_imports = Vec::new();
++        let mut tag_defs = Vec::new();
+         for (i, s) in self.symbols.iter().enumerate() {
+             match s.kind {
+                 SymKind::Func { def: None, ty } => {
+@@ -509,9 +543,17 @@ impl ObjectBuilder {
+                     index[i] = table_imports.len() as u32;
+                     table_imports.push(i);
+                 }
++                SymKind::Tag { ty, defined: false } => {
++                    index[i] = tag_imports.len() as u32;
++                    tag_imports.push((i, ty));
++                }
++                SymKind::Tag { ty, defined: true } => tag_defs.push((i, ty)),
+                 _ => {}
+             }
+         }
++        for (n, &(i, _)) in tag_defs.iter().enumerate() {
++            index[i] = (tag_imports.len() + n) as u32;
++        }
+         for (n, &(sym, _)) in self.funcs.iter().enumerate() {
+             index[sym.0 as usize] = (func_imports.len() + n) as u32;
+         }
+@@ -535,10 +577,11 @@ impl ObjectBuilder {
+         out.extend_from_slice(&1u32.to_le_bytes());
+ 
+         // `finish` always writes the type, import, function, code and data
+-        // sections in that order, so relocation sections can name the code and
+-        // data sections by their predetermined indexes.
+-        const CODE_SECTION: u32 = 3;
+-        const DATA_SECTION: u32 = 4;
++        // sections in that order, with a tag section before the code only if
++        // the object defines a tag, so relocation sections can name the code
++        // and data sections by indexes known here.
++        let code_section = 3 + u32::from(!tag_defs.is_empty());
++        let data_section = code_section + 1;
+ 
+         // Type section.
+         let mut types = wasm_encoder::TypeSection::new();
+@@ -584,6 +627,14 @@ impl ObjectBuilder {
+             };
+             imports.import("env", &self.symbols[i].name, tt);
+         }
++        let tag_type = |ty: TypeIndex| wasm_encoder::TagType {
++            kind: wasm_encoder::TagKind::Exception,
++            func_type_idx: ty.0,
++        };
++        for &(i, ty) in &tag_imports {
++            let tt = wasm_encoder::EntityType::Tag(tag_type(ty));
++            imports.import("env", &self.symbols[i].name, tt);
++        }
+         imports.append_to(&mut out);
+ 
+         // Function section.
+@@ -596,6 +647,15 @@ impl ObjectBuilder {
+         }
+         funcs.append_to(&mut out);
+ 
++        // Tag section.
++        if !tag_defs.is_empty() {
++            let mut tags = wasm_encoder::TagSection::new();
++            for &(_, ty) in &tag_defs {
++                tags.tag(tag_type(ty));
++            }
++            tags.append_to(&mut out);
++        }
++
+         // Code section, with relocated fields filled in.
+         let mut code = Vec::new();
+         (self.funcs.len() as u32).encode(&mut code);
+@@ -775,6 +835,17 @@ impl ObjectBuilder {
+                         flags.encode(&mut sub);
+                         index[i].encode(&mut sub);
+                     }
++                    SymKind::Tag { defined, .. } => {
++                        if !defined {
++                            flags |= FLAG_UNDEFINED;
++                        }
++                        sub.push(4);
++                        flags.encode(&mut sub);
++                        index[i].encode(&mut sub);
++                        if defined {
++                            s.name.as_str().encode(&mut sub);
++                        }
++                    }
+                 }
+             }
+             section(&mut linking, 8, &sub);
+@@ -782,8 +853,8 @@ impl ObjectBuilder {
+         custom(&mut out, "linking", &linking);
+ 
+         for (name, target, relocs) in [
+-            ("reloc.CODE", CODE_SECTION, &code_relocs),
+-            ("reloc.DATA", DATA_SECTION, &data_relocs),
++            ("reloc.CODE", code_section, &code_relocs),
++            ("reloc.DATA", data_section, &data_relocs),
+         ] {
+             if relocs.is_empty() {
+                 continue;
+@@ -806,6 +877,15 @@ impl ObjectBuilder {
+             custom(&mut out, name, &payload);
+         }
+ 
++        // Tags are from the exception-handling proposal, and a linker checks
++        // the features that objects say they use.
++        let uses_tags = self
++            .symbols
++            .iter()
++            .any(|s| matches!(s.kind, SymKind::Tag { .. }));
++        if uses_tags && !self.features.is_empty() {
++            self.add_feature("exception-handling");
++        }
+         if !self.features.is_empty() {
+             let mut payload = Vec::new();
+             (self.features.len() as u32).encode(&mut payload);
+diff --git a/src/object_module.rs b/src/object_module.rs
+index f180c0d..033d47d 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -20,7 +20,7 @@ use crate::object::{
+ };
+ use crate::{
+     AddressType, BodySrcLoc, CompiledFunction, Config, Env, Error, FuncIndex, Name, Result,
+-    SymbolValue, TypeIndex, compile, wasm_types,
++    SymbolValue, TagIndex, TypeIndex, compile, wasm_types,
+ };
+ use alloc::boxed::Box;
+ use alloc::string::{String, ToString};
+@@ -103,6 +103,17 @@ pub struct ObjectOptions {
+     /// from module `env` under their symbol name (as with Rust's
+     /// `#[link(wasm_import_module = "...")]`). See [`ImportNameFn`].
+     pub import_names: Box<ImportNameFn>,
++    /// Name of the exception tag that the handlers of a `try_call` catch and
++    /// that a throw throws. It carries one value, the exception pointer, so
++    /// a handler may read only the first payload value. The default,
++    /// `__cpp_exception`, is the tag of the C++ and Rust ABIs.
++    pub exception_tag: String,
++    /// Symbol names of functions a call to which is a throw of
++    /// [`Self::exception_tag`] with the call's last argument. The default is
++    /// `llvm.wasm.throw`, which Rust's `unwind` crate calls with a tag number
++    /// and the exception pointer. An object that throws also defines the
++    /// tag, weakly; any other object that names it imports it.
++    pub throw_names: Vec<String>,
+ }
+ 
+ impl Default for ObjectOptions {
+@@ -118,6 +129,8 @@ impl Default for ObjectOptions {
+             stub_unsupported: false,
+             libcall_names: cranelift_module::default_libcall_names(),
+             import_names: Box::new(|_| None),
++            exception_tag: "__cpp_exception".to_string(),
++            throw_names: vec!["llvm.wasm.throw".to_string()],
+         }
+     }
+ }
+@@ -161,6 +174,10 @@ pub struct WasmObjectModule {
+     libcalls: HashMap<LibCall, SymbolId>,
+     warnings: Vec<String>,
+     srclocs: Vec<(FuncId, Vec<BodySrcLoc>)>,
++    exception_tag: String,
++    throw_names: Vec<String>,
++    /// The symbol of the exception tag, once something names it.
++    tag: Option<SymbolId>,
+ }
+ 
+ impl core::fmt::Debug for WasmObjectModule {
+@@ -302,9 +319,30 @@ impl WasmObjectModule {
+             libcalls: HashMap::new(),
+             warnings: Vec::new(),
+             srclocs: Vec::new(),
++            exception_tag: options.exception_tag,
++            throw_names: options.throw_names,
++            tag: None,
+         }
+     }
+ 
++    /// The symbol of the exception tag, declared when first named. It is an
++    /// import until a throw in this object defines it.
++    fn tag_symbol(&mut self) -> SymbolId {
++        if let Some(s) = self.tag {
++            return s;
++        }
++        let ptr = self.config.module.address_type.val_type();
++        let flags = SymbolFlags::default();
++        let s = self.obj.declare_tag(&self.exception_tag, flags, &[ptr]);
++        self.tag = Some(s);
++        s
++    }
++
++    /// Whether a call to the function with this symbol name is a throw.
++    fn is_throw(&self, name: &str) -> bool {
++        self.throw_names.iter().any(|n| n == name)
++    }
++
+     /// Which Cranelift instruction each part of each defined function was
+     /// lowered from, in definition order, for a caller that writes a line
+     /// table. Unlike [`CompiledFunction::srclocs`], offsets count from the
+@@ -463,6 +501,40 @@ impl Env for ObjEnv<'_> {
+         }
+         Ok(SymbolValue::Symbol(s))
+     }
++
++    fn exception_tag(&mut self, _: ir::ExceptionTag) -> Result<TagIndex> {
++        // Cranelift tags tell handlers of one language apart; in wasm there
++        // is one tag per language, and every handler is for it.
++        Ok(TagIndex(self.m.tag_symbol().0))
++    }
++
++    fn exception_payload_len(&mut self) -> Option<usize> {
++        Some(1)
++    }
++
++    fn throw_tag(&mut self, name: Name<'_>) -> Result<Option<(TagIndex, usize)>> {
++        let Name::User(u) = name else {
++            return Ok(None);
++        };
++        if u.namespace != 0 {
++            return Ok(None);
++        }
++        let id = FuncId::from_u32(u.index);
++        let decl = self.m.declarations.get_function_decl(id);
++        if !self.m.is_throw(&decl.linkage_name(id)) {
++            return Ok(None);
++        }
++        // The object that throws defines the tag. Weakly, since every object
++        // that throws does, and a linker keeps one definition.
++        let s = self.m.tag_symbol();
++        self.m.obj.define_tag(s);
++        let weak = SymbolFlags {
++            binding: Binding::Weak,
++            ..SymbolFlags::default()
++        };
++        self.m.obj.set_flags(s, weak);
++        Ok(Some((TagIndex(s.0), 1)))
++    }
+ }
+ 
+ impl Module for WasmObjectModule {
+@@ -483,7 +555,12 @@ impl Module for WasmObjectModule {
+         let (id, _) = self
+             .declarations
+             .declare_function(name, linkage, signature)?;
+-        self.func_symbol(id)?;
++        // A call to a throw function becomes an instruction, so the function
++        // gets a symbol, and with it an import, only if something else names
++        // it.
++        if !self.is_throw(name) {
++            self.func_symbol(id)?;
++        }
+         Ok(id)
+     }
+ 
+diff --git a/src/structure.rs b/src/structure.rs
+index 642e295..a29f64a 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -17,7 +17,7 @@ use crate::analysis::{self, FuncInfo};
+ use crate::emit::{CallKind, Emitter};
+ use crate::expr_trees::ExprTrees;
+ use crate::locals::{Local, Locals};
+-use crate::{CompiledFunction, Config, Env, Result, error, wasm_types};
++use crate::{CompiledFunction, Config, Env, Name, Result, error, wasm_types};
+ use alloc::borrow::Cow;
+ use alloc::format;
+ use alloc::vec::Vec;
+@@ -71,6 +71,9 @@ struct Structurer<'ctx> {
+     /// `try_call` ending each block, which its edges pass as `ret0`/`exn0`.
+     try_results: SecondaryMap<Block, Vec<Local>>,
+     try_payload: SecondaryMap<Block, Vec<Local>>,
++    /// The local its handlers restore the shadow stack pointer from, if the
++    /// module has one.
++    try_sp: SecondaryMap<Block, Option<Local>>,
+ }
+ 
+ pub(crate) fn emit_function(
+@@ -89,6 +92,7 @@ pub(crate) fn emit_function(
+         dispatch_label: None,
+         try_results: SecondaryMap::new(),
+         try_payload: SecondaryMap::new(),
++        try_sp: SecondaryMap::new(),
+     };
+     let entry = info.rpo[0];
+     if info.reducible {
+@@ -124,6 +128,9 @@ impl Structurer<'_> {
+                             self.e.local_set(l);
+                         }
+                     }
++                    if let Some(saved) = self.try_sp[src] {
++                        self.e.restore_stack_pointer(saved);
++                    }
+                     self.branch(src, call)?;
+                 }
+                 Task::Else => self.e.ins(I::Else),
+@@ -378,13 +385,28 @@ impl Structurer<'_> {
+             .iter()
+             .find_map(|(_, call)| exn_ty(call))
+             .unwrap_or(types::I64);
+-        let payload_ir = sig.call_conv.exception_payload_types(ptr).to_vec();
++        let mut payload_ir = sig.call_conv.exception_payload_types(ptr).to_vec();
+         if !entries.is_empty() && payload_ir.is_empty() {
+             return error::unsupported(format!(
+                 "exceptions with calling convention {}",
+                 sig.call_conv
+             ));
+         }
++        // The environment's tags may carry only the first payload values.
++        if let Some(carried) = self.e.env.exception_payload_len() {
++            payload_ir.truncate(carried);
++        }
++        for (_, call) in &entries {
++            for a in call.args(pool) {
++                if let BlockArg::TryCallExn(i) = a
++                    && i as usize >= payload_ir.len()
++                {
++                    return error::unsupported(format!(
++                        "handler reading exception payload value {i}, which the wasm tag does not carry"
++                    ));
++                }
++            }
++        }
+         for (tag, call) in &entries {
+             if tag.is_none() && exn_ty(call).is_some() {
+                 return error::unsupported("catch-all handler using the exception payload");
+@@ -405,10 +427,16 @@ impl Structurer<'_> {
+         for (i, (tag, _)) in entries.iter().enumerate() {
+             let label = i as u32;
+             catches.push(match tag {
+-                Some(tag) => Catch::One {
+-                    tag: self.e.env.exception_tag(*tag)?.0,
+-                    label,
+-                },
++                Some(tag) => {
++                    let tag = self.e.env.exception_tag(*tag)?.0;
++                    // The first clause for a wasm tag takes every exception
++                    // with it, so a second one would never run.
++                    let taken = |c: &Catch| matches!(c, Catch::One { tag: t, .. } if *t == tag);
++                    if catches.iter().any(taken) {
++                        return error::unsupported("try_call with two handlers for one wasm tag");
++                    }
++                    Catch::One { tag, label }
++                }
+                 None => Catch::All { label },
+             });
+         }
+@@ -423,13 +451,13 @@ impl Structurer<'_> {
+ 
+         let result_locals: Vec<Local> = results.iter().map(|&t| self.e.new_local(t)).collect();
+         let payload_locals: Vec<Local> = payload.iter().map(|&t| self.e.new_local(t)).collect();
+-        self.e
+-            .ins(I::TryTable(BlockType::Empty, Cow::Owned(catches)));
++        let saved_sp = match entries.is_empty() {
++            true => None,
++            false => self.e.stack_pointer_local(),
++        };
++        self.e.try_table(catches);
+         self.labels.push(Label::Other);
+         let args = dfg.inst_args(term);
+-        if self.e.config.module.relocatable {
+-            return error::unsupported("try_call in a relocatable object");
+-        }
+         if sig
+             .params
+             .iter()
+@@ -444,8 +472,16 @@ impl Structurer<'_> {
+         }
+         match func_ref {
+             Some(func_ref) => {
+-                let idx = self.e.callee_index(func_ref)?;
+-                self.e.call(idx, CallKind::Normal);
++                let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
++                match self.e.env.throw_tag(name)? {
++                    // A throw within reach of its own handlers, which catch
++                    // it; what follows the throw is dead code.
++                    Some((tag, carried)) => self.e.throw(tag, sig, carried)?,
++                    None => {
++                        let idx = self.e.callee_index(func_ref)?;
++                        self.e.call(idx, CallKind::Normal);
++                    }
++                }
+             }
+             None => {
+                 self.e.value(args[0])?;
+@@ -467,6 +503,7 @@ impl Structurer<'_> {
+         self.e.ins(I::End);
+         self.try_results[b] = result_locals;
+         self.try_payload[b] = payload_locals;
++        self.try_sp[b] = saved_sp;
+ 
+         // After the i-th `end` comes the edge of the i-th entry.
+         for &(tag, call) in entries.iter().rev() {

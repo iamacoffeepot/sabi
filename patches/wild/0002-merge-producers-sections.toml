@@ -1,0 +1,14 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1339-1374"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:456-456",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1144-1144",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1193-1193",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1328-1328",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:153-153",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:973-973",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6803-6806",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. Wild discards every input's producers section by a section rule and writes none. The patch drops that rule, so the sections reach the writer as custom sections, and merges them there by field the way wasm-ld does (one entry per name, first version seen wins), and writes the merged section as an output section of its own after the name section, which is where wasm-ld puts it and where LLVM's readers require it (llvm-objdump refuses a module with producers before name); --strip-all omits the section. It cannot live in our crate: the link program hands Wild files and gets a finished module back, and adding a section afterwards would mean rewriting the module outside the linker."
+filled_by = "patches/wild/0002-merge-producers-sections.patch"
+tested_by = "programs/link/tests/debug-positions (the producers lines) and the shape comparison (the section is there, and the order of name, producers and target_features), through programs/link/bin/prove"
+upstream_candidate = true

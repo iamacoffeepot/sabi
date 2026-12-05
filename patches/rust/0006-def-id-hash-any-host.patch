@@ -1,0 +1,27 @@
+# 0006-def-id-hash-any-host: branch rp/def-id-hash-any-host of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   rustc_span: under cfg(rp_fills) a DefId is hashed as one 64-bit number on every host
+diff --git a/compiler/rustc_span/src/def_id.rs b/compiler/rustc_span/src/def_id.rs
+index b2b5d2aa2..21e760e3c 100644
+--- a/compiler/rustc_span/src/def_id.rs
++++ b/compiler/rustc_span/src/def_id.rs
+@@ -224,8 +224,8 @@ pub struct DefIndex {
+ ///
+ /// You can create a `DefId` from a `LocalDefId` using `local_def_id.to_def_id()`.
+ #[derive(Clone, PartialEq, Eq, Copy)]
+-// On below-64 bit systems we can simply use the derived `Hash` impl
+-#[cfg_attr(not(target_pointer_width = "64"), derive(Hash))]
++// On below-64 bit systems we can simply use the derived `Hash` impl; under cfg(rp_fills) every host hashes as a 64-bit one
++#[cfg_attr(not(any(target_pointer_width = "64", rp_fills)), derive(Hash))]
+ #[repr(C)]
+ #[rustc_pass_by_value]
+ // We guarantee field order. Note that the order is essential here, see below why.
+@@ -264,7 +264,7 @@ impl !PartialOrd for DefId {}
+ //
+ // On 64-bit big-endian systems, this compiles to a 64-bit rotation by 32 bits, which is still
+ // faster than another `FxHash` round.
+-#[cfg(target_pointer_width = "64")]
++#[cfg(any(target_pointer_width = "64", rp_fills))]
+ impl Hash for DefId {
+     fn hash<H: Hasher>(&self, h: &mut H) {
+         (((self.krate.as_u32() as u64) << 32) | (self.index.as_u32() as u64)).hash(h)

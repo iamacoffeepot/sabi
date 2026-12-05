@@ -2,16 +2,24 @@
 
 mod check;
 mod command;
+mod fetch;
+mod prepare;
+mod provenance;
+mod toml_lite;
+mod upstreams;
 
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 use check::CheckStep;
+use prepare::PrepareTarget;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Check(Vec<CheckStep>),
+    Fetch(Option<String>),
+    Prepare(PrepareTarget),
     Help,
 }
 
@@ -22,8 +30,8 @@ fn main() -> ExitCode {
             write_usage();
             ExitCode::SUCCESS
         }
-        Ok(Action::Check(steps)) => {
-            if let Err(error) = check::run(&steps) {
+        Ok(action) => {
+            if let Err(error) = dispatch(action) {
                 let _ = writeln!(io::stderr(), "xtask error: {error}");
                 return ExitCode::FAILURE;
             }
@@ -34,6 +42,15 @@ fn main() -> ExitCode {
             write_usage();
             ExitCode::FAILURE
         }
+    }
+}
+
+fn dispatch(action: Action) -> Result<(), String> {
+    match action {
+        Action::Check(steps) => check::run(&steps),
+        Action::Fetch(only) => fetch::run(only.as_deref()),
+        Action::Prepare(target) => prepare::run(target),
+        Action::Help => Ok(()),
     }
 }
 
@@ -48,17 +65,36 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             let steps = check::parse_steps(rest)?;
             Ok(Action::Check(steps))
         }
+        "fetch" => {
+            if rest.len() > 1 {
+                return Err("`fetch` takes at most one upstream name".to_owned());
+            }
+            Ok(Action::Fetch(rest.first().cloned()))
+        }
+        "prepare" => {
+            if rest.len() > 1 {
+                return Err("`prepare` takes at most one target (`emit`, `link`, or `all`)".to_owned());
+            }
+            let target = PrepareTarget::parse(rest.first().map(String::as_str))?;
+            Ok(Action::Prepare(target))
+        }
         other => Err(format!("unknown subcommand `{other}`")),
     }
 }
 
 fn write_usage() {
-    let _ = writeln!(io::stdout(), "Usage:\n  cargo xtask check [fmt | clippy | deny | test]...");
+    let _ = writeln!(
+        io::stdout(),
+        "Usage:\n  \
+         cargo xtask check [fmt | clippy | deny | provenance | test]...\n  \
+         cargo xtask fetch [rust | clif-to-wasm | wild]\n  \
+         cargo xtask prepare [emit | link | all]"
+    );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, CheckStep, parse_args};
+    use super::{Action, CheckStep, PrepareTarget, parse_args};
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -69,19 +105,31 @@ mod tests {
         let parsed = parse_args(&strings(&["check"]));
         assert_eq!(
             parsed,
-            Ok(Action::Check(vec![CheckStep::Fmt, CheckStep::Clippy, CheckStep::Deny, CheckStep::Test,]))
+            Ok(Action::Check(vec![
+                CheckStep::Fmt,
+                CheckStep::Clippy,
+                CheckStep::Deny,
+                CheckStep::Provenance,
+                CheckStep::Test,
+            ]))
         );
     }
 
     #[test]
-    fn named_check_steps_preserve_selection() {
-        let parsed = parse_args(&strings(&["check", "fmt", "test"]));
-        assert_eq!(parsed, Ok(Action::Check(vec![CheckStep::Fmt, CheckStep::Test])));
+    fn named_check_and_prepare_args_parse() {
+        assert_eq!(
+            parse_args(&strings(&["check", "fmt", "provenance"])),
+            Ok(Action::Check(vec![CheckStep::Fmt, CheckStep::Provenance]))
+        );
+        assert_eq!(parse_args(&strings(&["fetch"])), Ok(Action::Fetch(None)));
+        assert_eq!(parse_args(&strings(&["fetch", "wild"])), Ok(Action::Fetch(Some("wild".to_owned()))));
+        assert_eq!(parse_args(&strings(&["prepare", "emit"])), Ok(Action::Prepare(PrepareTarget::Emit)));
     }
 
     #[test]
     fn unknown_subcommand_and_step_return_errors() {
         assert!(parse_args(&strings(&["nope"])).is_err());
         assert!(parse_args(&strings(&["check", "nope"])).is_err());
+        assert!(parse_args(&strings(&["prepare", "nope"])).is_err());
     }
 }

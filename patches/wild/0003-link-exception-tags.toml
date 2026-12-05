@@ -1,0 +1,35 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:286-287"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:432-432",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:968-968",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1027-1027",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1049-1049",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1136-1136",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1171-1171",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1249-1249",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1444-1445",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:55-55",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:143-143",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:156-158",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:520-520",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:1031-1031",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:1133-1134",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2319-2319",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2598-2598",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2609-2609",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2670-2670",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2694-2698",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2900-2900",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2963-2963",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3643-3643",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:5051-5051",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6445-6445",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:7815-7816",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:8194-8195",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:8353-8357",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:8411-8411",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. Wild refuses every object that uses WASM exceptions: a tag import stops the layout ('Wasm tag imports are not emitted') and a tag relocation stops the writer ('event index relocations are not supported yet'); a tag section in an input is read past and never written. So no object compiled with panic=unwind links. The patch reads each object's tags (imports, then its tag section), gives an undefined tag symbol the name of its import so it resolves by name like a function, resolves every tag that live code refers to through the symbol table Wild already keeps (weak and strong definitions of one name come to one tag; a weak definition that loses asks for the winner's object), numbers the module's tags (imports first, then definitions in input order), keeps each tag's function type alive through type merging, writes the tag section between the memory and global sections, and resolves R_WASM_TAG_INDEX_LEB. A tag nothing defines is an undefined symbol, or a tag import where undefined symbols are allowed. It cannot live in our crate: the link program hands Wild files and gets a finished module back, and symbol resolution, the index spaces and the relocation writer are private to libwild. Not done, and refused loudly as before: exporting a tag with --export (rustc never asks for it), and a tag in an input's own export section."
+filled_by = "patches/wild/0003-link-exception-tags.patch"
+tested_by = "programs/link/tests/cases/unwind-guest, unwind-wasi and unwind-pipeline-object, through programs/link/bin/prove"
+upstream_candidate = true

@@ -1,0 +1,30 @@
+# 0105-wasm-libcall-wide-results: branch rp/wasm-libcall-wide-results of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: a library call returns i128 and f128 through a pointer on a WASM target, as the target C ABI does
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+index 7f46b19f7..ad0c31cbf 100644
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -178,6 +178,10 @@ pub(crate) fn lib_call(
+                 (params, args.into())
+             };
+ 
++        // The C ABI of WASM returns `__int128` and `long double` indirectly, and compiler-builtins
++        // is compiled with it. See `classify_ret` in `rustc_target::callconv::wasm`.
++        let indirect_wide_ret = matches!(self.tcx.sess.target.arch, Arch::Wasm32 | Arch::Wasm64);
++
+         let ret_single_i128 = matches!(*returns, [AbiParam { value_type: types::I128, .. }]);
+         let ret_single_f128 = matches!(*returns, [AbiParam { value_type: types::F128, .. }]);
+         if ret_single_i128 && self.tcx.sess.target.is_like_windows {
+@@ -189,8 +193,10 @@ pub(crate) fn lib_call(
+             Cow::Owned(vec![codegen_bitcast(self, types::I128, ret)])
+         } else if (ret_single_i128 && self.tcx.sess.target.arch == Arch::S390x)
+             || (ret_single_f128 && indirect_f128)
++            || ((ret_single_i128 || ret_single_f128) && indirect_wide_ret)
+         {
+-            // Return x86_64 Windows f128 and s390x i128 indirectly (sret in LLVM terminology).
++            // Return x86_64 Windows f128, s390x i128 and WASM i128 and f128 indirectly (sret in
++            // LLVM terminology).
+             let ret_ty = returns[0].value_type;
+             let mut params = params;
+             let mut args = args.to_vec();

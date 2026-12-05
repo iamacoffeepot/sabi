@@ -1,0 +1,9 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/compiler_builtins.rs:14-32"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/compiler_builtins.rs:6-6",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs:3-3",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs:115-121",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). The backend took the result type of the f128 comparison helpers (__eqtf2, __netf2, __lttf2, __letf2, __gttf2, __getf2) from a constant chosen by #[cfg(target_arch)] and #[cfg(target_pointer_width)], which describe the machine the compiler was built for. A 64-bit build of the compiler declared the helpers as returning i64 when compiling for wasm32, where compiler-builtins defines them as returning i32, so one input gave two results by host and compiler_builtins itself failed to lower. The constant becomes a function of the session's target that follows the rule in library/compiler-builtins/compiler-builtins/src/float/cmp.rs:15-29. The logic sits inside the backend's own lowering of a float comparison, which our crate calls whole and cannot reach into."
+filled_by = "programs/analyse/lower/samples/f128-compare"
+upstream_candidate = true

@@ -1,0 +1,5 @@
+upstream = "rust@1.100.1:compiler/rustc_session/src/session.rs:1274-1328"
+also = ["rust@1.100.1:compiler/rustc_session/src/session.rs:1896-1916"]
+hole = "The destination of the JSON diagnostic emitters rustc_session builds (default_emitter for a session, mk_emitter for an EarlyDiagCtxt), fixed to the process's standard error. The parse-session hook of rustc_interface can swap a session's emitter only after the session is built and `--cfg` is parsed, and an EarlyDiagCtxt has no hook at all, so option errors and early warnings never reached a driver that collects diagnostics in memory. The patch adds a socket: `rustc_session::set_json_diagnostics_destination`. Unset, the behaviour is upstream's."
+filled_by = "programs/analyse/driver/src/diagnostics.rs"
+upstream_candidate = true

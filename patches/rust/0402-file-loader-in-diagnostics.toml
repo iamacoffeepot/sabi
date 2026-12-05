@@ -1,0 +1,10 @@
+upstream = "rust@1.100.1:compiler/rustc_parse/src/lib.rs:155-155"
+also = [
+    "rust@1.100.1:compiler/rustc_resolve/src/diagnostics/impls.rs:3365-3365",
+    "rust@1.100.1:compiler/rustc_resolve/src/diagnostics/impls.rs:3376-3376",
+    "rust@1.100.1:compiler/rustc_span/src/source_map.rs:279-279",
+]
+hole = "Two diagnostics read the host's file system directly where every other read of a source file goes through the session's FileLoader: the note that says which byte of a file is not UTF-8 (std::fs::read in new_parser_from_file) and the suggestion to declare a module whose file exists (Path::exists in undeclared_module_exists). A driver that serves the crate's sources from memory then loses the note and gets the other suggestion. The patch routes both through the source map: SourceMap::file_exists, which exists, and a new SourceMap::read_binary_file, which reads through the loader without adding the file to the map, so dep-info is as before. The logic is in the patch because the two calls are inside upstream functions and no crate of ours could supply them. The directory listing in the same function of rustc_parse (std::fs::read_dir, for `you might have meant to open`) is not routed: the FileLoader has no call that lists a directory."
+filled_by = "programs/analyse/driver/src/source/loader.rs"
+tested_by = "programs/analyse/driver/bin/prove, cases diagnostics-not-utf8 and diagnostics-undeclared-module-file (and their module- forms): the program's diagnostics equal native rustc's with the crate's sources served from memory."
+upstream_candidate = true

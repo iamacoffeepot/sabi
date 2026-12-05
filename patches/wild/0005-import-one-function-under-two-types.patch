@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Sat, 5 Dec 2026 06:05:59 +0000
+Subject: [PATCH] feat(wasm): Import one function under two types
+
+Two objects that import the same module and field with different function
+types were refused with "conflicting types for import". The imports are
+separate symbols (rustc mangles the symbol of an item declared under
+`#[link(wasm_import_module)]`), a module may import one field twice, and
+wasm-ld writes one import per type.
+
+Share an import between objects only when module, field and type are all
+equal.
+---
+ libwild/src/wasm.rs | 20 ++++++++------------
+ 1 file changed, 8 insertions(+), 12 deletions(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index b7d579e8..bd0656f0 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -3394,7 +3394,7 @@ fn collect_shared_unresolved_imports<'data>(
+ 
+     let mut functions: Vec<SharedFunctionImport<'data>> = Vec::new();
+     let mut globals: Vec<SharedGlobalImport<'data>> = Vec::new();
+-    let mut func_key_to_idx: HashMap<(&str, &str), u32> = HashMap::new();
++    let mut func_key_to_idx: HashMap<(&str, &str, &wasmparser::FuncType), u32> = HashMap::new();
+     let mut global_key_to_idx: HashMap<(&str, &str), u32> = HashMap::new();
+     let mut function_indices = Vec::with_capacity(inputs.len());
+     let mut global_indices = Vec::with_capacity(inputs.len());
+@@ -3418,18 +3418,14 @@ fn collect_shared_unresolved_imports<'data>(
+                 import.module,
+                 import.name
+             );
+-            let key = (import.module, import.name);
++            // One import per module, name and type. Two objects may import one host function
++            // under two types, and each keeps the import of the type its calls were compiled for.
++            let key = (
++                import.module,
++                import.name,
++                &input.types[local_type_index as usize],
++            );
+             let shared_idx = if let Some(&idx) = func_key_to_idx.get(&key) {
+-                let existing = &functions[idx as usize];
+-                let existing_ty =
+-                    &inputs[existing.first_object].types[existing.local_type_index as usize];
+-                let this_ty = &input.types[local_type_index as usize];
+-                ensure!(
+-                    existing_ty == this_ty,
+-                    "conflicting types for import `{}`.`{}`",
+-                    import.module,
+-                    import.name
+-                );
+                 idx
+             } else {
+                 let idx =

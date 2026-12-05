@@ -1,0 +1,96 @@
+diff --git a/src/legalize_abi.rs b/src/legalize_abi.rs
+index bd72664..482306f 100644
+--- a/src/legalize_abi.rs
++++ b/src/legalize_abi.rs
+@@ -12,8 +12,9 @@ use alloc::vec::Vec;
+ use cranelift_codegen::cursor::{Cursor, FuncCursor};
+ use cranelift_codegen::entity::SecondaryMap;
+ use cranelift_codegen::ir::{
+-    AbiParam, ArgumentPurpose, Function, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode,
+-    Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value, types,
++    AbiParam, ArgumentPurpose, BlockArg, Function, Inst, InstBuilder, InstructionData,
++    MemFlagsData, Opcode, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, Type, Value,
++    types,
+ };
+ 
+ /// Number of wasm scalar values needed to represent `ps`.
+@@ -79,8 +80,12 @@ pub(crate) fn demote(func: &mut Function, ptr: Type) -> Result<()> {
+     let (own_offsets, _) = layout(own.iter().map(|p| p.value_type));
+ 
+     let mut demoted_sigs = SecondaryMap::new();
++    // What each demoted signature returned: a `try_call` has no result
++    // values to read the types from.
++    let mut returned: SecondaryMap<SigRef, Vec<AbiParam>> = SecondaryMap::new();
+     for (sig_ref, sig) in func.dfg.signatures.iter_mut() {
+         if needs_demotion(sig) {
++            returned[sig_ref] = sig.returns.clone();
+             *sig = demoted(sig, ptr);
+             demoted_sigs[sig_ref] = true;
+         }
+@@ -137,6 +142,52 @@ pub(crate) fn demote(func: &mut Function, ptr: Type) -> Result<()> {
+                     }
+                     pos.prev_inst();
+                 }
++                Opcode::TryCall | Opcode::TryCallIndirect => {
++                    // The results are loaded in a new block on the normal
++                    // edge, which passes them on in place of `retN`.
++                    let (offsets, size) = layout(returned[sig_ref].iter().map(|p| p.value_type));
++                    let slot = *area.get_or_insert_with(|| {
++                        pos.func.create_sized_stack_slot(StackSlotData::new(
++                            StackSlotKind::ExplicitSlot,
++                            0,
++                            4,
++                        ))
++                    });
++                    let data = &mut pos.func.sized_stack_slots[slot];
++                    data.size = data.size.max(size);
++                    let addr = pos.ins().stack_addr(ptr, slot, 0);
++                    insert_first_arg(pos.func, inst, addr);
++
++                    let exception = match pos.func.dfg.insts[inst] {
++                        InstructionData::TryCall { exception, .. }
++                        | InstructionData::TryCallIndirect { exception, .. } => exception,
++                        _ => unreachable!("not a try_call"),
++                    };
++                    let Some(block) = pos.current_block() else {
++                        return error::unsupported("try_call outside a block");
++                    };
++                    let landing = pos.func.dfg.make_block();
++                    pos.func.layout.insert_block_after(landing, block);
++                    let normal = *pos.func.dfg.exception_tables[exception].normal_return();
++                    let target = normal.block(&pos.func.dfg.value_lists);
++                    let passed: Vec<BlockArg> = normal.args(&pos.func.dfg.value_lists).collect();
++                    pos.goto_bottom(landing);
++                    let mut loaded = Vec::with_capacity(offsets.len());
++                    for (p, &off) in returned[sig_ref].iter().zip(&offsets) {
++                        loaded.push(pos.ins().load(p.value_type, flags, addr, off as i32));
++                    }
++                    let passed: Vec<BlockArg> = passed
++                        .into_iter()
++                        .map(|a| match a {
++                            BlockArg::TryCallRet(i) => BlockArg::Value(loaded[i as usize]),
++                            other => other,
++                        })
++                        .collect();
++                    pos.ins().jump(target, &passed);
++                    let to_landing = pos.func.dfg.block_call(landing, &[] as &[BlockArg]);
++                    *pos.func.dfg.exception_tables[exception].normal_return_mut() = to_landing;
++                    pos.goto_inst(inst);
++                }
+                 Opcode::ReturnCall | Opcode::ReturnCallIndirect => {
+                     let Some(p) = ret_ptr else {
+                         return error::unsupported(
+@@ -158,8 +209,11 @@ fn insert_first_arg(func: &mut Function, inst: Inst, v: Value) {
+     let dfg = &mut func.dfg;
+     let pool = &mut dfg.value_lists;
+     match &mut dfg.insts[inst] {
+-        InstructionData::Call { args, .. } => args.insert(0, v, pool),
+-        InstructionData::CallIndirect { args, .. } => args.insert(1, v, pool),
++        InstructionData::Call { args, .. } | InstructionData::TryCall { args, .. } => {
++            args.insert(0, v, pool)
++        }
++        InstructionData::CallIndirect { args, .. }
++        | InstructionData::TryCallIndirect { args, .. } => args.insert(1, v, pool),
+         _ => unreachable!("not a call"),
+     }
+ }

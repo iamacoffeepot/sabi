@@ -1,0 +1,19 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3856-3856"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:1101-1101",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2610-2610",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2763-2763",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:2901-2901",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3728-3728",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:4041-4041",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:4051-4051",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:4095-4095",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6082-6082",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6497-6497",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:8412-8412",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm_writer.rs:1517-1517",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. Where one object declares a function with one WASM type and another defines it with a different one, Wild joins the call to the definition as it is: the module does not validate and nothing is reported (found by team sysroot, teams/link/inbox/sysroot-invalid-module-no-diagnostic.md). The same happens when a weak definition loses to a definition of another type. The patch adds one pass after import resolution (absorb_signature_mismatch_imports, called where the weak-undefined stubs are made): it compares the type of every undefined function symbol, and of every weak function definition that lost, with the type of the definition the symbol table resolves it to; on a difference it warns in wasm-ld's words ('function signature mismatch: <name>', then '>>> defined as <type> in <file>' for each side), once per definition and other type, live or not; a live reference is resolved to an `unreachable` stub of the type it was compiled for (the stub machinery Wild has for undefined weak functions, WeakUndefFunctionStub), named `signature_mismatch:<symbol>` in the name section; a weak loser's symbol is redirected to its stub after fill_function_symbol_redirects. A symbol whose definition is another kind of thing is an error in wasm-ld's words ('symbol type mismatch'). To know the type of a definition that garbage collection removed, each object's layout input keeps the type index of every function it defines (defined_function_types). It cannot live in our crate: symbol resolution, the import resolutions and the function index space are private to libwild. Written from rust-lld's observed output (the message text, one warning per type, the stub's name, the null table entry for a mismatched function's address); no wasm-ld source is carried. Not the same as the reference, and recorded in programs/link/README.md: several mismatched symbols are reported in input order where rust-lld's order follows its own hash table, and a weak loser's name is still exported (the winner) where rust-lld exports nothing under it."
+filled_by = "patches/wild/0004-warn-about-a-function-signature-mismatch-and-link-a-stub.patch"
+tested_by = "programs/link/tests/cases/signature-mismatch (and its four lint-level variants) and signature-mismatch-weak, through programs/link/bin/prove"
+upstream_candidate = true

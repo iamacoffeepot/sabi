@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Fri, 4 Dec 2026 22:12:17 -0700
+Subject: [PATCH] feat(wasm): Link exception tags
+
+---
+ libwild/src/wasm.rs        | 185 +++++++++++++++++++++++++++++++++++--
+ libwild/src/wasm_writer.rs |  42 ++++++++-
+ 2 files changed, 215 insertions(+), 12 deletions(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index 14c17997..d084a6e9 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -52,6 +52,7 @@ use wasmparser::GlobalType;
+ use wasmparser::ImportSectionReader;
+ use wasmparser::MemorySectionReader;
+ use wasmparser::MemoryType;
++use wasmparser::TagSectionReader;
+ use wasmparser::TypeRef;
+ use wasmparser::TypeSectionReader;
+ 
+@@ -140,6 +141,7 @@ define_wasm_sections! {
+     (WasmFunction, WASM_FUNCTION, b"function"),
+     (WasmTable, WASM_TABLE, b"table"),
+     (WasmMemory, WASM_MEMORY, b"memory"),
++    (WasmTag, WASM_TAG, b"tag"),
+     (WasmGlobal, WASM_GLOBAL, b"global"),
+     (WasmExport, WASM_EXPORT, b"export"),
+     (WasmStart, WASM_START, b"start"),
+@@ -154,8 +156,8 @@ define_wasm_sections! {
+     (WasmTargetFeatures, WASM_TARGET_FEATURES, b"target_features"),
+ }
+ 
+-/// Size of a `[Option<u32>; _]` lookup indexed by a standard section id through `data_count`.
+-pub(crate) const STANDARD_SECTION_LOOKUP_LEN: usize = object::wasm::SEC_DATA_COUNT.0 as usize + 1;
++/// Size of a `[Option<u32>; _]` lookup indexed by a standard section id through `tag`.
++pub(crate) const STANDARD_SECTION_LOOKUP_LEN: usize = object::wasm::SEC_TAG.0 as usize + 1;
+ 
+ /// Name of the indirect function table (`--export-table` / `--import-table`).
+ const INDIRECT_FUNCTION_TABLE_NAME: &str = "__indirect_function_table";
+@@ -520,6 +522,7 @@ impl<'data> File<'data> {
+         memory_section_reader, object::wasm::SEC_MEMORY.0, MemorySectionReader;
+         export_section_reader, object::wasm::SEC_EXPORT.0, ExportSectionReader;
+         type_section_reader, object::wasm::SEC_TYPE.0, TypeSectionReader;
++        tag_section_reader, object::wasm::SEC_TAG.0, TagSectionReader;
+     }
+ 
+     /// Type indices of functions defined in this module (excluding imports), in `function`
+@@ -1030,6 +1033,8 @@ pub(crate) struct WasmLayout<'data> {
+     pub(crate) imports: Vec<OutputImport<'data>>,
+     pub(crate) function_type_indices: Vec<u32>,
+     pub(crate) globals: Vec<OutputGlobal<'data>>,
++    /// Output type index of each tag the module defines, in tag index order after tag imports.
++    pub(crate) tags: Vec<u32>,
+     pub(crate) exports: Vec<OutputExport<'data>>,
+     pub(crate) function_bodies: Vec<WasmFunctionBody<'data>>,
+     pub(crate) memories: Vec<MemoryType>,
+@@ -1132,7 +1137,9 @@ pub(crate) fn count_output_imports(layout: &WasmLayout<'_>) -> (usize, usize) {
+         match import.entity {
+             OutputImportEntity::Function { .. } => functions += 1,
+             OutputImportEntity::Global(_) => globals += 1,
+-            OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
++            OutputImportEntity::Memory(_)
++            | OutputImportEntity::Table(_)
++            | OutputImportEntity::Tag { .. } => {}
+         }
+     }
+     (functions, globals)
+@@ -2318,6 +2325,8 @@ pub(crate) struct WasmObjectIndexMap {
+     pub(crate) got_func_globals: Vec<Option<u32>>,
+     pub(crate) function_symbol_redirects: Vec<Option<u32>>,
+     pub(crate) undefined_globals: Vec<bool>,
++    /// Output tag index by linking symbol index. Empty when the object's live code names no tag.
++    pub(crate) tag_indices: Vec<u32>,
+ }
+ 
+ impl WasmObjectIndexMap {
+@@ -2597,6 +2606,15 @@ fn wasm_gc_unit_for_symbol(file: &File<'_>, symbol: &WasmSymbol) -> Option<WasmG
+     }
+ }
+ 
++/// A tag in an input object's tag index space: the tags it imports, then its tag section's.
++#[derive(Debug, Copy, Clone)]
++struct WasmInputTag<'data> {
++    /// Index in the object's type section of the function type that gives the tag's parameters.
++    type_index: u32,
++    /// Module and field the object imports the tag under. `None` for a tag it defines.
++    import: Option<(&'data str, &'data str)>,
++}
++
+ #[derive(Debug)]
+ struct WasmObjectLayoutInput<'data> {
+     /// Input module bytes.
+@@ -2608,6 +2626,7 @@ struct WasmObjectLayoutInput<'data> {
+     live_global_imports: Vec<bool>,
+     memory_imports: Vec<MemoryType>,
+     table_imports: Vec<wasmparser::TableType>,
++    tags: Vec<WasmInputTag<'data>>,
+     module_functions: Vec<u32>,
+     globals: Vec<OutputGlobal<'data>>,
+     exports: Vec<OutputExport<'data>>,
+@@ -2669,6 +2688,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
+         let mut global_imports = Vec::new();
+         let mut memory_imports = Vec::new();
+         let mut table_imports = Vec::new();
++        let mut tags = Vec::new();
+         if let Some(imports) = file.import_section_reader()? {
+             for import in imports.into_imports() {
+                 let import = import?;
+@@ -2693,10 +2713,21 @@ impl<'data> WasmObjectLayoutInput<'data> {
+                     TypeRef::Memory(memory) => {
+                         memory_imports.push(memory);
+                     }
+-                    TypeRef::Tag(_) => bail!("Wasm tag imports are not emitted"),
++                    TypeRef::Tag(tag) => tags.push(WasmInputTag {
++                        type_index: tag.func_type_idx,
++                        import: Some((import.module, import.name)),
++                    }),
+                 }
+             }
+         }
++        if let Some(tag_section) = file.tag_section_reader()? {
++            for tag in tag_section {
++                tags.push(WasmInputTag {
++                    type_index: tag?.func_type_idx,
++                    import: None,
++                });
++            }
++        }
+ 
+         let live_function_imports = if layout.gc_states_ready {
+             layout.gc_function_imports.clone()
+@@ -2898,6 +2929,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
+             live_global_imports,
+             memory_imports,
+             table_imports,
++            tags,
+             module_functions,
+             globals,
+             exports,
+@@ -2961,6 +2993,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
+             got_func_globals: Vec::new(),
+             function_symbol_redirects: Vec::new(),
+             undefined_globals: Vec::new(),
++            tag_indices: Vec::new(),
+         };
+ 
+         for (i, resolution) in resolutions.function_resolutions.iter().enumerate() {
+@@ -3641,6 +3674,124 @@ fn resolve_one_import<'data>(
+     }
+ }
+ 
++/// What a reference to a tag resolves to.
++#[derive(Clone, Copy)]
++enum TagSource<'data> {
++    /// The object and the index in its tag index space of the definition.
++    Defined(usize, u32),
++    /// The module and field of an import, when no input defines the tag.
++    Imported(&'data str, &'data str),
++}
++
++/// Number the output's tag index space and resolve every reference to it.
++///
++/// A tag is kept when live code refers to it through `R_WASM_TAG_INDEX_LEB`. All symbols that
++/// resolve to one definition share one output tag, so a weak definition in each object that throws
++/// and a strong one in a library come to a single tag. A tag no input defines is an undefined
++/// symbol. Where those are allowed it is imported under the name its object gave. Imported tags
++/// come first, then defined tags in input order.
++///
++/// Fills `tag_indices` of each object that refers to a tag, appends the tag imports to `imports`
++/// and returns the output type index of each defined tag.
++fn layout_tags<'data>(
++    inputs: &[WasmObjectLayoutInput<'data>],
++    index_maps: &mut [WasmObjectIndexMap],
++    imports: &mut Vec<OutputImport<'data>>,
++    symbol_db: &SymbolDb<'data, Wasm>,
++    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
++) -> Result<Vec<u32>> {
++    let mut imported: indexmap::IndexMap<(&'data str, &'data str), u32> = Default::default();
++    let mut defined: std::collections::BTreeMap<(usize, u32), u32> = Default::default();
++    // Per reference: the object, its linking symbol index and what the symbol resolves to.
++    let mut references: Vec<(usize, usize, TagSource<'data>)> = Vec::new();
++    let mut errors = Vec::new();
++
++    for (object_index, input) in inputs.iter().enumerate() {
++        let first_of_object = references.len();
++        for reloc in &input.code_relocations {
++            let symbol_index = reloc.r_index as usize;
++            if reloc.r_type != object::wasm::R_WASM_EVENT_INDEX_LEB
++                || references[first_of_object..]
++                    .iter()
++                    .any(|reference| reference.1 == symbol_index)
++            {
++                continue;
++            }
++            let sym = input
++                .symbols
++                .get(symbol_index)
++                .filter(|sym| sym.kind == object::wasm::SYM_TYPE_EVENT)
++                .context("R_WASM_TAG_INDEX_LEB references non-tag symbol")?;
++            let name = wasm_symbol_name_str(input.data, sym).unwrap_or("<unnamed>");
++            let tag = input
++                .tags
++                .get(sym.index as usize)
++                .with_context(|| format!("Wasm tag symbol `{name}` has no tag"))?;
++            let type_index = remap_wasm_index(
++                &index_maps[object_index].type_indices,
++                tag.type_index,
++                "type",
++            )?;
++
++            let def_id = symbol_db.definition(input.symbol_id_range.offset_to_id(symbol_index));
++            let definition = file_id_to_index
++                .get(&symbol_db.file_id_for_symbol(def_id))
++                .and_then(|&def_object| {
++                    let def_input = &inputs[def_object];
++                    let def_sym =
++                        &def_input.symbols[def_input.symbol_id_range.id_to_offset(def_id)];
++                    (def_sym.kind == object::wasm::SYM_TYPE_EVENT && !def_sym.is_undefined())
++                        .then_some((def_object, def_sym.index))
++                });
++            let (source, first_type_index) = match (definition, tag.import) {
++                (Some(key), _) => (
++                    TagSource::Defined(key.0, key.1),
++                    *defined.entry(key).or_insert(type_index),
++                ),
++                (None, Some(import)) => {
++                    if !imported.contains_key(&import) {
++                        let file = symbol_db.file(input.file_id);
++                        errors.push(format!("{file}: undefined symbol: {name}"));
++                    }
++                    (
++                        TagSource::Imported(import.0, import.1),
++                        *imported.entry(import).or_insert(type_index),
++                    )
++                }
++                (None, None) => bail!("Wasm tag symbol `{name}` has no definition"),
++            };
++            ensure!(
++                first_type_index == type_index,
++                "Wasm tag `{name}` is declared with two signatures"
++            );
++            references.push((object_index, symbol_index, source));
++        }
++    }
++    emit_unresolved_symbol_diagnostics(errors, symbol_db)?;
++
++    for (&(module, name), &type_index) in &imported {
++        imports.push(OutputImport {
++            module,
++            name,
++            entity: OutputImportEntity::Tag { type_index },
++        });
++    }
++    for (object_index, symbol_index, source) in references {
++        let output_index = match source {
++            TagSource::Imported(module, name) => imported.get_index_of(&(module, name)),
++            TagSource::Defined(object, tag) => {
++                Some(imported.len() + defined.range(..(object, tag)).count())
++            }
++        };
++        let tag_indices = &mut index_maps[object_index].tag_indices;
++        tag_indices.resize(inputs[object_index].symbols.len(), WASM_DEAD_INDEX);
++        tag_indices[symbol_index] = output_index
++            .and_then(|index| u32::try_from(index).ok())
++            .context("too many Wasm tags")?;
++    }
++    Ok(defined.into_values().collect())
++}
++
+ fn linker_defined_from_prelude_def(
+     def_id: crate::symbol_db::SymbolId,
+     expected_kind: object::wasm::SymbolKind,
+@@ -5049,6 +5200,12 @@ fn live_local_types(
+         if reloc.r_type == object::wasm::R_WASM_TYPE_INDEX_LEB {
+             mark_local_type_live(&mut live, reloc.r_index)?;
+         }
++        if reloc.r_type == object::wasm::R_WASM_EVENT_INDEX_LEB
++            && let Some(sym) = input.symbols.get(reloc.r_index as usize)
++            && let Some(tag) = input.tags.get(sym.index as usize)
++        {
++            mark_local_type_live(&mut live, tag.type_index)?;
++        }
+     }
+     Ok(live)
+ }
+@@ -6443,6 +6600,13 @@ where
+             timing_phase!("Merge Wasm section lists");
+             layout.output_types = merged.types;
+             layout.imports = shared_imports.to_output_imports(&merged.object_type_indices)?;
++            layout.tags = layout_tags(
++                &layout_inputs,
++                &mut layout.object_index_maps,
++                &mut layout.imports,
++                symbol_db,
++                &file_id_to_index,
++            )?;
+             for (input, index_map) in layout_inputs
+                 .iter_mut()
+                 .zip(layout.object_index_maps.iter())
+@@ -7817,7 +7981,7 @@ fn parse_wasm_module<'data>(input: &'data [u8]) -> Result<File<'data>> {
+                     .map_err(|err| crate::error!("invalid Wasm target_features section: {err}"))?;
+                 target_features.extend(parse_target_features_payload(data)?);
+             }
+-        } else if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_DATA_COUNT.0).contains(&id) {
++        } else if (object::wasm::SEC_TYPE.0..=object::wasm::SEC_TAG.0).contains(&id) {
+             standard_section_index[id as usize] = Some(sections.len() as u32);
+         }
+ 
+@@ -8196,7 +8360,9 @@ fn note_wasm_reloc_edge<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
+         if sym.is_weak()
+             && matches!(
+                 sym.kind,
+-                object::wasm::SYM_TYPE_FUNCTION | object::wasm::SYM_TYPE_DATA
++                object::wasm::SYM_TYPE_FUNCTION
++                    | object::wasm::SYM_TYPE_DATA
++                    | object::wasm::SYM_TYPE_EVENT
+             )
+         {
+             send_wasm_definition_request::<A>(
+@@ -8355,10 +8521,8 @@ fn wasm_symbol_from_object(
+     };
+ 
+     let skip_name = kind == object::wasm::SYM_TYPE_SECTION
+-        || (matches!(
+-            kind,
+-            object::wasm::SYM_TYPE_EVENT | object::wasm::SYM_TYPE_TABLE
+-        ) && flags.contains(object::wasm::SYM_UNDEFINED)
++        || (kind == object::wasm::SYM_TYPE_TABLE
++            && flags.contains(object::wasm::SYM_UNDEFINED)
+             && !flags.contains(object::wasm::SYM_EXPLICIT_NAME));
+     if !skip_name {
+         let name = symbol
+@@ -8413,6 +8577,7 @@ mod tests {
+             live_global_imports: Vec::new(),
+             memory_imports: Vec::new(),
+             table_imports: Vec::new(),
++            tags: Vec::new(),
+             module_functions: Vec::new(),
+             globals: Vec::new(),
+             exports: Vec::new(),
+diff --git a/libwild/src/wasm_writer.rs b/libwild/src/wasm_writer.rs
+index 7d5e34cf..58a76b99 100644
+--- a/libwild/src/wasm_writer.rs
++++ b/libwild/src/wasm_writer.rs
+@@ -284,7 +284,11 @@ fn resolve_reloc(
+             }
+         }
+         object::wasm::R_WASM_EVENT_INDEX_LEB => {
+-            bail!("event index relocations are not supported yet");
++            ensure!(
++                sym.kind == object::wasm::SYM_TYPE_EVENT,
++                "R_WASM_TAG_INDEX_LEB references non-tag symbol"
++            );
++            remap_wasm_index(&index_map.tag_indices, reloc.r_index, "tag")
+         }
+         object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
+             bail!("function offset relocations are not supported yet");
+@@ -430,6 +434,10 @@ fn write_metadata_sections(
+         encoded.memory.as_ref(),
+         section_buffers.get_mut(output_section_id::WASM_MEMORY),
+     )?;
++    copy_encoded_section(
++        encoded.tag.as_ref(),
++        section_buffers.get_mut(output_section_id::WASM_TAG),
++    )?;
+     copy_encoded_section(
+         encoded.global.as_ref(),
+         section_buffers.get_mut(output_section_id::WASM_GLOBAL),
+@@ -970,6 +978,9 @@ pub(crate) fn build_import_section(imports: &[OutputImport<'_>]) -> Result<Impor
+             OutputImportEntity::Table(ty) => {
+                 wasm_encoder::EntityType::Table(convert_table_type(ty)?)
+             }
++            OutputImportEntity::Tag { type_index } => {
++                wasm_encoder::EntityType::Tag(exception_tag_type(type_index))
++            }
+         };
+         section.import(import.module, import.name, entity);
+     }
+@@ -1029,6 +1040,23 @@ pub(crate) fn build_memory_section(memories: &[wasmparser::MemoryType]) -> Memor
+     section
+ }
+ 
++/// Build a `tag` section. Each entry is the (output) type index of a tag the module defines.
++pub(crate) fn build_tag_section(type_indices: &[u32]) -> wasm_encoder::TagSection {
++    let mut section = wasm_encoder::TagSection::new();
++    for &type_index in type_indices {
++        section.tag(exception_tag_type(type_index));
++    }
++    section
++}
++
++/// The only kind of tag there is: an exception whose payload is the type's parameters.
++fn exception_tag_type(func_type_idx: u32) -> wasm_encoder::TagType {
++    wasm_encoder::TagType {
++        kind: wasm_encoder::TagKind::Exception,
++        func_type_idx,
++    }
++}
++
+ /// Build an `export` section.
+ pub(crate) fn build_export_section(exports: &[OutputExport<'_>]) -> ExportSection {
+     let mut section = ExportSection::new();
+@@ -1051,6 +1079,7 @@ pub(crate) enum OutputImportEntity {
+     Global(wasmparser::GlobalType),
+     Memory(wasmparser::MemoryType),
+     Table(wasmparser::TableType),
++    Tag { type_index: u32 },
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -1138,6 +1167,7 @@ pub(crate) struct EncodedMetadata {
+     ty: Option<Vec<u8>>,
+     import: Option<Vec<u8>>,
+     function: Option<Vec<u8>>,
++    tag: Option<Vec<u8>>,
+     global: Option<Vec<u8>>,
+     export: Option<Vec<u8>>,
+     memory: Option<Vec<u8>>,
+@@ -1174,6 +1204,7 @@ impl EncodedMetadata {
+             crate::wasm::part_id::WASM_MEMORY,
+             self.memory.as_ref(),
+         );
++        add_encoded_section_size(sizes, crate::wasm::part_id::WASM_TAG, self.tag.as_ref());
+         add_encoded_section_size(
+             sizes,
+             crate::wasm::part_id::WASM_GLOBAL,
+@@ -1257,6 +1288,11 @@ pub(crate) fn encode_metadata_sections(
+         }
+     }
+ 
++    if !layout.tags.is_empty() {
++        timing_phase!("Encode Wasm tag section");
++        encoded.tag = Some(encode_wasm_section(&build_tag_section(&layout.tags)));
++    }
++
+     {
+         timing_phase!("Encode Wasm global section");
+         let global_section = build_global_section(&layout.globals)?;
+@@ -1629,7 +1665,9 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
+                     set_name_first_wins(&mut global_names, next_global_import, import.name);
+                     next_global_import += 1;
+                 }
+-                OutputImportEntity::Memory(_) | OutputImportEntity::Table(_) => {}
++                OutputImportEntity::Memory(_)
++                | OutputImportEntity::Table(_)
++                | OutputImportEntity::Tag { .. } => {}
+             }
+         }
+ 

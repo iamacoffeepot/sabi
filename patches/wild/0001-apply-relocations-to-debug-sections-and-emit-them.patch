@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Fri, 4 Dec 2026 21:19:49 -0700
+Subject: [PATCH] feat(wasm): Apply relocations to debug sections and emit them
+
+The .debug_* sections of the inputs were read and could be concatenated,
+but the result was switched off because the values inside them that
+point into the code and into each other were left as the compiler wrote
+them.
+
+Resolve the relocations against each debug section when the sections
+are merged: R_WASM_SECTION_OFFSET_I32 to where that input's piece of the
+named section landed, R_WASM_FUNCTION_OFFSET_I32 to where the function's
+body landed in the output code section, and the index and address kinds
+through the resolver the code and data sections already use. A reference
+to a function, global or data symbol that is not in the output gets the
+value wasm-ld writes for it (-1, or -2 in .debug_ranges and .debug_loc).
+---
+ libwild/src/wasm.rs        |  15 ++--
+ libwild/src/wasm_writer.rs | 152 ++++++++++++++++++++++++++++++++++---
+ 2 files changed, 150 insertions(+), 17 deletions(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index f82b1027..515e8340 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -420,17 +420,18 @@ pub(crate) struct CustomSectionInput<'data> {
+ }
+ 
+ /// A `.debug*` custom section read from an input object.
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone)]
+ pub(crate) struct DebugSectionInput<'data> {
+     /// The section name, e.g. `.debug_info`.
+     pub(crate) name: &'data [u8],
+-    /// Index of this section within the input object's section list.
+-    #[expect(dead_code)]
++    /// Index of this section within the input object's section list. Section symbols name it.
+     pub(crate) section_index: u32,
+     /// Index of the owning object within the object layout inputs.
+     pub(crate) object_index: usize,
+     /// The raw DWARF payload, excluding the custom section's name.
+     pub(crate) data: &'data [u8],
++    /// The object's relocations against this section, with offsets relative to `data`.
++    pub(crate) relocations: Vec<object::wasm::Relocation>,
+ }
+ 
+ macro_rules! wasm_section_reader {
+@@ -492,6 +493,7 @@ impl<'data> File<'data> {
+                     section_index: index as u32,
+                     object_index: 0,
+                     data,
++                    relocations: header.relocations.clone(),
+                 })
+             })
+     }
+@@ -2719,9 +2721,8 @@ impl<'data> WasmObjectLayoutInput<'data> {
+             )
+         };
+ 
+-        // TODO(wasm): Relocations targeting `.debug*` are not applied yet. The sections are
+-        // emitted (see `build_debug_section`), but until their relocations are resolved, the
+-        // emitted debug info points at stale offsets.
++        // Relocations targeting `.debug*` are applied when the sections are merged (see
++        // `build_debug_section`). Those targeting any other custom section are not supported.
+         let has_unsupported_non_code_relocs =
+             file.sections.iter().enumerate().any(|(index, section)| {
+                 if section.relocations.is_empty() {
+@@ -6812,7 +6813,7 @@ where
+                 input
+                     .debug_sections
+                     .iter()
+-                    .copied()
++                    .cloned()
+                     .map(move |mut section| {
+                         section.object_index = object_index;
+                         section
+diff --git a/libwild/src/wasm_writer.rs b/libwild/src/wasm_writer.rs
+index 03b1e421..14146de6 100644
+--- a/libwild/src/wasm_writer.rs
++++ b/libwild/src/wasm_writer.rs
+@@ -10,11 +10,11 @@ use crate::platform::Arch;
+ use crate::timing_phase;
+ use crate::verbose_timing_phase;
+ use crate::wasm::CustomSectionInput;
+-use crate::wasm::DebugSectionInput;
+ use crate::wasm::OutputDataChunk;
+ use crate::wasm::OutputDataSegment;
+ use crate::wasm::WASM_DEAD_INDEX;
+ use crate::wasm::Wasm;
++use crate::wasm::WasmDataAddress;
+ use crate::wasm::WasmFunctionBody;
+ use crate::wasm::WasmGotMemSource;
+ use crate::wasm::WasmInputTargetFeature;
+@@ -29,6 +29,7 @@ use crate::wasm::output_section_id;
+ use crate::wasm::remap_wasm_index;
+ use crate::wasm::tls_reloc_value;
+ use crate::wasm::wasm_symbol_name_str;
++use hashbrown::HashMap;
+ use hashbrown::HashSet;
+ use leb128::write::signed_len as sleb128_size;
+ use leb128::write::unsigned_len as uleb128_size;
+@@ -1328,9 +1329,9 @@ pub(crate) fn encode_metadata_sections(
+         encoded.custom = build_custom_sections(&layout.custom_sections)?;
+     }
+ 
+-    // TODO(wasm): Enable this when full debug info lands
+-    if false {
+-        encoded.debug = build_debug_section(&layout.debug_sections)?;
++    {
++        timing_phase!("Encode Wasm debug sections");
++        encoded.debug = build_debug_section(layout)?;
+     }
+ 
+     Ok(encoded)
+@@ -1373,24 +1374,155 @@ fn build_custom_sections(sections: &[CustomSectionInput<'_>]) -> Result<Option<V
+     Ok(Some(out))
+ }
+ 
+-fn build_debug_section(sections: &[DebugSectionInput<'_>]) -> Result<Option<Vec<u8>>> {
++/// What wasm-ld writes for a DWARF reference to something that is not in the output, so that a
++/// reader does not take it for a valid address. `.debug_ranges` and `.debug_loc` already give
++/// `-1` a meaning, so they get `-2`.
++fn debug_tombstone(section_name: &[u8]) -> u32 {
++    if section_name == b".debug_ranges" || section_name == b".debug_loc" {
++        u32::MAX - 1
++    } else {
++        u32::MAX
++    }
++}
++
++/// For each output function body, the offset within the code section payload of its first byte
++/// after the size prefix. DWARF addresses of a function are relative to that byte.
++fn function_code_offsets(bodies: &[WasmFunctionBody<'_>]) -> Vec<u32> {
++    let mut next = uleb128_size(bodies.len() as u64);
++    bodies
++        .iter()
++        .map(|body| {
++            let start = next + uleb128_size(body.bytes.len() as u64);
++            next = start + body.bytes.len();
++            start as u32
++        })
++        .collect()
++}
++
++/// Where the merged debug sections put each input section, and where the output put each function.
++struct DebugLayout {
++    /// Offset of an input debug section within the merged section of its name, keyed by object
++    /// index and the section's index in that object.
++    section_offsets: HashMap<(usize, u32), u32>,
++    function_offsets: Vec<u32>,
++    function_imports: usize,
++}
++
++/// Resolve a relocation in a debug section of object `object_index` to its output value.
++fn resolve_debug_reloc(
++    layout: &WasmLayout<'_>,
++    debug: &DebugLayout,
++    object_index: usize,
++    reloc: &object::wasm::Relocation,
++    tombstone: u32,
++) -> Result<u32> {
++    let index_map = &layout.object_index_maps[object_index];
++    let symbols = layout.per_object_symbols[object_index];
++    let symbol_offset = reloc.r_index as usize;
++    let sym = symbols
++        .get(symbol_offset)
++        .with_context(|| format!("relocation symbol index {} out of range", reloc.r_index))?;
++
++    let base = match reloc.r_type {
++        object::wasm::R_WASM_SECTION_OFFSET_I32 => {
++            ensure!(
++                sym.kind == object::wasm::SYM_TYPE_SECTION,
++                "R_WASM_SECTION_OFFSET_I32 references non-section symbol"
++            );
++            // An empty section is not in the output. Its only offset is 0.
++            debug
++                .section_offsets
++                .get(&(object_index, sym.index))
++                .copied()
++                .unwrap_or(0)
++        }
++        object::wasm::R_WASM_FUNCTION_OFFSET_I32 => {
++            ensure!(
++                sym.kind == object::wasm::SYM_TYPE_FUNCTION,
++                "R_WASM_FUNCTION_OFFSET_I32 references non-function symbol"
++            );
++            let output_function = index_map
++                .function_symbol_redirects
++                .get(symbol_offset)
++                .copied()
++                .flatten()
++                .or_else(|| index_map.function_indices.get(sym.index as usize).copied())
++                .filter(|&function| function != WASM_DEAD_INDEX);
++            // Imports have no body, and neither does a function removed by GC.
++            let body_offset = output_function
++                .and_then(|function| (function as usize).checked_sub(debug.function_imports))
++                .and_then(|body| debug.function_offsets.get(body));
++            match body_offset {
++                Some(&offset) => offset,
++                None => return Ok(tombstone),
++            }
++        }
++        object::wasm::R_WASM_GLOBAL_INDEX_I32
++            if sym.kind == object::wasm::SYM_TYPE_GLOBAL
++                && index_map.global_indices.get(sym.index as usize) == Some(&WASM_DEAD_INDEX) =>
++        {
++            return Ok(tombstone);
++        }
++        object::wasm::R_WASM_MEMORY_ADDR_I32
++            if index_map.data_addresses.get(symbol_offset) == Some(&WasmDataAddress::Missing) =>
++        {
++            return Ok(tombstone);
++        }
++        _ => resolve_reloc(
++            index_map,
++            reloc,
++            symbols,
++            &layout.function_table_slots,
++            layout.memory_base,
++            layout.table_base,
++            layout.tls_base,
++        )?,
++    };
++    finalize_reloc_value(reloc, base)
++}
++
++/// Concatenate the inputs' debug sections by name and apply their relocations.
++fn build_debug_section(layout: &WasmLayout<'_>) -> Result<Option<Vec<u8>>> {
+     use wasm_encoder::Section as _;
+ 
+     let mut by_name: indexmap::IndexMap<&[u8], Vec<u8>> = indexmap::IndexMap::new();
+-    for section in sections {
++    let mut section_offsets = HashMap::new();
++    for section in &layout.debug_sections {
+         if section.data.is_empty() {
+             continue;
+         }
+-        by_name
+-            .entry(section.name)
+-            .or_default()
+-            .extend_from_slice(section.data);
++        let merged = by_name.entry(section.name).or_default();
++        let offset = u32::try_from(merged.len()).context("Wasm debug section exceeds 4 GiB")?;
++        section_offsets.insert((section.object_index, section.section_index), offset);
++        merged.extend_from_slice(section.data);
+     }
+ 
+     if by_name.is_empty() {
+         return Ok(None);
+     }
+ 
++    let debug = DebugLayout {
++        section_offsets,
++        function_offsets: function_code_offsets(&layout.function_bodies),
++        function_imports: count_output_imports(layout).0,
++    };
++    for section in &layout.debug_sections {
++        let key = (section.object_index, section.section_index);
++        let (Some(&offset), Some(merged)) = (
++            debug.section_offsets.get(&key),
++            by_name.get_mut(section.name),
++        ) else {
++            continue;
++        };
++        let piece = &mut merged[offset as usize..][..section.data.len()];
++        let tombstone = debug_tombstone(section.name);
++        for reloc in &section.relocations {
++            let value =
++                resolve_debug_reloc(layout, &debug, section.object_index, reloc, tombstone)?;
++            apply_relocation(piece, reloc, value)?;
++        }
++    }
++
+     let mut out = Vec::new();
+     for (name, data) in &by_name {
+         let name = std::str::from_utf8(name).context("debug section name is not valid UTF-8")?;

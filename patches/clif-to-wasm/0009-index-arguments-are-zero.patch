@@ -1,0 +1,101 @@
+diff --git a/src/emit.rs b/src/emit.rs
+index d459be1..e3e4f37 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -349,12 +349,21 @@ impl<'ctx> Emitter<'ctx> {
+     /// A call that is a throw of `tag`, which carries `carried` values: of
+     /// the callee's arguments, already on the stack, the last `carried` are
+     /// thrown and the ones before them are dropped.
+-    pub(crate) fn throw(&mut self, tag: TagIndex, sig: &Signature, carried: usize) -> Result<()> {
++    pub(crate) fn throw(
++        &mut self,
++        tag: TagIndex,
++        sig: &Signature,
++        carried: usize,
++        index: Option<Value>,
++    ) -> Result<()> {
+         let (params, _) = wasm_types::wasm_signature(sig, &self.config.module)?;
+         let Some(dropped) = params.len().checked_sub(carried) else {
+             return error::unsupported("throw with fewer arguments than its tag carries");
+         };
+         if dropped != 0 {
++            if !self.is_constant_zero(index) {
++                return error::unsupported("throw whose tag index is not the constant 0");
++            }
+             let kept: Vec<Local> = params[dropped..].iter().map(|&t| self.scratch(t)).collect();
+             for &l in kept.iter().rev() {
+                 self.local_set(l);
+@@ -375,6 +384,21 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
++    /// Whether the leading argument of a call that becomes an instruction on
++    /// index 0 (the tag of a throw, the memory of a memory instruction) is
++    /// the constant 0. The argument is evaluated and dropped, so with any
++    /// other value the instruction would silently act on index 0.
++    fn is_constant_zero(&self, index: Option<Value>) -> bool {
++        let dfg = &self.func.dfg;
++        index.is_some_and(|v| match dfg.value_def(dfg.resolve_aliases(v)) {
++            ValueDef::Result(d, 0) => matches!(
++                dfg.insts[d],
++                D::UnaryImm { opcode: Opcode::Iconst, imm } if imm.bits() == 0
++            ),
++            _ => false,
++        })
++    }
++
+     /// A call that is a memory instruction on memory 0: of the callee's
+     /// arguments, already on the stack, the first is the memory index and is
+     /// dropped.
+@@ -382,7 +406,11 @@ impl<'ctx> Emitter<'ctx> {
+         &mut self,
+         which: crate::MemoryInstruction,
+         sig: &Signature,
++        index: Option<Value>,
+     ) -> Result<()> {
++        if !self.is_constant_zero(index) {
++            return error::unsupported("memory instruction whose memory index is not the constant 0");
++        }
+         let (params, results) = wasm_types::wasm_signature(sig, &self.config.module)?;
+         let address = match self.config.module.address_type {
+             crate::AddressType::I32 => ValType::I32,
+diff --git a/src/lower.rs b/src/lower.rs
+index ce1e486..f2ffc87 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -761,13 +761,13 @@ impl Emitter<'_> {
+                 let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
+                 if let Some((tag, carried)) = self.env.throw_tag(name)? {
+                     // Nothing runs after a throw; code that follows is dead.
+-                    return self.throw(tag, sig, carried);
++                    return self.throw(tag, sig, carried, args.first().copied());
+                 }
+                 if let Some(which) = self.env.memory_instruction(name)? {
+                     if tail {
+                         return error::unsupported("tail call of a memory instruction");
+                     }
+-                    self.memory_instruction(which, sig)?;
++                    self.memory_instruction(which, sig, args.first().copied())?;
+                     return self.call_result(inst);
+                 }
+                 let idx = self.callee_index(func_ref)?;
+diff --git a/src/structure.rs b/src/structure.rs
+index 52cf53e..6b84505 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -480,9 +480,13 @@ impl Structurer<'_> {
+                 match self.e.env.throw_tag(name)? {
+                     // A throw within reach of its own handlers, which catch
+                     // it; what follows the throw is dead code.
+-                    Some((tag, carried)) => self.e.throw(tag, sig, carried)?,
++                    Some((tag, carried)) => {
++                        self.e.throw(tag, sig, carried, direct_args.first().copied())?
++                    }
+                     None => match self.e.env.memory_instruction(name)? {
+-                        Some(which) => self.e.memory_instruction(which, sig)?,
++                        Some(which) => {
++                            self.e.memory_instruction(which, sig, direct_args.first().copied())?
++                        }
+                         None => {
+                             let idx = self.e.callee_index(func_ref)?;
+                             self.e.call(idx, CallKind::Normal);

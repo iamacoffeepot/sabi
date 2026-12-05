@@ -1,0 +1,12 @@
+upstream = "rust@1.100.1:compiler/rustc_session/src/config.rs:3301-3301"
+also = [
+    "rust@1.100.1:compiler/rustc_session/src/config.rs:3402-3402",
+    "rust@1.100.1:compiler/rustc_session/src/config.rs:3433-3433",
+    "rust@1.100.1:compiler/rustc_session/src/config.rs:3438-3438",
+    "rust@1.100.1:compiler/rustc_session/src/config.rs:3443-3443",
+    "rust@1.100.1:compiler/rustc_session/src/config.rs:3459-3459",
+]
+hole = "Four of the types in the impl_dep_tracking_hash_via_hash! list hold a path (PathBuf, LinkerPluginLto, SwitchWithOptPath, OutFileName) and are hashed into the options hash with the standard library's Hash for Path (library/std/src/path.rs:3799-3851), whose result follows the host's pointer width; the options hash is mixed into the crate hash of every crate that writes metadata. The patch takes the four out of the list, puts them back in a second invocation under cfg(not(rp_fills)), and declares the fill's module. Team sysroot could later make this hole and hole 0005 unnecessary by building the module's standard library with Hash for Path fixed (teams/sysroot/inbox/analyse-host-path-hash-in-the-host-library.md)."
+filled_by = "programs/analyse/host/fills/rustc_session/option_path_hash.rs"
+tested_by = "factory/bin/prove, cases option-*: the smoke case ok with one path-valued tracked option at a time, the module's metadata byte for byte against official native rustc's"
+upstream_candidate = true

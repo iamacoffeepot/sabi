@@ -1,0 +1,15 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,10 +16,10 @@
+ all-features = true
+ 
+ [dependencies]
+-cranelift-codegen = { version = "0.138.0", default-features = false }
++cranelift-codegen = { version = "0", default-features = false }
+ hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
+ wasm-encoder = { version = "0.263", default-features = false }
+-cranelift-module = { version = "0.138.0", default-features = false, optional = true }
++cranelift-module = { version = "0", default-features = false, optional = true }
+ 
+ [features]
+ # `cranelift_module::Module` implementation emitting relocatable wasm objects.

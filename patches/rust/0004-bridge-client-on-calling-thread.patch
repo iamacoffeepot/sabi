@@ -1,0 +1,35 @@
+# 0004-bridge-client-on-calling-thread: branch rp/bridge-client-on-calling-thread of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   proc_macro bridge: under cfg(rp_fills) a nested or cross-thread client runs on the calling thread
+diff --git a/library/proc_macro/src/bridge/server.rs b/library/proc_macro/src/bridge/server.rs
+index ff525c6cd..9e3f5c551 100644
+--- a/library/proc_macro/src/bridge/server.rs
++++ b/library/proc_macro/src/bridge/server.rs
+@@ -183,6 +183,10 @@ pub struct MaybeCrossThread {
+ pub const SAME_THREAD: MaybeCrossThread = MaybeCrossThread { cross_thread: false };
+ pub const CROSS_THREAD: MaybeCrossThread = MaybeCrossThread { cross_thread: true };
+ 
++#[cfg(rp_fills)]
++#[path = "../rp_fills/calling_thread_client.rs"]
++mod rp_calling_thread_client;
++
+ impl ExecutionStrategy for MaybeCrossThread {
+     fn run_bridge_and_client(
+         &self,
+@@ -191,6 +195,16 @@ fn run_bridge_and_client(
+         run_client: extern "C" fn(BridgeConfig<'_>) -> Buffer,
+         force_show_panics: bool,
+     ) -> Buffer {
++        #[cfg(rp_fills)]
++        if self.cross_thread || ALREADY_RUNNING_SAME_THREAD.get() {
++            return rp_calling_thread_client::run_client_on_calling_thread(
++                dispatcher,
++                input,
++                run_client,
++                force_show_panics,
++            );
++        }
++
+         if self.cross_thread || ALREADY_RUNNING_SAME_THREAD.get() {
+             let (mut server, mut client) = MessagePipe::new();
+ 

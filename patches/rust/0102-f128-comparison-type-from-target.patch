@@ -1,0 +1,91 @@
+# 0102-f128-comparison-type-from-target: branch rp/f128-comparison-type of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: the result type of an f128 comparison helper follows the target, not the host
+diff --git a/compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs b/compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs
+index 09762f1a4..1b3a9b873 100644
+--- a/compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs
++++ b/compiler/rustc_codegen_cranelift/src/codegen_f16_f128.rs
+@@ -1,6 +1,6 @@
+ use rustc_target::spec::Arch;
+ 
+-use crate::compiler_builtins::CMP_RESULT_TY;
++use crate::compiler_builtins::cmp_result_ty;
+ use crate::prelude::*;
+ 
+ pub(crate) fn f16_to_f32(fx: &mut FunctionCx<'_, '_, '_>, value: Value) -> Value {
+@@ -112,13 +112,14 @@ pub(crate) fn fcmp(fx: &mut FunctionCx<'_, '_, '_>, cc: FloatCC, lhs: Value, rhs
+                 FloatCC::GreaterThanOrEqual => ("__getf2", IntCC::SignedGreaterThanOrEqual),
+                 _ => unreachable!("not currently used in rustc_codegen_cranelift: {cc:?}"),
+             };
++            let cmp_result_ty = cmp_result_ty(fx.tcx);
+             let res = fx.lib_call(
+                 name,
+                 vec![AbiParam::new(types::F128), AbiParam::new(types::F128)],
+-                vec![AbiParam::new(CMP_RESULT_TY)],
++                vec![AbiParam::new(cmp_result_ty)],
+                 &[lhs, rhs],
+             )[0];
+-            let zero = fx.bcx.ins().iconst(CMP_RESULT_TY, 0);
++            let zero = fx.bcx.ins().iconst(cmp_result_ty, 0);
+             fx.bcx.ins().icmp(int_cc, res, zero)
+         }
+         _ => unreachable!("{ty:?}"),
+diff --git a/compiler/rustc_codegen_cranelift/src/compiler_builtins.rs b/compiler/rustc_codegen_cranelift/src/compiler_builtins.rs
+index ca9157daa..049f4ac83 100644
+--- a/compiler/rustc_codegen_cranelift/src/compiler_builtins.rs
++++ b/compiler/rustc_codegen_cranelift/src/compiler_builtins.rs
+@@ -4,6 +4,8 @@
+ use std::ffi::c_void;
+ 
+ use cranelift_codegen::ir::{Type, types};
++use rustc_middle::ty::TyCtxt;
++use rustc_target::spec::Arch;
+ 
+ // FIXME replace with core::ffi::c_size_t once stabilized
+ #[allow(non_camel_case_types)]
+@@ -12,24 +14,37 @@
+ 
+ // Needs to stay in sync with compiler-builtins
+ 
++// The type the JIT's own copy of compiler-builtins returns from a float comparison. The JIT runs
++// the code on the machine the compiler runs on, so this one does follow the host.
+ // Aarch64 uses `int` rather than a pointer-sized value.
+ #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+ #[cfg(feature = "jit")]
+ type CmpResult = i32;
+-#[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
+-pub(crate) const CMP_RESULT_TY: Type = types::I32;
+ 
+ // In compiler-rt, LLP64 ABIs use `long long` and everything else uses `long`. In effect,
+ // this means the return value is always pointer-sized.
+ #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+ #[cfg(feature = "jit")]
+ type CmpResult = isize;
+-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+-#[cfg(target_pointer_width = "32")]
+-pub(crate) const CMP_RESULT_TY: Type = types::I32;
+-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
+-#[cfg(target_pointer_width = "64")]
+-pub(crate) const CMP_RESULT_TY: Type = types::I64;
++
++/// The type a float comparison helper of compiler-builtins (`__eqtf2` and its siblings) returns on
++/// the target being compiled for. It is `CmpResult` in
++/// `library/compiler-builtins/compiler-builtins/src/float/cmp.rs`, decided there by the `cfg` of
++/// the target, so it is decided here by the session's target and never by the machine the
++/// compiler was built for.
++pub(crate) fn cmp_result_ty(tcx: TyCtxt<'_>) -> Type {
++    let target = &tcx.sess.target;
++    match target.arch {
++        // Aarch64 uses `int` rather than a pointer-sized value, and LLVM's
++        // `getCmpLibcallReturnType` is always `i32` for WASM.
++        Arch::AArch64 | Arch::Arm64EC | Arch::Wasm32 | Arch::Wasm64 => types::I32,
++        // AVR uses a single byte.
++        Arch::Avr => types::I8,
++        // In compiler-rt, LLP64 ABIs use `long long` and everything else uses `long`. In effect,
++        // this means the return value is always pointer-sized.
++        _ => crate::common::pointer_ty(tcx),
++    }
++}
+ 
+ macro_rules! builtin_functions {
+     (
