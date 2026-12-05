@@ -1,0 +1,16 @@
+[package]
+name = "wasm-rustc-link-module-check"
+description = "Whether bytes are a valid WASM module: the check the link program makes of everything it writes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The validator of the crate the linker itself reads and writes modules with: the same version,
+# already in the lock for `libwild`. `validate` is a feature of that crate with no dependency of
+# its own, so nothing is added to the lock but this crate's edge.
+wasmparser = { version = "0.263.0", default-features = false, features = ["validate"] }
+
+[lints]
+workspace = true

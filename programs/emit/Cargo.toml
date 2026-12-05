@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["emit"]
+exclude = ["vendor/clif-to-wasm"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+cranelift-codegen = { version = "0", default-features = false, features = ["std"] }
+cranelift-module = { version = "0", default-features = false, features = ["std"] }
+cranelift-reader = { version = "0" }
+clif-to-wasm = { path = "vendor/clif-to-wasm", features = ["module"] }
+wasm-rustc-digest = { path = "vendor/wasm-rustc-digest" }
+
+[profile.dev]
+opt-level = 1
+debug = false
+
+[profile.release]
+opt-level = 2
+debug = false
+
+[workspace.lints]
