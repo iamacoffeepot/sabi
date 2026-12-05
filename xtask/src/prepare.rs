@@ -47,23 +47,38 @@ pub fn run(target: PrepareTarget) -> Result<(), String> {
     }
 }
 
-fn prepare_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
+pub fn prepare_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
     let git_upstream = git_entry(pinned, "clif-to-wasm")?;
     let vendor = root.join("programs/emit/vendor/clif-to-wasm");
     let patches = sorted_patches(&root.join("patches/clif-to-wasm"))?;
-    export_and_patch(&upstream_base.join(&git_upstream.dir), &git_upstream.commit, &vendor, &patches)?;
-    let _ = fs::remove_file(vendor.join("Cargo.lock"));
-    let _ = writeln!(io::stdout(), "prepared target=emit commit={} patches={}", git_upstream.commit, patches.len());
+
+    // Sync workspace digest crate inside the emit workspace so cargo never embeds host paths.
+    sync_crate(&root.join("crates/wasm-rustc-digest"), &root.join("programs/emit/vendor/wasm-rustc-digest"))?;
+
+    if !stamp_matches(&root.join("programs/emit/vendor/clif-to-wasm.prepared"), &git_upstream.commit, &patches) {
+        export_and_patch(&upstream_base.join(&git_upstream.dir), &git_upstream.commit, &vendor, &patches)?;
+        let _ = fs::remove_file(vendor.join("Cargo.lock"));
+        write_stamp(&root.join("programs/emit/vendor/clif-to-wasm.prepared"), &git_upstream.commit, &patches)?;
+        let _ = writeln!(io::stdout(), "prepared target=emit commit={} patches={}", git_upstream.commit, patches.len());
+    }
     Ok(())
 }
 
-fn prepare_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
+pub fn prepare_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
     let git_upstream = git_entry(pinned, "wild")?;
     let vendor = root.join("programs/link/vendor/wild");
     let patches = sorted_patches(&root.join("patches/wild"))?;
-    export_and_patch(&upstream_base.join(&git_upstream.dir), &git_upstream.commit, &vendor, &patches)?;
-    let _ = fs::remove_file(vendor.join("rust-toolchain.toml"));
-    let _ = writeln!(io::stdout(), "prepared target=link commit={} patches={}", git_upstream.commit, patches.len());
+
+    for name in ["wasm-rustc-digest", "wasm-rustc-contracts", "wasm-rustc-program"] {
+        sync_crate(&root.join("crates").join(name), &root.join("programs/link/vendor/crates").join(name))?;
+    }
+
+    if !stamp_matches(&root.join("programs/link/vendor/wild.prepared"), &git_upstream.commit, &patches) {
+        export_and_patch(&upstream_base.join(&git_upstream.dir), &git_upstream.commit, &vendor, &patches)?;
+        let _ = fs::remove_file(vendor.join("rust-toolchain.toml"));
+        write_stamp(&root.join("programs/link/vendor/wild.prepared"), &git_upstream.commit, &patches)?;
+        let _ = writeln!(io::stdout(), "prepared target=link commit={} patches={}", git_upstream.commit, patches.len());
+    }
     Ok(())
 }
 
@@ -85,6 +100,63 @@ pub fn sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     out.sort();
     Ok(out)
+}
+
+fn stamp_value(commit: &str, patches: &[PathBuf]) -> Result<String, String> {
+    let mut hasher = wasm_rustc_digest::Hasher::new();
+    hasher.update(commit.as_bytes());
+    for patch in patches {
+        let bytes = fs::read(patch).map_err(|error| format!("cannot read {}: {error}", patch.display()))?;
+        hasher.update(patch.file_name().unwrap_or_default().as_encoded_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(format!("{commit} {}", hasher.finish()))
+}
+
+fn stamp_matches(stamp_path: &Path, commit: &str, patches: &[PathBuf]) -> bool {
+    let Ok(existing) = fs::read_to_string(stamp_path) else {
+        return false;
+    };
+    let Ok(expected) = stamp_value(commit, patches) else {
+        return false;
+    };
+    existing.trim() == expected
+}
+
+fn write_stamp(stamp_path: &Path, commit: &str, patches: &[PathBuf]) -> Result<(), String> {
+    let value = stamp_value(commit, patches)?;
+    if let Some(parent) = stamp_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    fs::write(stamp_path, format!("{value}\n"))
+        .map_err(|error| format!("cannot write {}: {error}", stamp_path.display()))
+}
+
+fn sync_crate(source: &Path, dest: &Path) -> Result<(), String> {
+    if dest.exists() {
+        fs::remove_dir_all(dest).map_err(|error| format!("cannot remove {}: {error}", dest.display()))?;
+    }
+    copy_dir_recursive(source, dest)
+}
+
+fn copy_dir_recursive(source: &Path, dest: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest).map_err(|error| format!("cannot create {}: {error}", dest.display()))?;
+    for entry in fs::read_dir(source).map_err(|error| format!("cannot read {}: {error}", source.display()))? {
+        let entry = entry.map_err(|error| format!("cannot read entry in {}: {error}", source.display()))?;
+        let name = entry.file_name();
+        if name == "target" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dest.join(name);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)
+                .map_err(|error| format!("cannot copy {} to {}: {error}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Exports `commit` from `upstream_repo` into a clean `dest` directory and applies every patch with `--fuzz=0`.

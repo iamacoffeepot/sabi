@@ -1,5 +1,6 @@
 //! Workspace automation CLI (`cargo xtask ...`).
 
+mod build;
 mod check;
 mod command;
 mod fetch;
@@ -12,11 +13,13 @@ use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use build::BuildTarget;
 use check::CheckStep;
 use prepare::PrepareTarget;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
+    Build(BuildTarget),
     Check(Vec<CheckStep>),
     Fetch(Option<String>),
     Prepare(PrepareTarget),
@@ -47,6 +50,7 @@ fn main() -> ExitCode {
 
 fn dispatch(action: Action) -> Result<(), String> {
     match action {
+        Action::Build(target) => build::run(target),
         Action::Check(steps) => check::run(&steps),
         Action::Fetch(only) => fetch::run(only.as_deref()),
         Action::Prepare(target) => prepare::run(target),
@@ -61,6 +65,13 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
 
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(Action::Help),
+        "build" => {
+            if rest.len() > 1 {
+                return Err("`build` takes at most one target (`emit`, `link`, or `all`)".to_owned());
+            }
+            let target = BuildTarget::parse(rest.first().map(String::as_str))?;
+            Ok(Action::Build(target))
+        }
         "check" => {
             let steps = check::parse_steps(rest)?;
             Ok(Action::Check(steps))
@@ -88,13 +99,14 @@ fn write_usage() {
         "Usage:\n  \
          cargo xtask check [fmt | clippy | deny | provenance | test]...\n  \
          cargo xtask fetch [rust | clif-to-wasm | wild]\n  \
-         cargo xtask prepare [emit | link | all]"
+         cargo xtask prepare [emit | link | all]\n  \
+         cargo xtask build [emit | link | all]"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, CheckStep, PrepareTarget, parse_args};
+    use super::{Action, BuildTarget, CheckStep, PrepareTarget, parse_args};
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -116,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn named_check_and_prepare_args_parse() {
+    fn named_commands_parse() {
         assert_eq!(
             parse_args(&strings(&["check", "fmt", "provenance"])),
             Ok(Action::Check(vec![CheckStep::Fmt, CheckStep::Provenance]))
@@ -124,6 +136,8 @@ mod tests {
         assert_eq!(parse_args(&strings(&["fetch"])), Ok(Action::Fetch(None)));
         assert_eq!(parse_args(&strings(&["fetch", "wild"])), Ok(Action::Fetch(Some("wild".to_owned()))));
         assert_eq!(parse_args(&strings(&["prepare", "emit"])), Ok(Action::Prepare(PrepareTarget::Emit)));
+        assert_eq!(parse_args(&strings(&["build", "link"])), Ok(Action::Build(BuildTarget::Link)));
+        assert_eq!(parse_args(&strings(&["build"])), Ok(Action::Build(BuildTarget::All)));
     }
 
     #[test]
@@ -131,5 +145,6 @@ mod tests {
         assert!(parse_args(&strings(&["nope"])).is_err());
         assert!(parse_args(&strings(&["check", "nope"])).is_err());
         assert!(parse_args(&strings(&["prepare", "nope"])).is_err());
+        assert!(parse_args(&strings(&["build", "nope"])).is_err());
     }
 }

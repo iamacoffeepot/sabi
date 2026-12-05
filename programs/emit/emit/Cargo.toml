@@ -1,0 +1,21 @@
+[package]
+name = "wasm-rustc-emit"
+description = "The emit program: one UnitIr artifact in, one EmitResult out, naming a relocatable WASM object."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "emit"
+path = "src/main.rs"
+
+[dependencies]
+clif-to-wasm = { workspace = true }
+cranelift-codegen = { workspace = true }
+cranelift-module = { workspace = true }
+cranelift-reader = { workspace = true }
+wasm-rustc-digest = { workspace = true }
+
+[lints]
+workspace = true

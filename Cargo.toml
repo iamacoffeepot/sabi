@@ -1,5 +1,9 @@
 [workspace]
 resolver = "3"
+exclude = [
+    "programs/emit",
+    "programs/link",
+]
 members = [
     "crates/wasm-rustc-digest",
     "crates/wasm-rustc-contracts",

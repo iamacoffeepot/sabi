@@ -1,0 +1,155 @@
+//! Deterministic builds for the WebAssembly compiler programs (`cargo xtask build`).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use wasm_rustc_digest::Digest;
+
+use crate::command::workspace_root;
+use crate::prepare;
+use crate::upstreams::{self, Upstream};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildTarget {
+    Emit,
+    Link,
+    All,
+}
+
+impl BuildTarget {
+    pub fn parse(word: Option<&str>) -> Result<Self, String> {
+        match word {
+            None | Some("all") => Ok(Self::All),
+            Some("emit") => Ok(Self::Emit),
+            Some("link") => Ok(Self::Link),
+            Some(other) => Err(format!("unknown build target `{other}` (expected emit, link, or all)")),
+        }
+    }
+}
+
+pub fn run(target: BuildTarget) -> Result<(), String> {
+    let root = workspace_root()?;
+    let pinned = upstreams::load(&root)?;
+    let upstream_base = upstreams::upstream_root(&root);
+
+    match target {
+        BuildTarget::Emit => build_emit(&root, &upstream_base, &pinned),
+        BuildTarget::Link => build_link(&root, &upstream_base, &pinned),
+        BuildTarget::All => {
+            build_emit(&root, &upstream_base, &pinned)?;
+            build_link(&root, &upstream_base, &pinned)
+        }
+    }
+}
+
+fn build_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
+    prepare::prepare_emit(root, upstream_base, pinned)?;
+    let emit_dir = root.join("programs/emit");
+    let target_dir = emit_dir.join("target");
+    let rustflags = deterministic_rustflags(root, &target_dir)?;
+
+    run_wasm_cargo(
+        &emit_dir,
+        &rustflags,
+        &["build", "--release", "--target", "wasm32-wasip1", "-p", "wasm-rustc-emit"],
+    )?;
+
+    let built = target_dir.join("wasm32-wasip1/release/emit.wasm");
+    stage_program(root, "emit", &built)
+}
+
+fn build_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
+    prepare::prepare_link(root, upstream_base, pinned)?;
+    let link_dir = root.join("programs/link");
+    let target_dir = link_dir.join("target");
+    let rustflags = deterministic_rustflags(root, &target_dir)?;
+
+    run_wasm_cargo(
+        &link_dir,
+        &rustflags,
+        &["build", "--release", "--target", "wasm32-wasip1", "-p", "wasm-rustc-link"],
+    )?;
+
+    let built = target_dir.join("wasm32-wasip1/release/link.wasm");
+    stage_program(root, "link", &built)
+}
+
+fn stage_program(root: &Path, name: &str, built: &Path) -> Result<(), String> {
+    let bytes = fs::read(built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
+    let digest = Digest::of(&bytes);
+    let out_dir = root.join("build/programs");
+    fs::create_dir_all(&out_dir).map_err(|error| format!("cannot create {}: {error}", out_dir.display()))?;
+    let dest = out_dir.join(format!("{name}.wasm"));
+    fs::write(&dest, &bytes).map_err(|error| format!("cannot write {}: {error}", dest.display()))?;
+    let _ =
+        writeln!(io::stdout(), "built program={name} bytes={} digest={digest} path={}", bytes.len(), dest.display());
+    Ok(())
+}
+
+fn run_wasm_cargo(cwd: &Path, rustflags: &str, args: &[&str]) -> Result<(), String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(cwd)
+        .env("CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS", rustflags)
+        .args(args)
+        .status()
+        .map_err(|error| format!("failed to run cargo {}: {error}", args.join(" ")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("cargo {} exited with status {status}", args.join(" ")))
+    }
+}
+
+/// Computes `--remap-path-prefix` flags so compiled `.wasm` modules contain zero checkout or host paths.
+pub fn deterministic_rustflags(root: &Path, target_dir: &Path) -> Result<String, String> {
+    let sysroot = rustc_stdout(&["--print", "sysroot"])?;
+    let verbose = rustc_stdout(&["-vV"])?;
+    let commit = verbose
+        .lines()
+        .find_map(|line| line.strip_prefix("commit-hash: "))
+        .ok_or_else(|| "rustc -vV output missing `commit-hash:` line".to_owned())?;
+
+    let mut flags = vec![
+        format!("--remap-path-prefix={}=/wasm-rustc", root.display()),
+        format!("--remap-path-prefix={}=/wasm-rustc-build", target_dir.display()),
+        format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{commit}"),
+    ];
+
+    if let Some(cargo_home) = cargo_home_dir() {
+        let registry_src = cargo_home.join("registry/src");
+        if let Ok(entries) = fs::read_dir(&registry_src) {
+            let mut dirs: Vec<PathBuf> =
+                entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+            dirs.sort();
+            for dir in dirs {
+                flags.push(format!("--remap-path-prefix={}=/registry", dir.display()));
+            }
+        }
+    }
+
+    Ok(flags.join(" "))
+}
+
+fn rustc_stdout(args: &[&str]) -> Result<String, String> {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to run rustc {}: {error}", args.join(" ")))?;
+    if !output.status.success() {
+        return Err(format!("rustc {} failed with {}", args.join(" "), output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn cargo_home_dir() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("CARGO_HOME") {
+        return Some(PathBuf::from(home));
+    }
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo"))
+}
