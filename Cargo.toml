@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = [
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
+[workspace.lints.rust]
+unused_qualifications = "warn"
+
+[workspace.lints.rustdoc]
+redundant_explicit_links = "warn"
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+absolute_paths = "warn"
+undocumented_unsafe_blocks = "deny"
+cloned_instead_of_copied = "deny"
+large_stack_arrays = "deny"
+match_wildcard_for_single_variants = "deny"
+uninlined_format_args = "deny"
+unreadable_literal = "deny"
+self_named_module_files = "deny"
+
+float_cmp = "allow"
+missing_const_for_fn = "allow"
+missing_errors_doc = "allow"
+needless_pass_by_ref_mut = "allow"
+too_long_first_doc_paragraph = "allow"
