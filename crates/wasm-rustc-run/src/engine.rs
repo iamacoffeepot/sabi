@@ -1,0 +1,405 @@
+//! The engine: Wasmtime, embedded. A program is compiled once per digest and set of settings into a cache beside
+//! the store, and run on a thread of its own with the stack a compiler needs.
+
+use crate::wasi::{self, Exit, Wasi};
+use crate::{Fault, FaultReason};
+use std::error::Error;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::process;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+use wasm_rustc_contracts::TAG_BYTES;
+use wasm_rustc_digest::Digest;
+use wasm_rustc_store::Store;
+use wasmtime::{Config, Engine, Linker, Module, ResourceLimiter, Trap};
+
+/// The most native stack a program's calls may use. rustc recurses deeply; upstream gives its own thread 17 MiB of
+/// native stack, and wasm frames are larger.
+const MAX_WASM_STACK_BYTES: usize = 64 << 20;
+
+/// Native stack kept for the runner's own frames under and above the program's.
+const HOST_STACK_MARGIN_BYTES: usize = 16 << 20;
+
+/// Named in every cached compilation. Raise it when a setting below changes what compiled code is valid.
+const SETTINGS_REVISION: u32 = 1;
+
+/// The Wasmtime release the runner embeds, read from this crate's manifest, which pins it: the version is written
+/// in one place.
+fn wasmtime_version() -> Option<&'static str> {
+    let pinned = include_str!("../Cargo.toml").lines().find(|line| line.starts_with("wasmtime = "))?;
+    pinned.split_once("version = \"=")?.1.split('"').next()
+}
+
+/// A switch the runner turns on in the engine. The table is what `engine` applies and what `settings` prints, so
+/// that the two cannot disagree.
+struct Switch {
+    /// The `wasmtime::Config` method.
+    method: &'static str,
+    /// The word the Wasmtime command takes for the same switch after `-W`.
+    command_word: &'static str,
+    turn_on: fn(&mut Config),
+}
+
+const SWITCHES: [Switch; 3] = [
+    Switch {
+        method: "cranelift_nan_canonicalization",
+        command_word: "nan-canonicalization",
+        turn_on: |config| {
+            config.cranelift_nan_canonicalization(true);
+        },
+    },
+    Switch {
+        method: "relaxed_simd_deterministic",
+        command_word: "relaxed-simd-deterministic",
+        turn_on: |config| {
+            config.relaxed_simd_deterministic(true);
+        },
+    },
+    Switch {
+        method: "wasm_exceptions",
+        command_word: "exceptions",
+        turn_on: |config| {
+            config.wasm_exceptions(true);
+        },
+    },
+];
+
+/// What the Wasmtime command has on and this build of the engine does not have at all: the crate is built without
+/// its `threads` and `component-model` features. Each is the word the command takes after `-W` to switch it off.
+const ABSENT_COMMAND_WORDS: [&str; 3] = ["threads", "shared-memory", "component-model"];
+
+/// A module whose one function reads memory with an atomic instruction of the threads proposal:
+/// `(module (memory 1) (func (result i32) i32.const 0 i32.atomic.load))`.
+const ATOMIC_LOAD_MODULE: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // the header
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // one type: no parameter, one i32 result
+    0x03, 0x02, 0x01, 0x00, // one function of that type
+    0x05, 0x03, 0x01, 0x00, 0x01, // one memory of one page, not shared
+    0x0a, 0x0a, 0x01, 0x08, 0x00, 0x41, 0x00, 0xfe, 0x10, 0x02, 0x00, 0x0b, // i32.const 0, i32.atomic.load, end
+];
+
+/// The bounds a run is held to.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub fuel: Option<u64>,
+    pub memory_limit_bytes: Option<u64>,
+}
+
+/// How the engine stopped.
+pub enum Stop {
+    /// The program returned from `_start` or exited with status 0.
+    Exited,
+    /// It did not.
+    Fault(Fault),
+}
+
+/// The engine, with the settings that make a result independent of the host processor, fuel when a bound is given,
+/// and the WASM exceptions proposal that programs built to unwind are compiled against.
+pub fn engine(limits: Limits) -> Result<Engine, Fault> {
+    let mut config = Config::new();
+    for switch in &SWITCHES {
+        (switch.turn_on)(&mut config);
+    }
+    config.consume_fuel(limits.fuel.is_some());
+    config.max_wasm_stack(MAX_WASM_STACK_BYTES);
+
+    // The runner uses no async stacks, but the engine refuses a wasm stack larger than this setting all the same.
+    config.async_stack_size(MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES);
+    Engine::new(&config).map_err(|error| Fault::runner(format!("building the engine: {error:#}")))
+}
+
+/// The engine's settings as lines for a proof to read (`wasm-rustc-run settings`): what is on, the sizes, and whether this
+/// engine takes a module of the threads proposal, which is asked of the engine itself and not restated.
+pub fn settings() -> Result<Vec<String>, Fault> {
+    let engine = engine(Limits { fuel: None, memory_limit_bytes: None })?;
+    let threads = if Module::validate(&engine, ATOMIC_LOAD_MODULE).is_ok() {
+        "accepted"
+    } else {
+        "refused"
+    };
+
+    let version = wasmtime_version()
+        .ok_or_else(|| Fault::runner("the manifest this runner was built from pins no Wasmtime release"))?;
+    let mut lines = vec![format!("engine name=wasmtime version={version} settings_revision={SETTINGS_REVISION}")];
+    lines.extend(SWITCHES.iter().map(|switch| format!("on setting={}", switch.method)));
+    lines.push(format!("size setting=max_wasm_stack bytes={MAX_WASM_STACK_BYTES}"));
+    lines.push(format!("size setting=async_stack_size bytes={}", MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES));
+    lines.push("chosen setting=consume_fuel by=--fuel".to_string());
+    lines.push(format!("{threads} proposal=threads"));
+    lines.push("refused proposal=component-model".to_string());
+    Ok(lines)
+}
+
+/// The words that make the Wasmtime command of the same release run a module under this engine's settings, one to a
+/// line (`wasm-rustc-run settings --command-flags`): what the command has on and this engine lacks is switched off, each
+/// switch of the runner is switched on, and the stack is the runner's. Fuel is the caller's, as it is here.
+#[must_use]
+pub fn command_flags() -> Vec<String> {
+    let absent = ABSENT_COMMAND_WORDS.iter().map(|word| format!("{word}=n"));
+    let on = SWITCHES.iter().map(|switch| format!("{}=y", switch.command_word));
+    let stack = [
+        format!("max-wasm-stack={MAX_WASM_STACK_BYTES}"),
+        format!("async-stack-size={}", MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES),
+    ];
+    absent.chain(on).chain(stack).flat_map(|word| ["-W".to_string(), word]).collect()
+}
+
+/// How a program's compiled form was come by, for the experiment's timings.
+#[derive(Debug, Clone, Copy)]
+pub struct Load {
+    /// Whether the engine compiled the module in this call; false when the cache held it.
+    pub compiled: bool,
+    /// How long the load took: compiling and writing the cache when `compiled`, else opening the cached file.
+    pub millis: u64,
+}
+
+/// The compiled form of the program, made now if the cache does not hold it. `framed` fetches the module's framed
+/// bytes from the store, and is called only when the engine has to compile.
+pub fn compiled(
+    store: &Store,
+    engine: &Engine,
+    program: Digest,
+    framed: impl FnOnce() -> Result<Vec<u8>, Fault>,
+    limits: Limits,
+) -> Result<(Module, Load), Fault> {
+    let started = Instant::now();
+    let load =
+        |compiled: bool| Load { compiled, millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX) };
+    let fuelled = if limits.fuel.is_some() {
+        "fuel"
+    } else {
+        "plain"
+    };
+    let cache = store.root().join(".compiled");
+    let path = cache.join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.cwasm"));
+
+    // SAFETY: the file was written by `precompile_module` below, by this runner or an earlier run of it, into a
+    // directory under the store that only the runner writes. Wasmtime refuses a file made by another version or
+    // with other settings; a refusal falls through to compiling again.
+    if let Ok(module) = unsafe { Module::deserialize_file(engine, &path) } {
+        return Ok((module, load(false)));
+    }
+
+    // One process compiles and the others wait for its file. Compiling the analyse module takes minutes of processor
+    // time and over 5 GB of memory, and a test suite starts many runners at once on a store that has no compiled
+    // form yet: without the lock each of them would compile it. The lock is released when `lock` is dropped.
+    fs::create_dir_all(&cache).map_err(Fault::runner)?;
+    let lock = fs::File::create(cache.join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.lock")))
+        .map_err(Fault::runner)?;
+    lock.lock().map_err(Fault::runner)?;
+
+    // SAFETY: as above. Another process may have compiled the program while this one waited for the lock; the
+    // time waited is then this load's `millis`, and `compiled` is false because this process compiled nothing.
+    if let Ok(module) = unsafe { Module::deserialize_file(engine, &path) } {
+        return Ok((module, load(false)));
+    }
+
+    let framed = framed()?;
+    let wasm = &framed[TAG_BYTES.min(framed.len())..];
+    let serialized = engine
+        .precompile_module(wasm)
+        .map_err(|error| Fault::new(FaultReason::ProgramInvalid, format!("{error:#}")))?;
+
+    let partial = cache.join(format!("{program}-{fuelled}-{}.partial", process::id()));
+    fs::write(&partial, &serialized).map_err(Fault::runner)?;
+    fs::rename(&partial, &path).map_err(Fault::runner)?;
+
+    // SAFETY: as above; these are the bytes `precompile_module` just returned.
+    let module = unsafe { Module::deserialize_file(engine, &path) }
+        .map_err(|error| Fault::runner(format!("loading the compiled program: {error:#}")))?;
+    Ok((module, load(true)))
+}
+
+/// Removes the program's cached compilations, so that the next load compiles: for timing the uncached load.
+pub fn forget_compiled(store: &Store, program: Digest) -> Result<(), Fault> {
+    for fuelled in ["fuel", "plain"] {
+        let path = store.root().join(".compiled").join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.cwasm"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Fault::runner(format!("{}: {error}", path.display()))),
+        }
+    }
+    Ok(())
+}
+
+/// A memory bound was reached: how a run ends with `OutOfMemory`.
+#[derive(Debug)]
+struct MemoryBoundReached {
+    wanted_bytes: usize,
+    limit_bytes: u64,
+}
+
+impl fmt::Display for MemoryBoundReached {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "the program asked for {} bytes of memory and its bound is {}", self.wanted_bytes, self.limit_bytes)
+    }
+}
+
+impl Error for MemoryBoundReached {}
+
+/// What a program's store holds: its world, the bound on its memory, and the macro sessions it has started.
+pub struct State {
+    pub wasi: Wasi,
+    memory_limit_bytes: Option<u64>,
+    /// The largest size the engine let the program's memory reach. A WASM memory never shrinks, so this is its size
+    /// when the program stopped, and the run's peak.
+    memory_bytes: u64,
+}
+
+impl AsMut<Wasi> for State {
+    fn as_mut(&mut self) -> &mut Wasi {
+        &mut self.wasi
+    }
+}
+
+impl ResourceLimiter for State {
+    fn memory_growing(&mut self, _current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
+        match self.memory_limit_bytes {
+            Some(limit_bytes) if desired as u64 > limit_bytes => {
+                Err(wasmtime::Error::new(MemoryBoundReached { wanted_bytes: desired, limit_bytes }))
+            }
+            _ => {
+                // The engine asks even for a size past the memory's own maximum, and then refuses it itself.
+                let within_maximum = maximum.is_none_or(|maximum| desired <= maximum);
+                if within_maximum {
+                    self.memory_bytes = self.memory_bytes.max(desired as u64);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Runs the program in `wasi`'s world, with nothing else in reach: how it stopped, the world as it left it, and the
+/// size in bytes its memory had reached.
+pub fn run(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> Result<(Stop, Wasi, u64), Fault> {
+    let guest = on_thread(engine, module, move |engine, module| instance(engine, module, wasi, limits))?;
+    guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))
+}
+
+/// A thread with the stack a program needs, running `body`.
+fn on_thread<T: Send + 'static>(
+    engine: &Engine,
+    module: &Module,
+    body: impl FnOnce(&Engine, &Module) -> T + Send + 'static,
+) -> Result<JoinHandle<T>, Fault> {
+    let (engine, module) = (engine.clone(), module.clone());
+    let stack_bytes = MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES;
+    let thread = thread::Builder::new()
+        .name("program".to_string())
+        .stack_size(stack_bytes)
+        .spawn(move || body(&engine, &module));
+    thread.map_err(|error| Fault::runner(format!("starting the program's thread: {error}")))
+}
+
+/// One instance of the program, from instantiation to its stop.
+fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (Stop, Wasi, u64) {
+    let state = State { wasi, memory_limit_bytes: limits.memory_limit_bytes, memory_bytes: 0 };
+    let mut store = wasmtime::Store::new(engine, state);
+    store.limiter(|state| state as &mut dyn ResourceLimiter);
+
+    let started = start(engine, module, &mut store, limits);
+    let State { mut wasi, memory_bytes, .. } = store.into_data();
+    let stop = match started {
+        Ok(()) => Stop::Exited,
+        Err(Ended::NeverRan(error)) => {
+            Stop::Fault(Fault::new(reason(&error, FaultReason::ProgramInvalid), detail(&error)))
+        }
+        Err(Ended::Stopped(error)) => match error.downcast_ref::<Exit>() {
+            Some(Exit(0)) => Stop::Exited,
+            Some(exit) => Stop::Fault(Fault::new(FaultReason::Failed, exit.to_string())),
+            None => {
+                // The whole of what the engine says, frames included, goes to the run's standard error for whoever
+                // debugs the program; the fault's detail keeps the lines that say what happened.
+                wasi.note(&format!("\nwasm-rustc-run: {error:?}\n"));
+                Stop::Fault(Fault::new(reason(&error, FaultReason::Trapped), detail(&error)))
+            }
+        },
+    };
+    (stop, wasi, memory_bytes)
+}
+
+/// Why `start` did not return normally.
+enum Ended {
+    /// The module did not instantiate or has no `_start`.
+    NeverRan(wasmtime::Error),
+    /// `_start` ran and stopped by an exit, a trap or a bound.
+    Stopped(wasmtime::Error),
+}
+
+fn start(engine: &Engine, module: &Module, store: &mut wasmtime::Store<State>, limits: Limits) -> Result<(), Ended> {
+    if let Some(fuel) = limits.fuel {
+        store.set_fuel(fuel).map_err(Ended::NeverRan)?;
+    }
+
+    let mut linker = Linker::new(engine);
+    wasi::link(&mut linker).map_err(Ended::NeverRan)?;
+    let instance = linker.instantiate(&mut *store, module).map_err(Ended::NeverRan)?;
+    let entry = instance.get_typed_func::<(), ()>(&mut *store, "_start").map_err(Ended::NeverRan)?;
+    entry.call(&mut *store, ()).map_err(Ended::Stopped)
+}
+
+/// The fault an engine error is: a bound the runner set, or `otherwise`.
+fn reason(error: &wasmtime::Error, otherwise: FaultReason) -> FaultReason {
+    let out_of_fuel = matches!(error.downcast_ref::<Trap>(), Some(Trap::OutOfFuel));
+    let out_of_memory = error.is::<MemoryBoundReached>();
+    if out_of_fuel {
+        FaultReason::OutOfFuel
+    } else if out_of_memory {
+        FaultReason::OutOfMemory
+    } else {
+        otherwise
+    }
+}
+
+/// What the engine said, on one line, without its backtrace of frame addresses.
+fn detail(error: &wasmtime::Error) -> String {
+    let said = format!("{error:?}");
+    let is_frame =
+        |line: &&str| line.trim_start().split(':').nth(1).is_some_and(|rest| rest.trim_start().starts_with("0x"));
+    let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !is_frame(line) && !line.is_empty()).collect();
+    let from = lines.len().saturating_sub(8);
+    lines[from..].join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ABSENT_COMMAND_WORDS, command_flags, settings, wasmtime_version};
+
+    #[test]
+    fn the_settings_printed_are_the_ones_the_engine_was_built_and_configured_with() {
+        // The bug this catches: a proof matches the Wasmtime command to settings the runner printed, and the runner
+        // printed a release or a feature set it is not built with. Tripwire: the release is read from this crate's
+        // own manifest, and the features the flags call absent are absent there.
+        let manifest = include_str!("../Cargo.toml");
+        let pinned =
+            manifest.lines().find(|line| line.starts_with("wasmtime = ")).expect("the manifest names wasmtime");
+        let version = wasmtime_version().expect("the manifest pins one release");
+        assert!(
+            version.split('.').count() == 3 && version.chars().all(|digit| digit.is_ascii_digit() || digit == '.'),
+            "{version}"
+        );
+        assert!(pinned.contains("default-features = false"), "{pinned}");
+        assert!(!pinned.contains("\"threads\"") && !pinned.contains("\"component-model\""), "{pinned}");
+
+        // Asked of the engine, not restated: a module with one atomic instruction is refused whole.
+        let lines = settings().expect("the engine builds");
+        assert!(lines[0].starts_with(&format!("engine name=wasmtime version={version} ")), "{lines:?}");
+        assert!(lines.contains(&"refused proposal=threads".to_string()), "{lines:?}");
+        assert!(lines.contains(&"on setting=wasm_exceptions".to_string()), "{lines:?}");
+
+        let flags = command_flags();
+        for word in ABSENT_COMMAND_WORDS {
+            assert!(flags.contains(&format!("{word}=n")), "{flags:?}");
+        }
+        assert!(flags.contains(&"exceptions=y".to_string()), "{flags:?}");
+        assert_eq!(flags.iter().filter(|word| *word == "-W").count() * 2, flags.len());
+    }
+}

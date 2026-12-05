@@ -1,0 +1,275 @@
+//! The program runner of contracts v1: runs one program module on one input artifact under embedded Wasmtime, with exactly the directories `contracts/README.md` lists, checks what the program left, moves it into
+//! the store, and records the run.
+//!
+//! A run whose `(program, input)` already has a recorded result is not repeated. A fault produces nothing and is
+//! never remembered.
+
+mod check;
+mod engine;
+mod log;
+mod view;
+mod wasi;
+
+pub use log::{RunLog, json_text};
+
+pub use engine::{Load, command_flags, settings as engine_settings};
+
+use engine::{Limits, Stop};
+use std::env;
+use std::fmt;
+use std::io;
+use std::time::Instant;
+use wasm_rustc_contracts::Tag;
+use wasm_rustc_digest::Digest;
+use wasm_rustc_store::{Store, StoreError};
+
+/// One run asked of the runner.
+#[derive(Debug, Clone, Copy)]
+pub struct Request {
+    /// The digest of the program's `Module` artifact.
+    pub program: Digest,
+    /// The digest of the root input artifact.
+    pub input: Digest,
+    /// The kind the program's root result must be.
+    pub result_kind: Tag,
+    /// The most fuel the run may burn: none for no bound.
+    pub fuel: Option<u64>,
+    /// The most bytes the run's memory may grow to: none for no bound.
+    pub memory_limit_bytes: Option<u64>,
+}
+
+/// How the runner treats what it already knows about a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Answer from the run log when the pair has run before.
+    Remembered,
+    /// Run it even if the log has a result.
+    Fresh,
+    /// Run it twice from scratch and fault with `Impure` when the two results differ.
+    Twice,
+}
+
+/// Why a run produced nothing. The names are those of `contracts/README.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultReason {
+    /// The store does not hold the program.
+    ProgramMissing,
+    /// The store does not hold the input, or part of its closure.
+    InputMissing,
+    /// The input, or an artifact in its closure, is of a kind these contracts do not list or was written before its
+    /// kind changed in place: it belongs to another revision of the contracts.
+    InputKind,
+    /// The module does not validate or does not instantiate.
+    ProgramInvalid,
+    /// The module trapped.
+    Trapped,
+    /// The fuel given ran out.
+    OutOfFuel,
+    /// The memory bound given was reached.
+    OutOfMemory,
+    /// A non-zero exit status.
+    Failed,
+    /// The program wrote no result.
+    ResultMissing,
+    /// The result is not of the kind declared.
+    ResultKind,
+    /// A staged file is not named by the digest of its bytes, or does not decode as its kind.
+    StagedName,
+    /// The result reaches a reference to an artifact that is neither staged nor in the input's closure.
+    DanglingRef,
+    /// A staged artifact that the result does not reach.
+    OrphanStaged,
+    /// Two runs of the same program on the same input gave different results.
+    Impure,
+    /// The runner itself could not do its work: the file system or the engine binary refused.
+    Runner,
+}
+
+impl fmt::Display for FaultReason {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, out)
+    }
+}
+
+/// A run that produced nothing, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    /// The reason, as the contract names it.
+    pub reason: FaultReason,
+    /// What a person needs to see to act on it.
+    pub detail: String,
+    /// The size in bytes the program's memory had reached when it stopped. `None` when the fault came before the
+    /// program ran, or is the runner's own.
+    pub memory_bytes: Option<u64>,
+}
+
+impl Fault {
+    pub(crate) fn new(reason: FaultReason, detail: impl Into<String>) -> Self {
+        Self { reason, detail: detail.into(), memory_bytes: None }
+    }
+
+    /// This fault, of a program that had grown its memory to `memory_bytes` when it stopped.
+    pub(crate) fn of_a_program_at(self, memory_bytes: u64) -> Self {
+        Self { memory_bytes: Some(memory_bytes), ..self }
+    }
+
+    /// A fault of the runner's own, from a store or file system error.
+    pub(crate) fn runner(error: impl fmt::Display) -> Self {
+        Self::new(FaultReason::Runner, error.to_string())
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The program ran and its result is in the store.
+    Transition {
+        /// The digest of the root result.
+        result: Digest,
+        /// How long the program took, compiling excluded.
+        wall_millis: u64,
+        /// The size in bytes the program's memory had reached when it ended. A WASM memory never shrinks, so this
+        /// is the run's peak.
+        memory_bytes: u64,
+    },
+    /// The pair had run before; this is the result recorded then.
+    Memoized {
+        /// The digest of the root result.
+        result: Digest,
+    },
+    /// The run produced nothing.
+    Fault(Fault),
+}
+
+/// One run that produced a result.
+pub(crate) struct Ran {
+    /// The digest of the root result.
+    pub result: Digest,
+    /// How long the program took, loading excluded.
+    pub wall_millis: u64,
+    /// The size in bytes the program's memory had reached when it ended.
+    pub memory_bytes: u64,
+    /// How the program's compiled form was come by.
+    pub load: Load,
+}
+
+/// Runs `request` against `store` and records how it ended.
+#[must_use]
+pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
+    let log = RunLog::of(store);
+    if mode == Mode::Remembered {
+        match log.remembered(request.program, request.input) {
+            Ok(Some(result)) if store.has(result) => {
+                let recorded = log.memoized(request, result);
+                return recorded
+                    .map_or_else(|error| Outcome::Fault(Fault::runner(error)), |()| Outcome::Memoized { result });
+            }
+            Ok(_) => {}
+            Err(error) => return Outcome::Fault(Fault::runner(error)),
+        }
+    }
+
+    let started = Instant::now();
+    let attempt = attempt(store, request, mode);
+    let elapsed_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let (outcome, recorded) = match attempt {
+        Ok(ran) => {
+            let outcome = Outcome::Transition {
+                result: ran.result,
+                wall_millis: ran.wall_millis,
+                memory_bytes: ran.memory_bytes,
+            };
+            (outcome, log.transition(request, &ran))
+        }
+        Err(fault) => {
+            let recorded = log.fault(request, &fault, elapsed_millis);
+            (Outcome::Fault(fault), recorded)
+        }
+    };
+    match recorded {
+        Ok(()) => outcome,
+        Err(error) => Outcome::Fault(Fault::runner(error)),
+    }
+}
+
+/// How a program's compiled form is come by, without running it: for the experiment's timings.
+///
+/// # Errors
+///
+/// The [`Fault`] when the store does not hold the program, or the module is not valid.
+pub fn load(store: &Store, program: Digest, fuel: Option<u64>, forget: bool) -> Result<Load, Fault> {
+    let limits = Limits { fuel, memory_limit_bytes: None };
+    if !store.has(program) {
+        return Err(Fault::new(FaultReason::ProgramMissing, format!("the store does not hold {program}")));
+    }
+    if forget {
+        engine::forget_compiled(store, program)?;
+    }
+    let framed = || store.get(program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
+    engine::compiled(store, &engine::engine(limits)?, program, framed, limits).map(|(_, load)| load)
+}
+
+/// One or two runs from scratch, as `mode` asks.
+fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
+    let first = once(store, request)?;
+    if mode != Mode::Twice {
+        return Ok(first);
+    }
+
+    let second = once(store, request)?;
+    if first.result != second.result {
+        let detail = format!("the first run gave {} and the second {}", first.result, second.result);
+        return Err(Fault::new(FaultReason::Impure, detail));
+    }
+    Ok(first)
+}
+
+/// One run from scratch: build the view, run the module, check what it left, and move it into the store. The
+/// program's command line is the one argument the contract gives.
+fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
+    if !store.has(request.program) {
+        return Err(Fault::new(FaultReason::ProgramMissing, format!("the store does not hold {}", request.program)));
+    }
+    let closure = store.closure(request.input).map_err(|error| missing(FaultReason::InputMissing, &error))?;
+
+    let limits = Limits { fuel: request.fuel, memory_limit_bytes: request.memory_limit_bytes };
+    let engine = engine::engine(limits)?;
+    let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
+    let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
+
+    let (output, error) = RunLog::of(store).output_files(request).map_err(Fault::runner)?;
+    let session_error = error.try_clone().map_err(Fault::runner)?;
+    let streams: view::Streams = (Box::new(io::empty()), Box::new(output), Box::new(error));
+    let (view, mut wasi) = view::View::build(store, request.input, &closure, streams)?;
+    // The runner's own environment, never the program's: a traced run lists its preview 1 calls on its standard error.
+    if env::var_os("WASM_RUSTC_TRACE_WASI").is_some() {
+        wasi.trace_calls();
+    }
+
+    // A macro program this run starts writes its standard error into the same file as the run's own.
+    wasi.error_for_sessions(Box::new(move || match session_error.try_clone() {
+        Ok(file) => Box::new(file),
+        Err(_) => Box::new(io::sink()),
+    }));
+
+    let started = Instant::now();
+    let (stop, mut wasi, memory_bytes) = engine::run(&engine, &module, wasi, limits)?;
+    let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    wasi.note_trace();
+    if let Stop::Fault(fault) = stop {
+        return Err(fault.of_a_program_at(memory_bytes));
+    }
+
+    let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
+    Ok(Ran { result, wall_millis, memory_bytes, load })
+}
+
+/// A store error while fetching the program or the input: missing as the contract names it, else the runner's own.
+fn missing(reason: FaultReason, error: &StoreError) -> Fault {
+    match error {
+        StoreError::Missing(_) => Fault::new(reason, error.to_string()),
+        _ if error.is_other_contracts() => Fault::new(FaultReason::InputKind, error.to_string()),
+        _ => Fault::runner(error),
+    }
+}

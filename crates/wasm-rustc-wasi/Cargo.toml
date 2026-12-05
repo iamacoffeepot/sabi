@@ -1,0 +1,12 @@
+[package]
+name = "wasm-rustc-wasi"
+description = "wasi_snapshot_preview1 as the run contract answers it: no engine, no operating system, no dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
