@@ -1,0 +1,56 @@
+# 0400-json-diagnostics-destination: branch rp/json-diagnostics-destination of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   rustc_session: a settable destination for JSON diagnostics, early ones included
+diff --git a/compiler/rustc_session/src/session.rs b/compiler/rustc_session/src/session.rs
+index 060e614e8..d43dd4792 100644
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -1269,6 +1269,30 @@ pub fn pointer_authentication_init_fini(&self) -> Option<&PointerAuthSchema> {
+     }
+ }
+ 
++/// Makes the destination of one JSON emitter.
++type MakeJsonDestination = Box<dyn Fn() -> Box<dyn io::Write + Send> + Send + Sync>;
++
++/// Where the JSON emitters built in this crate write. Unset, it is the process's standard error.
++static JSON_DIAGNOSTICS_DESTINATION: std::sync::Mutex<Option<MakeJsonDestination>> =
++    std::sync::Mutex::new(None);
++
++/// Sends every JSON diagnostic to the destination `make` returns, in place of the process's
++/// standard error: those of a session, and those of an [`EarlyDiagCtxt`], which are emitted before
++/// a session exists and so before any hook of `rustc_interface::interface::Config` can run.
++/// A driver that collects diagnostics in memory calls this once, before it parses options.
++pub fn set_json_diagnostics_destination(
++    make: impl Fn() -> Box<dyn io::Write + Send> + Send + Sync + 'static,
++) {
++    *JSON_DIAGNOSTICS_DESTINATION.lock().unwrap() = Some(Box::new(make));
++}
++
++fn json_diagnostics_destination() -> Box<dyn io::Write + Send> {
++    match &*JSON_DIAGNOSTICS_DESTINATION.lock().unwrap() {
++        Some(make) => make(),
++        None => Box::new(io::BufWriter::new(io::stderr())),
++    }
++}
++
+ // JUSTIFICATION: part of session construction
+ #[allow(rustc::bad_opt_access)]
+ fn default_emitter(sopts: &config::Options, source_map: Arc<SourceMap>) -> Box<DynEmitter> {
+@@ -1309,7 +1333,7 @@ fn default_emitter(sopts: &config::Options, source_map: Arc<SourceMap>) -> Box<D
+         },
+         config::ErrorOutputType::Json { pretty, json_rendered, color_config } => Box::new(
+             JsonEmitter::new(
+-                Box::new(io::BufWriter::new(io::stderr())),
++                json_diagnostics_destination(),
+                 source_map,
+                 pretty,
+                 json_rendered,
+@@ -1904,7 +1928,7 @@ fn mk_emitter(output: ErrorOutputType) -> Box<DynEmitter> {
+         },
+         config::ErrorOutputType::Json { pretty, json_rendered, color_config } => {
+             Box::new(JsonEmitter::new(
+-                Box::new(io::BufWriter::new(io::stderr())),
++                json_diagnostics_destination(),
+                 Some(Arc::new(SourceMap::new(FilePathMapping::empty()))),
+                 pretty,
+                 json_rendered,

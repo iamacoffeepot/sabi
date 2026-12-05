@@ -1,0 +1,6 @@
+upstream = "rustc-hash@2.1.1:src/lib.rs:56-190"
+also = ["rustc-hash@2.1.1:src/lib.rs:198-256"]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'; coordinator ruling, 2026-12-05, that the row covers a crates.io crate the compiler itself locks). FxHasher is written per pointer width on purpose: the state is a usize, the multiplier, the final rotation and the byte mixer differ at 32 bits, and a u64 takes two rounds there. So every FxHashMap of the compiler holds the same entries on a 32-bit host in another order, and the tables rustc writes to crate metadata in table order come out as different bytes than native rustc's (13,221 of core's 34.4 million). The patch makes the state a u64 and takes the 64-bit branch of every cfg on every host; write_isize sign-extends as a 64-bit host does. On a 64-bit host it changes nothing. It cannot live in our crates: the hasher is chosen inside rustc_data_structures and used by every compiler crate and by Cranelift."
+filled_by = "patches/rustc-hash/0001-hash-as-a-64-bit-host.patch"
+tested_by = "factory/bin/prove, cases metadata-traits and metadata-core: the module's metadata byte for byte against official native rustc's. Without it both fail."
+upstream_candidate = true

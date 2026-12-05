@@ -1,0 +1,9 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3381-3390"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3355-3355",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:3379-3379",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. Wild shares one import between all objects that import the same module and field, and refuses the link ('conflicting types for import') when two of them give it different function types. rustc gives every item declared under #[link(wasm_import_module)] a symbol of its own, so two crates that bind one host function with two types are two separate imports, a module may import one field twice, and rust-lld writes one import per type. The patch keys the shared import by module, field and type and drops the refusal. It cannot live in our crate: the import table is built inside libwild's layout. Written from rust-lld's observed output; no wasm-ld source is carried."
+filled_by = "patches/wild/0005-import-one-function-under-two-types.patch"
+tested_by = "programs/link/tests/cases/imports-two-types, through programs/link/bin/prove"
+upstream_candidate = true

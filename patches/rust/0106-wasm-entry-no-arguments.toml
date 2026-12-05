@@ -1,0 +1,8 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/main_shim.rs:56-61"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/main_shim.rs:92-93",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/main_shim.rs:157-157",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). The backend writes the entry function around a program's `main` with two pointer-sized parameters and a pointer-sized result, whatever the target says. The WASM targets say their entry takes no arguments (`main_needs_argc_argv: false`, `rustc_target/src/spec/base/wasm.rs:126`), and the LLVM path follows that: `rustc_codegen_ssa/src/base.rs:534-537` declares `() -> int` and `:630-634` hands zeros to the start function. So for `wasm32-wasip1` the unit defined `__main_void` as `(i32, i32) -> i32` while the C start object calls it with no argument, and a program with `fn main` linked into a module that does not validate ('type mismatch: expected i32 but nothing on stack' in `_start`). On every host upstream's backend supports the flag is true, so it never showed there. The patch reads the flag: without arguments the entry has no parameters, returns a C `int` (`c_int_width`), passes zeros for argc and argv, and narrows the start function's result when a pointer is wider than an `int`. A target that needs the arguments gets exactly upstream's code. The signature is built in the middle of `create_entry_fn`; supplying it from our own crate would mean carrying a copy of the whole wrapper (110 lines against upstream internals), which costs more at each port than these lines, which stop the build when they no longer apply."
+filled_by = "programs/analyse/lower/samples/entry"
+upstream_candidate = false

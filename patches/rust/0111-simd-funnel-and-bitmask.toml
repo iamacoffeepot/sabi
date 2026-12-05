@@ -1,0 +1,9 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:488-488"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:845-846",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:912-913",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:931-932",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). Two SIMD intrinsics that the backend lowers lane by lane did not behave as LLVM's path does (`rustc_codegen_llvm/src/intrinsic.rs`), found by team suite in the run-pass slice. (1) `simd_funnel_shl` and `simd_funnel_shr` had no arm and ended in 'Unknown SIMD intrinsic' (`simd/intrinsic/generic-arithmetic-pass`): a new arm before `simd_fma` computes each lane as LLVM's `fshl`/`fshr` define it, with the half shifted the other way shifted by one and then by `width - 1 - shift` so that a shift of 0 needs no branch. (2) `simd_bitmask` and `simd_select_bitmask` took an integer mask of exactly as many bits as lanes (`u10` for 10 lanes), where LLVM's path takes the lane count rounded up to a power of two, at least 8 (`u16`), and an array of `lanes.div_ceil(8)` bytes (`simd/simd-bitmask-notpow2`); `simd_bitmask` now builds its result in an integer of the returned type's size. Left as upstream had it: an array mask whose byte count is not a power of two (17 to 24 lanes and the like) still has no Cranelift integer type of that size. Sample `simd-funnel` (255 from `funnel`, 517 from `bitmask`, as native rustc's module)."
+filled_by = "programs/analyse/lower/samples/simd-funnel"
+upstream_candidate = true

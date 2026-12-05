@@ -1,0 +1,8 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:378-378"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/optimize/peephole.rs:4-4",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/optimize/peephole.rs:46-46",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). For a MIR Assert the backend always wrote the conditional branch and the block that calls the panic function, also when the condition was a constant that makes the assertion hold; the LLVM path writes no panic block then (compiler/rustc_codegen_ssa/src/mir/block.rs:766-779). Without optimisation MIR keeps such assertions (the division-by-zero check of a constant divisor), so every debug build that divides by a constant referenced core's panic machinery and linked it in. The patch adds a test for a statically known condition (a constant, or the comparison of two integer constants) beside the backend's existing peephole helpers and jumps straight to the success block when the assertion is known to hold. The logic sits inside the backend's lowering of a terminator, which our crate calls whole and cannot reach into."
+filled_by = "programs/analyse/lower/samples/checks"
+upstream_candidate = true

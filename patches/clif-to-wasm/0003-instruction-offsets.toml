@@ -1,0 +1,16 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:28-868"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/compile.rs:8-43",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:119-485",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/legalize_i128.rs:165-166",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/legalize_abi.rs:95-95",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:22-571",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lib.rs:115-115",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/module.rs:587-587",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object.rs:1011-1011",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole. The lowering kept no record of where the code of each Cranelift instruction lands in the WASM function body, so nothing outside it could write a line table finer than one line per function. The patch makes the function body writer record, for each run of bytes, the source location of the instruction it was lowered from (a nested operand opens a run and its parent resumes after it; a terminator's branches, emitted later, are marked again), returns the table in `CompiledFunction::srclocs`, hands it out per function from `WasmObjectModule::function_srclocs` counted from the function's start, and gives instructions created by the 128-bit and multi-result legalization the location of the one they replace. It cannot be our own code: the offsets exist only while the body is being written. The module.rs and object.rs lines are upstream's test-only constructions of the struct."
+branch = "rp/instruction-offsets in $RP/upstream-work/clif-to-wasm, cut from the pin with patches 0001 and 0002 applied (branch rp/holes); exported with `git diff rp/holes rp/instruction-offsets`"
+filled_by = "programs/emit/emit/src/object/debug/mod.rs"
+guarded_by = "programs/emit/fixtures/debug_instruction_lines.clif through programs/emit/bin/check-debug (16 cases of bin/prove: every frame of four traps names its instruction's line), and samples/steps against native rustc"
+upstream_candidate = true

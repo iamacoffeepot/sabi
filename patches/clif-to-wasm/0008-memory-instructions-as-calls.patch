@@ -1,0 +1,248 @@
+diff --git a/src/emit.rs b/src/emit.rs
+index 8ebe1ff..d459be1 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -375,6 +375,38 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
++    /// A call that is a memory instruction on memory 0: of the callee's
++    /// arguments, already on the stack, the first is the memory index and is
++    /// dropped.
++    pub(crate) fn memory_instruction(
++        &mut self,
++        which: crate::MemoryInstruction,
++        sig: &Signature,
++    ) -> Result<()> {
++        let (params, results) = wasm_types::wasm_signature(sig, &self.config.module)?;
++        let address = match self.config.module.address_type {
++            crate::AddressType::I32 => ValType::I32,
++            crate::AddressType::I64 => ValType::I64,
++        };
++        let grows = which == crate::MemoryInstruction::Grow;
++        let operands = if grows { 2 } else { 1 };
++        let as_the_memory = params[1..].iter().chain(&results).all(|&t| t == address);
++        if params.len() != operands || results.len() != 1 || !as_the_memory {
++            return error::unsupported("memory instruction with another signature");
++        }
++        if grows {
++            let pages = self.scratch(address);
++            self.local_set(pages);
++            self.ins(I::Drop);
++            self.local_get(pages);
++            self.ins(I::MemoryGrow(0));
++        } else {
++            self.ins(I::Drop);
++            self.ins(I::MemorySize(0));
++        }
++        Ok(())
++    }
++
+     /// A local holding this function's shadow stack pointer as it is when
+     /// the code emitted next runs, for [`Self::restore_stack_pointer`] in an
+     /// exception handler: the frame address, or in a function without a
+diff --git a/src/env.rs b/src/env.rs
+index 633a85a..f27db28 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -61,6 +61,18 @@ pub enum SymbolValue {
+     Symbol(SymbolId),
+ }
+ 
++/// The WebAssembly memory instruction a call stands for; see
++/// [`Env::memory_instruction`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum MemoryInstruction {
++    /// `memory.size`: the callee takes the memory index and returns the size
++    /// in pages.
++    Size,
++    /// `memory.grow`: the callee takes the memory index and a number of
++    /// pages, and returns the old size in pages or -1.
++    Grow,
++}
++
+ /// Resolves external references from a function to entities in the surrounding
+ /// wasm module.
+ ///
+@@ -148,4 +160,17 @@ pub trait Env {
+         let _ = name;
+         Ok(None)
+     }
++
++    /// If a call to `name` stands for a memory instruction, which one. The
++    /// call is then lowered to that instruction on memory 0: its first
++    /// argument, the memory index, is evaluated and dropped. The default
++    /// implementation answers `None` for every name.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if `name` does not name a known function.
++    fn memory_instruction(&mut self, name: Name<'_>) -> Result<Option<MemoryInstruction>> {
++        let _ = name;
++        Ok(None)
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 8771b87..6fac839 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -116,7 +116,7 @@ pub use compile::{
+     AddendKind, BodySrcLoc, CompiledFunction, Reloc, RelocKind, compile_function,
+ };
+ pub use config::{AddressType, Config, EngineFeatures, ModuleLayout, Optimizations};
+-pub use env::{Env, Name, SymbolValue};
++pub use env::{Env, MemoryInstruction, Name, SymbolValue};
+ pub use error::{Error, Result};
+ pub use module::{
+     Export, FuncIndex, GlobalIndex, MemoryIndex, ModuleBuilder, TableIndex, TagIndex, TypeIndex,
+diff --git a/src/lower.rs b/src/lower.rs
+index 2fb0175..ce1e486 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -763,6 +763,13 @@ impl Emitter<'_> {
+                     // Nothing runs after a throw; code that follows is dead.
+                     return self.throw(tag, sig, carried);
+                 }
++                if let Some(which) = self.env.memory_instruction(name)? {
++                    if tail {
++                        return error::unsupported("tail call of a memory instruction");
++                    }
++                    self.memory_instruction(which, sig)?;
++                    return self.call_result(inst);
++                }
+                 let idx = self.callee_index(func_ref)?;
+                 if tail {
+                     self.epilogue();
+diff --git a/src/object_module.rs b/src/object_module.rs
+index 033d47d..6734a38 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -19,8 +19,8 @@ use crate::object::{
+     Binding, DataDef, DataReloc, DataStorage, Mutability, ObjectBuilder, SymbolFlags, SymbolId,
+ };
+ use crate::{
+-    AddressType, BodySrcLoc, CompiledFunction, Config, Env, Error, FuncIndex, Name, Result,
+-    SymbolValue, TagIndex, TypeIndex, compile, wasm_types,
++    AddressType, BodySrcLoc, CompiledFunction, Config, Env, Error, FuncIndex, MemoryInstruction,
++    Name, Result, SymbolValue, TagIndex, TypeIndex, compile, wasm_types,
+ };
+ use alloc::boxed::Box;
+ use alloc::string::{String, ToString};
+@@ -114,6 +114,11 @@ pub struct ObjectOptions {
+     /// and the exception pointer. An object that throws also defines the
+     /// tag, weakly; any other object that names it imports it.
+     pub throw_names: Vec<String>,
++    /// Symbol names of functions a call to which is a memory instruction on
++    /// memory 0, the call's first argument being the memory index. The
++    /// default is the two names under which Rust's `core::arch::wasm32`
++    /// reaches `memory.size` and `memory.grow` on a 32-bit memory.
++    pub memory_instruction_names: Vec<(String, MemoryInstruction)>,
+ }
+ 
+ impl Default for ObjectOptions {
+@@ -131,6 +136,16 @@ impl Default for ObjectOptions {
+             import_names: Box::new(|_| None),
+             exception_tag: "__cpp_exception".to_string(),
+             throw_names: vec!["llvm.wasm.throw".to_string()],
++            memory_instruction_names: vec![
++                (
++                    "llvm.wasm.memory.size.i32".to_string(),
++                    MemoryInstruction::Size,
++                ),
++                (
++                    "llvm.wasm.memory.grow.i32".to_string(),
++                    MemoryInstruction::Grow,
++                ),
++            ],
+         }
+     }
+ }
+@@ -176,6 +191,7 @@ pub struct WasmObjectModule {
+     srclocs: Vec<(FuncId, Vec<BodySrcLoc>)>,
+     exception_tag: String,
+     throw_names: Vec<String>,
++    memory_instruction_names: Vec<(String, MemoryInstruction)>,
+     /// The symbol of the exception tag, once something names it.
+     tag: Option<SymbolId>,
+ }
+@@ -321,6 +337,7 @@ impl WasmObjectModule {
+             srclocs: Vec::new(),
+             exception_tag: options.exception_tag,
+             throw_names: options.throw_names,
++            memory_instruction_names: options.memory_instruction_names,
+             tag: None,
+         }
+     }
+@@ -343,6 +360,16 @@ impl WasmObjectModule {
+         self.throw_names.iter().any(|n| n == name)
+     }
+ 
++    /// The memory instruction a call to the function with this symbol name
++    /// stands for.
++    fn memory_instruction_of(&self, name: &str) -> Option<MemoryInstruction> {
++        let named = self
++            .memory_instruction_names
++            .iter()
++            .find(|(n, _)| n == name);
++        named.map(|&(_, which)| which)
++    }
++
+     /// Which Cranelift instruction each part of each defined function was
+     /// lowered from, in definition order, for a caller that writes a line
+     /// table. Unlike [`CompiledFunction::srclocs`], offsets count from the
+@@ -535,6 +562,18 @@ impl Env for ObjEnv<'_> {
+         self.m.obj.set_flags(s, weak);
+         Ok(Some((TagIndex(s.0), 1)))
+     }
++
++    fn memory_instruction(&mut self, name: Name<'_>) -> Result<Option<MemoryInstruction>> {
++        let Name::User(u) = name else {
++            return Ok(None);
++        };
++        if u.namespace != 0 {
++            return Ok(None);
++        }
++        let id = FuncId::from_u32(u.index);
++        let decl = self.m.declarations.get_function_decl(id);
++        Ok(self.m.memory_instruction_of(&decl.linkage_name(id)))
++    }
+ }
+ 
+ impl Module for WasmObjectModule {
+@@ -555,10 +594,10 @@ impl Module for WasmObjectModule {
+         let (id, _) = self
+             .declarations
+             .declare_function(name, linkage, signature)?;
+-        // A call to a throw function becomes an instruction, so the function
+-        // gets a symbol, and with it an import, only if something else names
+-        // it.
+-        if !self.is_throw(name) {
++        // A call to a throw function or to a memory instruction's function
++        // becomes an instruction, so the function gets a symbol, and with it
++        // an import, only if something else names it.
++        if !self.is_throw(name) && self.memory_instruction_of(name).is_none() {
+             self.func_symbol(id)?;
+         }
+         Ok(id)
+diff --git a/src/structure.rs b/src/structure.rs
+index 6abca62..52cf53e 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -481,10 +481,13 @@ impl Structurer<'_> {
+                     // A throw within reach of its own handlers, which catch
+                     // it; what follows the throw is dead code.
+                     Some((tag, carried)) => self.e.throw(tag, sig, carried)?,
+-                    None => {
+-                        let idx = self.e.callee_index(func_ref)?;
+-                        self.e.call(idx, CallKind::Normal);
+-                    }
++                    None => match self.e.env.memory_instruction(name)? {
++                        Some(which) => self.e.memory_instruction(which, sig)?,
++                        None => {
++                            let idx = self.e.callee_index(func_ref)?;
++                            self.e.call(idx, CallKind::Normal);
++                        }
++                    },
+                 }
+             }
+             None => {

@@ -1,0 +1,57 @@
+# 0001-proc-macro-and-backend-loading: branch rp/proc-macro-count of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   0001-proc-macro-and-backend-loading: as committed for rust 1.100.1
+#   the crate loader hands the fill the crate root, so the fill can say how many macros the metadata lists
+diff --git a/compiler/rustc_metadata/src/creader.rs b/compiler/rustc_metadata/src/creader.rs
+index aea843ac0..dced9319d 100644
+--- a/compiler/rustc_metadata/src/creader.rs
++++ b/compiler/rustc_metadata/src/creader.rs
+@@ -639,7 +639,11 @@ fn register_crate<'tcx>(
+                 None => (&source, &crate_root),
+             };
+             let dlsym_dylib = dlsym_source.dylib.as_ref().expect("no dylib for a proc-macro crate");
+-            Some(self.dlsym_proc_macros(dlsym_dylib, dlsym_root.stable_crate_id())?)
++            #[cfg(not(rp_fills))]
++            let clients = self.dlsym_proc_macros(dlsym_dylib, dlsym_root.stable_crate_id())?;
++            #[cfg(rp_fills)]
++            let clients = crate::host_dylib::proc_macro_clients(dlsym_dylib, dlsym_root)?;
++            Some(clients)
+         } else {
+             None
+         };
+@@ -954,6 +958,7 @@ fn resolve_crate_deps(
+         Ok(crate_num_map)
+     }
+ 
++    #[cfg_attr(rp_fills, allow(dead_code))]
+     fn dlsym_proc_macros(
+         &self,
+         path: &Path,
+diff --git a/compiler/rustc_metadata/src/lib.rs b/compiler/rustc_metadata/src/lib.rs
+index dd963fc87..f3ad5ff2f 100644
+--- a/compiler/rustc_metadata/src/lib.rs
++++ b/compiler/rustc_metadata/src/lib.rs
+@@ -16,6 +16,7 @@
+ mod dependency_format;
+ mod eii;
+ mod foreign_modules;
++#[cfg_attr(rp_fills, path = "rp_fills/host_dylib.rs")]
+ mod host_dylib;
+ mod native_libs;
+ mod rmeta;
+diff --git a/compiler/rustc_metadata/src/rmeta/decoder.rs b/compiler/rustc_metadata/src/rmeta/decoder.rs
+index 27b36c23d..b488ef1a8 100644
+--- a/compiler/rustc_metadata/src/rmeta/decoder.rs
++++ b/compiler/rustc_metadata/src/rmeta/decoder.rs
+@@ -975,6 +975,11 @@ pub(crate) fn is_proc_macro_crate(&self) -> bool {
+         self.proc_macro_data.is_some()
+     }
+ 
++    #[cfg(rp_fills)]
++    pub(crate) fn proc_macro_count(&self) -> usize {
++        self.proc_macro_data.as_ref().map_or(0, |data| data.macros.num_elems)
++    }
++
+     pub(crate) fn name(&self) -> Symbol {
+         self.header.name
+     }

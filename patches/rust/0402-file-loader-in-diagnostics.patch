@@ -1,0 +1,54 @@
+# 0402-file-loader-in-diagnostics: branch rp/file-loader-in-diagnostics of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   Read files a diagnostic asks about through the file loader
+diff --git a/compiler/rustc_parse/src/lib.rs b/compiler/rustc_parse/src/lib.rs
+index 8a7321535..9a83b848c 100644
+--- a/compiler/rustc_parse/src/lib.rs
++++ b/compiler/rustc_parse/src/lib.rs
+@@ -152,7 +152,7 @@ pub fn new_parser_from_file<'a>(
+                 }
+             }
+         }
+-        if let Ok(contents) = std::fs::read(path)
++        if let Ok(contents) = sm.read_binary_file(path)
+             && let Err(utf8err) = std::str::from_utf8(&contents)
+         {
+             utf8_error(sm, &path.display().to_string(), sp, &mut err, utf8err, &contents);
+diff --git a/compiler/rustc_resolve/src/diagnostics/impls.rs b/compiler/rustc_resolve/src/diagnostics/impls.rs
+index 2ea2f52c6..48917a3d7 100644
+--- a/compiler/rustc_resolve/src/diagnostics/impls.rs
++++ b/compiler/rustc_resolve/src/diagnostics/impls.rs
+@@ -3362,7 +3362,7 @@ fn undeclared_module_exists(&self, ident: Ident) -> Option<std::path::PathBuf> {
+             // …/x/mod.rs
+             dir.join(i).join("mod.rs"),
+         ] {
+-            if file.exists() {
++            if map.file_exists(&file) {
+                 return Some(file);
+             }
+         }
+@@ -3373,7 +3373,7 @@ fn undeclared_module_exists(&self, ident: Ident) -> Option<std::path::PathBuf> {
+                 // …/x/y/mod.rs
+                 dir.join(src).join(i).join("mod.rs"),
+             ] {
+-                if file.exists() {
++                if map.file_exists(&file) {
+                     return Some(file);
+                 }
+             }
+diff --git a/compiler/rustc_span/src/source_map.rs b/compiler/rustc_span/src/source_map.rs
+index f394765ab..818714fda 100644
+--- a/compiler/rustc_span/src/source_map.rs
++++ b/compiler/rustc_span/src/source_map.rs
+@@ -277,6 +277,11 @@ pub fn file_exists(&self, path: &Path) -> bool {
+         self.file_loader.file_exists(path)
+     }
+ 
++    /// Reads a file's bytes through the file loader, without adding the file to the map.
++    pub fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
++        self.file_loader.read_binary_file(path)
++    }
++
+     pub fn load_file(&self, path: &Path) -> io::Result<Arc<SourceFile>> {
+         let src = self.file_loader.read_file(path)?;
+         let filename = FileName::Real(self.path_mapping.to_real_filename(&self.working_dir, path));

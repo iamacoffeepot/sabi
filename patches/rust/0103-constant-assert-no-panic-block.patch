@@ -1,0 +1,81 @@
+# 0103-constant-assert-no-panic-block: branch rp/constant-assert of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: an assertion whose condition is a known constant writes no panic block
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 638463b5c..774953234 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -376,6 +376,15 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+                 let cond = codegen_operand(fx, cond).load_scalar(fx);
+ 
+                 let target = fx.get_block(*target);
++
++                // Don't codegen the panic block if success is known. `rustc_codegen_ssa` does the
++                // same in `codegen_assert_terminator`. Without optimizations MIR still holds
++                // checks like the division by zero check for a constant divisor.
++                if crate::optimize::peephole::maybe_known_bool(&fx.bcx, cond) == Some(*expected) {
++                    fx.bcx.ins().jump(target, &[]);
++                    continue;
++                }
++
+                 let failure = fx.bcx.create_block();
+ 
+                 if *expected {
+diff --git a/compiler/rustc_codegen_cranelift/src/optimize/peephole.rs b/compiler/rustc_codegen_cranelift/src/optimize/peephole.rs
+index fe301cb85..260d8282d 100644
+--- a/compiler/rustc_codegen_cranelift/src/optimize/peephole.rs
++++ b/compiler/rustc_codegen_cranelift/src/optimize/peephole.rs
+@@ -1,6 +1,7 @@
+ //! Peephole optimizations that can be performed while creating clif ir.
+ 
+ use cranelift_codegen::ir::condcodes::IntCC;
++use cranelift_codegen::ir::immediates::Imm64;
+ use cranelift_codegen::ir::{InstructionData, Opcode, Value, ValueDef};
+ use cranelift_frontend::FunctionBuilder;
+ 
+@@ -44,3 +45,45 @@ pub(crate) fn maybe_known_branch_taken(
+         _ => None,
+     }
+ }
++
++/// Returns the value of a boolean if it is statically known or `None` if it isn't: a constant, or
++/// the comparison of two integer constants, which is what the lowering of a comparison between
++/// two MIR constants produces.
++pub(crate) fn maybe_known_bool(bcx: &FunctionBuilder<'_>, arg: Value) -> Option<bool> {
++    let ValueDef::Result(arg_inst, 0) = bcx.func.dfg.value_def(arg) else { return None };
++
++    match bcx.func.dfg.insts[arg_inst] {
++        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits() != 0),
++        InstructionData::IntCompare { opcode: Opcode::Icmp, cond, args: [lhs, rhs] } => {
++            let bit_width = bcx.func.dfg.value_type(lhs).bits();
++            let lhs = maybe_known_int(bcx, lhs)?;
++            let rhs = maybe_known_int(bcx, rhs)?;
++            let signed = |imm: Imm64| imm.sign_extend_from_width(bit_width).bits();
++            let unsigned = |imm: Imm64| imm.zero_extend_from_width(bit_width).bits() as u64;
++            Some(match cond {
++                IntCC::Equal => unsigned(lhs) == unsigned(rhs),
++                IntCC::NotEqual => unsigned(lhs) != unsigned(rhs),
++                IntCC::SignedLessThan => signed(lhs) < signed(rhs),
++                IntCC::SignedGreaterThanOrEqual => signed(lhs) >= signed(rhs),
++                IntCC::SignedGreaterThan => signed(lhs) > signed(rhs),
++                IntCC::SignedLessThanOrEqual => signed(lhs) <= signed(rhs),
++                IntCC::UnsignedLessThan => unsigned(lhs) < unsigned(rhs),
++                IntCC::UnsignedGreaterThanOrEqual => unsigned(lhs) >= unsigned(rhs),
++                IntCC::UnsignedGreaterThan => unsigned(lhs) > unsigned(rhs),
++                IntCC::UnsignedLessThanOrEqual => unsigned(lhs) <= unsigned(rhs),
++            })
++        }
++        _ => None,
++    }
++}
++
++/// Returns the immediate of an `iconst`, which has a type of at most 64 bits, or `None` if the
++/// value is not produced by one.
++fn maybe_known_int(bcx: &FunctionBuilder<'_>, arg: Value) -> Option<Imm64> {
++    let ValueDef::Result(arg_inst, 0) = bcx.func.dfg.value_def(arg) else { return None };
++
++    match bcx.func.dfg.insts[arg_inst] {
++        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm),
++        _ => None,
++    }
++}

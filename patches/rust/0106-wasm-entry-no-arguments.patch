@@ -1,0 +1,61 @@
+# 0106-wasm-entry-no-arguments: branch rp/wasm-entry-no-arguments of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: the entry of a target whose main takes no arguments takes none and returns a C int
+diff --git a/compiler/rustc_codegen_cranelift/src/main_shim.rs b/compiler/rustc_codegen_cranelift/src/main_shim.rs
+index b69db582a..112abee30 100644
+--- a/compiler/rustc_codegen_cranelift/src/main_shim.rs
++++ b/compiler/rustc_codegen_cranelift/src/main_shim.rs
+@@ -53,12 +53,18 @@ fn create_entry_fn(
+             Unnormalized::new_wip(main_ret_ty.no_bound_vars().unwrap()),
+         );
+ 
++        // A target whose entry takes no arguments (`main_needs_argc_argv` is false on the WASM
++        // targets) gets `() -> int`, as `rustc_codegen_ssa::base::create_entry_fn` writes it.
++        let pointer_type = m.target_config().pointer_type();
++        let needs_argc_argv = tcx.sess.target.main_needs_argc_argv;
++        let (entry_params, entry_ret_type) = if needs_argc_argv {
++            (vec![AbiParam::new(pointer_type), AbiParam::new(pointer_type)], pointer_type /*isize*/)
++        } else {
++            (vec![], Type::int(tcx.sess.target.c_int_width).unwrap())
++        };
+         let cmain_sig = Signature {
+-            params: vec![
+-                AbiParam::new(m.target_config().pointer_type()),
+-                AbiParam::new(m.target_config().pointer_type()),
+-            ],
+-            returns: vec![AbiParam::new(m.target_config().pointer_type() /*isize*/)],
++            params: entry_params,
++            returns: vec![AbiParam::new(entry_ret_type)],
+             call_conv: crate::conv_to_call_conv(
+                 tcx.sess,
+                 tcx.sess.target.options.entry_abi,
+@@ -89,8 +95,15 @@ fn create_entry_fn(
+ 
+             let block = bcx.create_block();
+             bcx.switch_to_block(block);
+-            let arg_argc = bcx.append_block_param(block, m.target_config().pointer_type());
+-            let arg_argv = bcx.append_block_param(block, m.target_config().pointer_type());
++            let (arg_argc, arg_argv) = if needs_argc_argv {
++                (
++                    bcx.append_block_param(block, pointer_type),
++                    bcx.append_block_param(block, pointer_type),
++                )
++            } else {
++                // The Rust start function gets zeros, as it does from the LLVM backend.
++                (bcx.ins().iconst(pointer_type, 0), bcx.ins().iconst(pointer_type, 0))
++            };
+             let arg_sigpipe = bcx.ins().iconst(types::I8, sigpipe as i64);
+ 
+             let main_func_ref = m.declare_func_in_func(main_func_id, bcx.func);
+@@ -154,6 +167,11 @@ fn create_entry_fn(
+                 bcx.inst_results(call_inst)[0]
+             };
+ 
++            let result = if entry_ret_type.bits() < pointer_type.bits() {
++                bcx.ins().ireduce(entry_ret_type, result)
++            } else {
++                result
++            };
+             bcx.ins().return_(&[result]);
+             bcx.seal_all_blocks();
+             bcx.finalize(m.target_config());

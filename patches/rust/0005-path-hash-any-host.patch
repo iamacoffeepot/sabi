@@ -1,0 +1,29 @@
+# 0005-path-hash-any-host: branch rp/path-hash-any-host of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   rustc_span: under cfg(rp_fills) a real file name's paths are hashed by a fill
+#   rustc_span: the fill's module is public, so rustc_session's option hashes can use the same walk
+diff --git a/compiler/rustc_span/src/lib.rs b/compiler/rustc_span/src/lib.rs
+index 20950c1a5..c24092c26 100644
+--- a/compiler/rustc_span/src/lib.rs
++++ b/compiler/rustc_span/src/lib.rs
+@@ -317,7 +317,8 @@ pub struct RealFileName {
+ /// The inner workings of `RealFileName`.
+ ///
+ /// It contains the `name`, `working_directory` and `embeddable_name` components.
+-#[derive(Debug, Eq, PartialEq, Clone, Ord, PartialOrd, Decodable, Encodable, Hash)]
++#[derive(Debug, Eq, PartialEq, Clone, Ord, PartialOrd, Decodable, Encodable)]
++#[cfg_attr(not(rp_fills), derive(Hash))]
+ struct InnerRealFileName {
+     /// The name.
+     name: PathBuf,
+@@ -327,6 +328,10 @@ struct InnerRealFileName {
+     embeddable_name: PathBuf,
+ }
+ 
++#[cfg(rp_fills)]
++#[path = "rp_fills/path_hash.rs"]
++pub mod rp_path_hash;
++
+ impl Hash for RealFileName {
+     #[inline]
+     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {

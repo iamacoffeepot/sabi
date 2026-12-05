@@ -1,0 +1,38 @@
+diff --git a/src/object.rs b/src/object.rs
+index 9627b1d..993caaf 100644
+--- a/src/object.rs
++++ b/src/object.rs
+@@ -470,6 +470,33 @@ impl ObjectBuilder {
+                 }
+             }
+         }
++        // A function's table slot, written in code or in data, is a slot of
++        // `__indirect_function_table`, so the table is kept whenever one is
++        // written, as LLVM keeps it (`WasmObjectWriter::recordRelocation`
++        // marks the table symbol no-strip for every table-index relocation).
++        // A linker given no input that names the table has none to put the
++        // slot in: `rust-lld` 23 crashes on such an object.
++        let slot_in_code = self.funcs.iter().flat_map(|(_, f)| &f.relocs).any(|r| {
++            matches!(
++                r.kind,
++                RelocKind::TableIndexSleb
++                    | RelocKind::TableIndexSleb64
++                    | RelocKind::TableIndexI32
++                    | RelocKind::TableIndexI64
++            )
++        });
++        let slot_in_data = self
++            .segments
++            .iter()
++            .flat_map(|seg| &seg.def.relocs)
++            .any(|r| self.is_function(r.symbol));
++        if slot_in_code || slot_in_data {
++            for (i, s) in self.symbols.iter().enumerate() {
++                if matches!(s.kind, SymKind::Table) {
++                    used[i] = true;
++                }
++            }
++        }
+         let keep: Vec<bool> = self
+             .symbols
+             .iter()

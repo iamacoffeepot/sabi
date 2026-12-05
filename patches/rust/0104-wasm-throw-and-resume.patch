@@ -1,0 +1,103 @@
+# 0104-wasm-throw-and-resume: branch rp/wasm-throw of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   cranelift backend: on a WASM target llvm.wasm.throw stays a call, and resuming an unwind throws the pointer again
+#   cranelift backend: on a WASM target every llvm.wasm intrinsic stays a call
+#   cranelift backend: the WASM memory intrinsics stay calls; only the throw goes through the ordinary call path
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+index 7f46b19f7..3e54521e5 100644
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -476,6 +476,17 @@ pub(crate) fn codegen_terminator_call<'tcx>(
+                     Err(instance) => Some(instance),
+                 }
+             }
++            // `library/unwind` raises an exception on a WASM target by calling this intrinsic,
++            // which LLVM lowers to the `throw` instruction, and declares it as a foreign
++            // function that can unwind. Cranelift IR has no instruction that throws, so it stays
++            // a call to a function with this name, lowered like any other call that can unwind.
++            // Whatever turns the IR into WASM replaces the call with `throw`.
++            InstanceKind::LlvmIntrinsic(_)
++                if fx.tcx.sess.target.is_like_wasm
++                    && fx.tcx.symbol_name(instance).name == WASM_THROW =>
++            {
++                Some(instance)
++            }
+             InstanceKind::LlvmIntrinsic(_) => {
+                 crate::intrinsics::codegen_llvm_intrinsic_call(
+                     fx,
+@@ -834,6 +845,10 @@ pub(crate) fn codegen_drop<'tcx>(
+     }
+ }
+ 
++/// The LLVM intrinsic that throws an exception on a WASM target. Its arguments are the index of
++/// the tag (0 is `__cpp_exception`, which Rust panics use) and the exception pointer.
++pub(crate) const WASM_THROW: &str = "llvm.wasm.throw";
++
+ #[derive(Copy, Clone)]
+ pub(crate) enum CallTarget {
+     Direct(FuncRef),
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 638463b5c..f2a0eee62 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -577,12 +577,25 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+             TerminatorKind::UnwindResume => {
+                 if cfg!(feature = "unwinding") {
+                     let exception_ptr = fx.bcx.use_var(fx.exception_slot);
+-                    fx.lib_call(
+-                        "_Unwind_Resume",
+-                        vec![AbiParam::new(fx.pointer_type)],
+-                        vec![],
+-                        &[exception_ptr],
+-                    );
++                    if fx.tcx.sess.target.is_like_wasm {
++                        // There is no `_Unwind_Resume` on WASM: LLVM resumes with the `rethrow`
++                        // instruction. Throw the exception pointer again instead, the way
++                        // `_Unwind_RaiseException` in `library/unwind/src/wasm.rs` throws it.
++                        let cpp_exception_tag = fx.bcx.ins().iconst(types::I32, 0);
++                        fx.lib_call(
++                            crate::abi::WASM_THROW,
++                            vec![AbiParam::new(types::I32), AbiParam::new(fx.pointer_type)],
++                            vec![],
++                            &[cpp_exception_tag, exception_ptr],
++                        );
++                    } else {
++                        fx.lib_call(
++                            "_Unwind_Resume",
++                            vec![AbiParam::new(fx.pointer_type)],
++                            vec![],
++                            &[exception_ptr],
++                        );
++                    }
+                 }
+                 fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
+             }
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs
+index 9ec84d135..670a3b678 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs
+@@ -70,6 +70,24 @@ pub(crate) fn codegen_llvm_intrinsic_call<'tcx>(
+             });
+         }
+ 
++        // The WASM memory instructions (`memory.size`, `memory.grow`, and the atomic waits),
++        // which `core::arch::wasm32` reaches through these intrinsics and the allocator of
++        // `std` needs to get pages. Cranelift IR has no instruction for them, so each stays a
++        // call to a function with the intrinsic's name, taking and returning the scalars the
++        // intrinsic does. Whatever turns the IR into WASM replaces the call with the
++        // instruction.
++        _ if fx.tcx.sess.target.is_like_wasm && intrinsic.starts_with("llvm.wasm.memory.") => {
++            let args = args
++                .iter()
++                .map(|arg| codegen_operand(fx, &arg.node).load_scalar(fx))
++                .collect::<Vec<_>>();
++            let params =
++                args.iter().map(|&arg| AbiParam::new(fx.bcx.func.dfg.value_type(arg))).collect();
++            let ret_ty = fx.clif_type(ret.layout().ty).unwrap();
++            let res = fx.lib_call(intrinsic, params, vec![AbiParam::new(ret_ty)], &args)[0];
++            ret.write_cvalue(fx, CValue::by_val(res, ret.layout()));
++        }
++
+         _ => {
+             fx.tcx
+                 .dcx()

@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Sat, 5 Dec 2026 08:26:29 +0000
+Subject: [PATCH] feat(wasm): Run __wasm_call_dtors after every wrapped command
+ export
+
+wasm-ld takes __wasm_call_dtors as a root when no input refers to
+__wasm_call_ctors (no start object), the entry is not __wasm_call_ctors
+and it is not exported, and wraps every exported function so that the
+export runs, then __wasm_call_dtors (with __wasm_call_ctors first when
+there are InitFuncs). Wild wrapped exports only when there were
+InitFuncs and called only __wasm_call_ctors.
+---
+ libwild/src/wasm.rs | 211 ++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 196 insertions(+), 15 deletions(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index bd0656f0..0dbd32f7 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -5437,11 +5437,17 @@ fn encode_call_sequence_body(calls: &[(u32, usize)]) -> Vec<u8> {
+     bytes
+ }
+ 
+-fn encode_command_export_wrapper_body(call_ctors: u32, original: u32, n_params: usize) -> Vec<u8> {
++fn encode_command_export_wrapper_body(
++    calls: CommandExportCalls,
++    original: u32,
++    n_params: usize,
++) -> Vec<u8> {
+     let mut bytes = vec![0x00]; // 0 locals
+-    bytes.push(0x10); // call
+-    leb128::write::unsigned(&mut bytes, u64::from(call_ctors))
+-        .expect("leb128 write to Vec cannot fail");
++    if let Some(call_ctors) = calls.ctors {
++        bytes.push(0x10); // call
++        leb128::write::unsigned(&mut bytes, u64::from(call_ctors))
++            .expect("leb128 write to Vec cannot fail");
++    }
+     for i in 0..n_params {
+         bytes.push(0x20); // local.get
+         leb128::write::unsigned(&mut bytes, i as u64).expect("leb128 write to Vec cannot fail");
+@@ -5449,14 +5455,163 @@ fn encode_command_export_wrapper_body(call_ctors: u32, original: u32, n_params:
+     bytes.push(0x10); // call
+     leb128::write::unsigned(&mut bytes, u64::from(original))
+         .expect("leb128 write to Vec cannot fail");
++    if let Some(call_dtors) = calls.dtors {
++        bytes.push(0x10); // call
++        leb128::write::unsigned(&mut bytes, u64::from(call_dtors))
++            .expect("leb128 write to Vec cannot fail");
++    }
+     bytes.push(0x0b); // end
+     bytes
+ }
+ 
+-/// Like wasm-ld, wrap defined function exports when InitFuncs exist and crt / `--export` does not
+-/// already take care of `__wasm_call_ctors`.
++/// What a command export wrapper calls around the export: `__wasm_call_ctors` when there are
++/// InitFuncs, and `__wasm_call_dtors` when an input defines it (libc's `exit.c`), as wasm-ld does.
++#[derive(Clone, Copy)]
++struct CommandExportCalls {
++    ctors: Option<u32>,
++    dtors: Option<u32>,
++}
++
++/// The name wasm-ld calls after every wrapped export when an input defines it.
++const CALL_DTORS: &str = "__wasm_call_dtors";
++
++/// What the Wasm layout knows about all inputs before garbage collection.
++#[derive(Debug)]
++pub(crate) struct WasmLayoutResources {
++    /// An input object refers to `__wasm_call_ctors` (a start object calls it). The linker's own
++    /// definition is in the prelude, so the symbol table cannot tell.
++    call_ctors_referenced: bool,
++}
++
++impl WasmLayoutResources {
++    fn new(groups: &[crate::grouping::Group<'_, Wasm>]) -> Self {
++        let ctors = WasmLinkerSymbol::CallCtors.name();
++        let call_ctors_referenced = groups.iter().any(|group| {
++            let crate::grouping::Group::Objects(objects) = group else {
++                return false;
++            };
++            objects
++                .iter()
++                .any(|input| refers_to(&input.parsed.object, ctors))
++        });
++        Self {
++            call_ctors_referenced,
++        }
++    }
++}
++
++/// The object has an undefined symbol named `name`.
++fn refers_to(file: &File<'_>, name: &[u8]) -> bool {
++    file.symbols.iter().any(|sym| {
++        let named = platform::ObjectFile::symbol_name(file, sym).is_ok_and(|found| found == name);
++        sym.is_undefined() && named
++    })
++}
++
++/// wasm-ld takes `__wasm_call_dtors` as a root when no input refers to `__wasm_call_ctors`, the
++/// entry is not `__wasm_call_ctors` and it is not exported: then nothing else runs constructors or
++/// destructors, so every exported function is wrapped. A start object (`crt1-command.o`,
++/// `crt1-reactor.o`) calls `__wasm_call_ctors`, so this holds only for a link without one. Inputs
++/// are every object parsed, loaded or not; an archive member that refers to `__wasm_call_ctors`
++/// but is never loaded would make wasm-ld wrap where this does not.
++fn wants_call_dtors(call_ctors_referenced: bool, symbol_db: &SymbolDb<'_, Wasm>) -> bool {
++    let ctors = <&str>::from(WasmLinkerSymbol::CallCtors);
++    let referenced = call_ctors_referenced;
++    let exported = symbol_db
++        .args
++        .force_export_symbol_names()
++        .iter()
++        .any(|name| name == ctors);
++    let entry = symbol_db.entry_symbol_name() == Some(ctors.as_bytes());
++    !referenced && !exported && !entry
++}
++
++/// Keep the input's `__wasm_call_dtors` alive when `wants_call_dtors` holds, so that the command
++/// export wrappers can call it.
++fn enqueue_wasm_call_dtors_root<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
++    object: &crate::layout::ObjectLayoutState<'data, Wasm>,
++    resources: &'scope crate::layout::GraphResources<'data, 'scope, Wasm>,
++    queue: &mut crate::layout::LocalWorkQueue<Wasm>,
++    scope: &rayon::Scope<'scope>,
++) {
++    let Some(symbol_id) = resources
++        .symbol_db
++        .get_unversioned(&UnversionedSymbolName::prehashed(CALL_DTORS.as_bytes()))
++    else {
++        return;
++    };
++    let def_id = resources.symbol_db.definition(symbol_id);
++    if resources.symbol_db.file_id_for_symbol(def_id) != object.file_id {
++        return;
++    }
++    let wanted = wants_call_dtors(
++        resources.layout_resources_ext.call_ctors_referenced,
++        resources.symbol_db,
++    );
++    if !wanted {
++        return;
++    }
++    let old_flags = resources
++        .per_symbol_flags
++        .get_atomic(def_id)
++        .fetch_or(ValueFlags::DIRECT);
++    if !old_flags.has_resolution() {
++        queue.send_symbol_request::<A>(def_id, resources, scope);
++    }
++}
++
++/// The output function index of the input's `__wasm_call_dtors`, when an input defines it and it
++/// is alive (`enqueue_wasm_call_dtors_root` kept it). wasm-ld refuses one with arguments or
++/// results; so does this.
++fn resolve_call_dtors_function<'data>(
++    layout_inputs: &[WasmObjectLayoutInput<'data>],
++    object_index_maps: &[WasmObjectIndexMap],
++    output_types: &[wasmparser::FuncType],
++    function_type_indices: &[u32],
++    n_func_imports: u32,
++    symbol_db: &SymbolDb<'data, Wasm>,
++    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
++) -> Result<Option<u32>> {
++    let Some(defined) = lookup_defined_object_symbol(
++        CALL_DTORS.as_bytes(),
++        layout_inputs,
++        symbol_db,
++        file_id_to_index,
++    ) else {
++        return Ok(None);
++    };
++    if defined.symbol.kind != object::wasm::SYM_TYPE_FUNCTION {
++        bail!("{CALL_DTORS} must be a function");
++    }
++    let index_map = object_index_maps
++        .get(defined.object_index)
++        .context("missing Wasm object index map for __wasm_call_dtors")?;
++    let function_index = *index_map
++        .function_indices
++        .get(defined.symbol.index as usize)
++        .with_context(|| format!("{CALL_DTORS} function index out of range"))?;
++    if function_index == WASM_DEAD_INDEX {
++        return Ok(None);
++    }
++    if function_index >= n_func_imports {
++        let type_index = function_type_indices
++            .get((function_index - n_func_imports) as usize)
++            .with_context(|| format!("{CALL_DTORS} has no type"))?;
++        let ty = output_types
++            .get(*type_index as usize)
++            .with_context(|| format!("missing Wasm type {type_index}"))?;
++        if !ty.params().is_empty() || !ty.results().is_empty() {
++            bail!("{CALL_DTORS} must have no argument or return values");
++        }
++    }
++    Ok(Some(function_index))
++}
++
++/// Like wasm-ld, wrap defined function exports when InitFuncs exist or an input defines
++/// `__wasm_call_dtors`, and crt / `--export` does not already take care of `__wasm_call_ctors`.
+ fn should_wrap_command_exports(
+     has_init_funcs: bool,
++    has_call_dtors: bool,
+     layout_inputs: &[WasmObjectLayoutInput<'_>],
+     exports: &[OutputExport<'_>],
+ ) -> bool {
+@@ -5473,10 +5628,12 @@ fn should_wrap_command_exports(
+             )
+         })
+     });
+-    has_init_funcs && !call_ctors_used && !export_name_exists(exports, "__wasm_call_ctors")
++    (has_init_funcs || has_call_dtors)
++        && !call_ctors_used
++        && !export_name_exists(exports, "__wasm_call_ctors")
+ }
+ 
+-fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<()> {
++fn wrap_command_exports(layout: &mut WasmLayout<'_>, calls: CommandExportCalls) -> Result<()> {
+     let (n_func_imports, _) = count_output_imports(layout);
+     let n_func_imports = u32::try_from(n_func_imports).context("too many Wasm function imports")?;
+ 
+@@ -5546,7 +5703,7 @@ fn wrap_command_exports(layout: &mut WasmLayout<'_>, call_ctors: u32) -> Result<
+         layout
+             .function_bodies
+             .push(linker_function_body(encode_command_export_wrapper_body(
+-                call_ctors,
++                calls,
+                 wrap.original,
+                 wrap.n_params,
+             )));
+@@ -7103,10 +7260,32 @@ where
+             &force_data_exports,
+         )?;
+         ensure_dynamic_exports(&mut layout, &indices, &dynamic_exports)?;
+-        if should_wrap_command_exports(has_init_funcs, &layout_inputs, &layout.exports)
+-            && let Some(ctors) = indices.call_ctors_func
+-        {
+-            wrap_command_exports(&mut layout, ctors)?;
++        let (n_func_imports, _) = count_output_imports(&layout);
++        let n_func_imports =
++            u32::try_from(n_func_imports).context("too many Wasm function imports")?;
++        let call_dtors = resolve_call_dtors_function(
++            &layout_inputs,
++            &layout.object_index_maps,
++            &layout.output_types,
++            &layout.function_type_indices,
++            n_func_imports,
++            symbol_db,
++            &file_id_to_index,
++        )?;
++        let call_ctors = indices.call_ctors_func.filter(|_| has_init_funcs);
++        let constructors_ready = !has_init_funcs || call_ctors.is_some();
++        let wraps = should_wrap_command_exports(
++            has_init_funcs,
++            call_dtors.is_some(),
++            &layout_inputs,
++            &layout.exports,
++        );
++        if wraps && constructors_ready {
++            let calls = CommandExportCalls {
++                ctors: call_ctors,
++                dtors: call_dtors,
++            };
++            wrap_command_exports(&mut layout, calls)?;
+         }
+     }
+     {
+@@ -7791,7 +7970,7 @@ impl platform::Platform for Wasm {
+     type RelocationList<'data> = RelocationList<'data>;
+     type DynamicLayoutStateExt<'data> = ();
+     type DynamicLayoutExt<'data> = ();
+-    type LayoutResourcesExt<'data> = ();
++    type LayoutResourcesExt<'data> = WasmLayoutResources;
+     type PreludeLayoutStateExt = ();
+     type PreludeLayoutExt = ();
+     type ObjectLayoutStateExt<'data> = WasmObjectLayout<'data>;
+@@ -7837,8 +8016,9 @@ impl platform::Platform for Wasm {
+     }
+ 
+     fn layout_resources_ext<'data>(
+-        _groups: &[crate::grouping::Group<'data, Self>],
++        groups: &[crate::grouping::Group<'data, Self>],
+     ) -> Self::LayoutResourcesExt<'data> {
++        WasmLayoutResources::new(groups)
+     }
+ 
+     fn gc_unit_for_symbol<'data>(
+@@ -8418,6 +8598,7 @@ fn enqueue_wasm_gc_roots<'data, 'scope, A: platform::Arch<Platform = Wasm>>(
+     }
+ 
+     enqueue_wasm_force_export_roots::<A>(object, resources, queue, scope);
++    enqueue_wasm_call_dtors_root::<A>(object, resources, queue, scope);
+ 
+     Ok(())
+ }

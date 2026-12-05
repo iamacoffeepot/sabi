@@ -1,0 +1,42 @@
+# Pinned upstream sources for Rust 1.100.1.
+# Every upstream repository or crates.io crate patched by `wasm-rustc` is pinned here.
+
+[rust]
+kind = "git"
+url = "https://github.com/rust-lang/rust.git"
+tag = "1.100.1"
+commit = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+dir = "rust-1.100.1"
+
+[clif-to-wasm]
+kind = "git"
+url = "https://github.com/ryancbuckley/clif-to-wasm.git"
+commit = "e836802a7363a2d3b75cffd954527267eda8389b"
+dir = "clif-to-wasm"
+
+[wild]
+kind = "git"
+url = "https://github.com/wild-linker/wild.git"
+commit = "e89476ea1813a32f32421beac52392569e8c3460"
+dir = "wild"
+
+[rustc-hash]
+kind = "crate"
+package = "rustc-hash"
+version = "2.1.1"
+commit = "dc5c33f1283de2da64d8d7a06401d91aded03ad4"
+checksum = "357703d41365b4b27c590e3ed91eabb1b663f07c4c084095e60cbed4362dff0d"
+
+[hashbrown]
+kind = "crate"
+package = "hashbrown"
+version = "0.17.1"
+commit = "c62a63a61b7caf2de8f9ecb7b06a66b0ab6bdf3d"
+checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+
+[hashbrown-0-16]
+kind = "crate"
+package = "hashbrown"
+version = "0.16.1"
+commit = "1876e4f02708b93903d55ef598f68e82a826518f"
+checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51a9100"

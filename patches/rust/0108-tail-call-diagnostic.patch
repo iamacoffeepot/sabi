@@ -1,0 +1,33 @@
+# 0108-tail-call-diagnostic: branch rp/tail-call-diagnostic of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   explicit tail calls: a diagnostic in place of span_bug
+#   the session field is internal_target_features
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 638463b5c..dbcdad4b5 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -530,10 +530,20 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+                 });
+             }
+             // FIXME(explicit_tail_calls): add support for tail calls to the cranelift backend, once cranelift supports tail calls
+-            TerminatorKind::TailCall { fn_span, .. } => span_bug!(
+-                *fn_span,
+-                "tail calls are not yet supported in `rustc_codegen_cranelift` backend"
+-            ),
++            // rustc-programs: a diagnostic in place of `span_bug!`. A tail call the backend cannot lower is for
++            // the input's author to read, not a fault of the compiler. On a WASM target without the `tail-call`
++            // feature LLVM refuses the function with the first text, so native rustc says the same.
++            TerminatorKind::TailCall { fn_span, .. } => {
++                let tail_call = Symbol::intern("tail-call");
++                let enabled = fx.tcx.sess.internal_target_features.contains(&tail_call);
++                let refused_by_target = fx.tcx.sess.target.is_like_wasm && !enabled;
++                let message = if refused_by_target {
++                    format!("in function {}: WebAssembly 'tail-call' feature not enabled", fx.symbol_name)
++                } else {
++                    "tail calls are not yet supported in `rustc_codegen_cranelift` backend".to_owned()
++                };
++                fx.tcx.dcx().span_fatal(*fn_span, message);
++            }
+             TerminatorKind::InlineAsm {
+                 asm_macro: _,
+                 template,

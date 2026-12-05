@@ -1,0 +1,18 @@
+--- a/compiler/rustc_session/src/filesearch.rs
++++ b/compiler/rustc_session/src/filesearch.rs
+@@ -274,8 +274,15 @@
+         .clone()
+ }
+ 
++#[cfg(rp_fills)]
++#[path = "rp_fills/default_sysroot.rs"]
++mod rp_default_sysroot;
++#[cfg(rp_fills)]
++pub(crate) use rp_default_sysroot::default_sysroot;
++
+ /// This function checks if sysroot is found using env::args().next(), and if it
+ /// is not found, finds sysroot from current rustc_driver dll.
++#[cfg(not(rp_fills))]
+ pub(crate) fn default_sysroot() -> PathBuf {
+     fn default_from_rustc_driver_dll() -> Result<PathBuf, String> {
+         let dll = current_dll_path()?;

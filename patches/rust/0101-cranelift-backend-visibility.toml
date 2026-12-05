@@ -1,0 +1,24 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/lib.rs:53-71"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/Cargo.toml:7-7",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/allocator.rs:12-12",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:27-27",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:30-30",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:32-32",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:36-36",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:152-152",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/constant.rs:37-37",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:29-29",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:34-34",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:38-38",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:43-43",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:51-51",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:54-54",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs:58-58",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/debuginfo/types.rs:13-13",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/driver/mod.rs:17-17",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/main_shim.rs:11-11",
+]
+hole = "The Cranelift backend's per-item lowering (functions, statics, the allocator shim, the entry wrapper) is crate-private and reachable only through its own driver, which builds object files. The patch changes visibility and the crate type (dylib to rlib) and nothing else, so a driver outside the crate can call the same lowering with its own `cranelift_module::Module`. The debug-context fields are opened so the source locations upstream assigns to instructions (an index into a per-function table) can be read back as file, line and column; upstream itself reads them only while writing DWARF from compiled code. `producer` is opened so a unit names its producer in upstream's own words."
+filled_by = "programs/analyse/lower/src/units.rs"
+upstream_candidate = false

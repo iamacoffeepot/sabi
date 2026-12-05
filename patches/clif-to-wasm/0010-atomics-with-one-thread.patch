@@ -1,0 +1,202 @@
+diff --git a/src/config.rs b/src/config.rs
+index ba3206b..4adf84e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -110,11 +110,20 @@ pub struct EngineFeatures {
+     /// Emit wasm tail calls (`return_call` / `return_call_indirect`). When
+     /// false, tail calls lower to a normal call followed by `return`.
+     pub tail_calls: bool,
++    /// Emit the threads proposal's atomic instructions for atomic memory
++    /// operations. When false, the module has one thread (without the
++    /// proposal no memory is shared), so atomic loads, stores,
++    /// read-modify-writes, and compare-exchanges lower to plain loads and
++    /// stores, and `fence` to nothing.
++    pub threads: bool,
+ }
+ 
+ impl Default for EngineFeatures {
+     fn default() -> Self {
+-        EngineFeatures { tail_calls: true }
++        EngineFeatures {
++            tail_calls: true,
++            threads: true,
++        }
+     }
+ }
+ 
+diff --git a/src/lower_atomic.rs b/src/lower_atomic.rs
+index 907c446..2241961 100644
+--- a/src/lower_atomic.rs
++++ b/src/lower_atomic.rs
+@@ -15,6 +15,12 @@
+ //!
+ //! Big-endian atomic loads, stores, and CAS byte-swap values around the native
+ //! little-endian wasm atomic instructions.
++//!
++//! When [`EngineFeatures::threads`](crate::EngineFeatures::threads) is false
++//! the module has one thread, and every operation lowers to plain loads and
++//! stores instead: a compare-exchange loads the old value and stores the
++//! replacement when the old value equals the expected one, a read-modify-write
++//! loads, applies the operation, and stores, and `fence` emits nothing.
+ 
+ use crate::emit::{self, Emitter, w};
+ use crate::locals::Local;
+@@ -41,7 +47,9 @@ impl Emitter<'_> {
+             D::NullAry {
+                 opcode: Opcode::Fence,
+             } => {
+-                self.ins(I::AtomicFence(Ordering::SeqCst));
++                if self.config.engine.threads {
++                    self.ins(I::AtomicFence(Ordering::SeqCst));
++                }
+                 return Ok(());
+             }
+             _ if !matches!(ty, types::I8 | types::I16 | types::I32 | types::I64) => {
+@@ -56,8 +64,7 @@ impl Emitter<'_> {
+                 ..
+             } => {
+                 self.address()?;
+-                let m = self.atomic_memarg(ty);
+-                self.ins(atomic_load(ty, m));
++                self.load_instruction(ty);
+                 if self.big_endian(flags) {
+                     self.bswap(ty)?;
+                 }
+@@ -72,13 +79,10 @@ impl Emitter<'_> {
+                 if self.big_endian(flags) {
+                     self.bswap(ty)?;
+                 }
+-                let m = self.atomic_memarg(ty);
+-                self.ins(match ty {
+-                    types::I8 => I::I32AtomicStore8(m),
+-                    types::I16 => I::I32AtomicStore16(m),
+-                    types::I32 => I::I32AtomicStore(m),
+-                    _ => I::I64AtomicStore(m),
+-                });
++                self.store_instruction(ty);
++            }
++            D::AtomicCas { flags, .. } if !self.config.engine.threads => {
++                self.single_thread_cas(flags, ty)?;
+             }
+             D::AtomicCas { flags, .. } => {
+                 let big = self.big_endian(flags);
+@@ -113,8 +117,119 @@ impl Emitter<'_> {
+         }
+     }
+ 
++    /// Load the value at the address on the stack: atomically with threads,
++    /// plainly without.
++    fn load_instruction(&mut self, ty: Type) {
++        let m = self.atomic_memarg(ty);
++        self.ins(if self.config.engine.threads {
++            atomic_load(ty, m)
++        } else {
++            match ty {
++                types::I8 => I::I32Load8U(m),
++                types::I16 => I::I32Load16U(m),
++                types::I32 => I::I32Load(m),
++                _ => I::I64Load(m),
++            }
++        });
++    }
++
++    /// Store the value on the stack at the address below it: atomically with
++    /// threads, plainly without.
++    fn store_instruction(&mut self, ty: Type) {
++        let m = self.atomic_memarg(ty);
++        self.ins(match (self.config.engine.threads, ty) {
++            (true, types::I8) => I::I32AtomicStore8(m),
++            (true, types::I16) => I::I32AtomicStore16(m),
++            (true, types::I32) => I::I32AtomicStore(m),
++            (true, _) => I::I64AtomicStore(m),
++            (false, types::I8) => I::I32Store8(m),
++            (false, types::I16) => I::I32Store16(m),
++            (false, types::I32) => I::I32Store(m),
++            (false, _) => I::I64Store(m),
++        });
++    }
++
++    /// A compare-exchange in a module with one thread: load the old value,
++    /// store the replacement if the old value equals the expected one, and
++    /// leave the old value. The comparison is on the bytes as stored, as the
++    /// atomic instruction's is.
++    fn single_thread_cas(&mut self, flags: MemFlags, ty: Type) -> Result<()> {
++        let big = self.big_endian(flags);
++        let vt = if emit::is64(ty) {
++            ValType::I64
++        } else {
++            ValType::I32
++        };
++        let ptr = self.config.module.ptr_ty();
++        let p = self.scratch(ptr);
++        let [expected, replacement, old] = self.scratches(vt);
++        self.address()?;
++        self.local_set(p);
++        for operand in [expected, replacement] {
++            self.operand()?;
++            if big {
++                self.bswap(ty)?;
++            }
++            self.local_set(operand);
++        }
++
++        self.local_get(p);
++        self.load_instruction(ty);
++        self.local_tee(old);
++        // The atomic instruction compares a narrow expected value by its low
++        // bits alone.
++        self.local_get(expected);
++        self.mask(ty);
++        self.ins(w!(ty, I32Eq, I64Eq));
++        self.ins(I::If(BlockType::Empty));
++        self.local_get(p);
++        self.local_get(replacement);
++        self.store_instruction(ty);
++        self.ins(I::End);
++        self.local_get(old);
++        if big {
++            self.bswap(ty)?;
++        }
++        Ok(())
++    }
++
++    /// A read-modify-write in a module with one thread: load, apply the
++    /// operation, store, and leave the old value.
++    fn single_thread_rmw(&mut self, op: AtomicRmwOp, big: bool, ty: Type) -> Result<()> {
++        let vt = if emit::is64(ty) {
++            ValType::I64
++        } else {
++            ValType::I32
++        };
++        let ptr = self.config.module.ptr_ty();
++        let p = self.scratch(ptr);
++        let [x, old] = self.scratches(vt);
++        self.address()?;
++        self.local_set(p);
++        self.operand()?;
++        self.local_set(x);
++
++        self.local_get(p);
++        self.load_instruction(ty);
++        if big {
++            self.bswap(ty)?;
++        }
++        self.local_set(old);
++        self.local_get(p);
++        self.rmw_value(op, ty, old, x);
++        if big {
++            self.bswap(ty)?;
++        }
++        self.store_instruction(ty);
++        self.local_get(old);
++        Ok(())
++    }
++
+     fn atomic_rmw(&mut self, op: AtomicRmwOp, flags: MemFlags, ty: Type) -> Result<()> {
+         let big = self.big_endian(flags) && ty != types::I8;
++        if !self.config.engine.threads {
++            return self.single_thread_rmw(op, big, ty);
++        }
+         if !big && let Some(native) = native_rmw(op, ty, self.atomic_memarg(ty)) {
+             self.address()?;
+             self.operand()?;

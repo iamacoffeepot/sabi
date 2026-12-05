@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rp-link <rp-link@rustc-programs.invalid>
+Date: Sat, 5 Dec 2026 06:02:26 +0000
+Subject: [PATCH] feat(wasm): Warn about a function signature mismatch and link
+ a stub
+
+When one object declared a function with one type and another defined it
+with a different type, the call was joined to the definition as it was.
+The output did not validate (the call site pushes the declared
+parameters, the callee has others) and nothing was reported. The same
+happened when a weak definition lost to a definition of another type:
+the calls compiled against the weak one were sent to the winner.
+
+Do what wasm-ld does. Compare the type of every undefined function
+symbol, and of every weak function definition that lost, with the type
+of the definition it resolves to. Where they differ, warn with "function
+signature mismatch", naming both types and both objects, once per
+definition and other type, whether or not the reference survived garbage
+collection. A live reference is pointed at an `unreachable` function of
+the type it was compiled for, named `signature_mismatch:<symbol>` in the
+name section, so the module is valid and only fails if the mismatched
+call is reached. The definition stays with the references that agree
+with it. A mismatched function's address is the null table entry, as for
+an undefined weak function.
+
+A symbol that resolves to a definition of a different kind of thing (a
+function declared, data defined) is now reported as "symbol type
+mismatch" instead of as an undefined symbol.
+---
+ libwild/src/wasm.rs        | 206 ++++++++++++++++++++++++++++++++++++-
+ libwild/src/wasm_writer.rs |   3 +
+ 2 files changed, 208 insertions(+), 1 deletion(-)
+
+diff --git a/libwild/src/wasm.rs b/libwild/src/wasm.rs
+index d084a6e9..b7d579e8 100644
+--- a/libwild/src/wasm.rs
++++ b/libwild/src/wasm.rs
+@@ -1105,6 +1105,9 @@ pub(crate) struct WasmNameInputs<'data> {
+     pub(crate) got_func_names: Vec<Option<&'data str>>,
+     /// Output function indices of `undefined_stub` bodies.
+     pub(crate) undefined_stub_funcs: Vec<u32>,
++    /// Output function index and name (`signature_mismatch:<symbol>`) of each stub that stands in
++    /// for a reference whose type differs from its definition's.
++    pub(crate) signature_mismatch_funcs: Vec<(u32, String)>,
+ }
+ 
+ /// One `target_features` entry together with the input file that declared it.
+@@ -2628,6 +2631,9 @@ struct WasmObjectLayoutInput<'data> {
+     table_imports: Vec<wasmparser::TableType>,
+     tags: Vec<WasmInputTag<'data>>,
+     module_functions: Vec<u32>,
++    /// The type index of every function the object defines, the ones garbage collection removed
++    /// included, by position in the object's function section.
++    defined_function_types: Vec<u32>,
+     globals: Vec<OutputGlobal<'data>>,
+     exports: Vec<OutputExport<'data>>,
+     function_bodies: Vec<WasmFunctionBody<'data>>,
+@@ -2792,6 +2798,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
+             file.data_segments()?
+         };
+         let all_module_functions = file.module_functions()?;
++        let defined_function_types = all_module_functions.clone();
+         let all_function_bodies = if decoded.ready {
+             decoded.function_bodies
+         } else {
+@@ -2931,6 +2938,7 @@ impl<'data> WasmObjectLayoutInput<'data> {
+             table_imports,
+             tags,
+             module_functions,
++            defined_function_types,
+             globals,
+             exports,
+             function_bodies,
+@@ -3877,6 +3885,12 @@ struct WeakUndefFunctionStub {
+     ty: wasmparser::FuncType,
+     function_index: u32,
+     name: Option<&'static str>,
++    /// The symbol whose reference this stands in for, when the reference and the symbol's
++    /// definition disagree about the function's type.
++    mismatched_symbol: Option<String>,
++    /// Weak definitions of that symbol, by object and linking symbol index, that lost to a
++    /// definition of another type. References to them go to this stub.
++    weak_losers: Vec<(usize, usize)>,
+ }
+ 
+ /// Reserved Wasm index-space slots for linker-defined globals/functions.
+@@ -4005,7 +4019,14 @@ fn setup_got_mem_and_indices<'data>(
+             resolutions,
+             symbol_db,
+         )?;
+-        let weak_undef_stubs = absorb_weak_undef_function_imports(layout_inputs, resolutions)?;
++        let mut weak_undef_stubs = absorb_weak_undef_function_imports(layout_inputs, resolutions)?;
++        absorb_signature_mismatch_imports(
++            layout_inputs,
++            resolutions,
++            &mut weak_undef_stubs,
++            symbol_db,
++            file_id_to_index,
++        )?;
+         absorb_got_imports(
+             &scan.got_func,
+             "GOT.func",
+@@ -4190,6 +4211,8 @@ fn absorb_weak_undef_function_imports<'data>(
+                     ty,
+                     function_index: 0,
+                     name: None,
++                    mismatched_symbol: None,
++                    weak_losers: Vec::new(),
+                 });
+                 idx
+             };
+@@ -4200,6 +4223,169 @@ fn absorb_weak_undef_function_imports<'data>(
+     Ok(stubs)
+ }
+ 
++/// `(i32, i64) -> i32`, as `wasm-ld` writes a function type in a message.
++fn function_type_text(ty: &wasmparser::FuncType) -> String {
++    let params: Vec<String> = ty.params().iter().map(ToString::to_string).collect();
++    let result = ty
++        .results()
++        .first()
++        .map_or_else(|| "void".to_owned(), ToString::to_string);
++    format!("({}) -> {result}", params.join(", "))
++}
++
++/// What `wasm-ld` calls a symbol's kind in a message.
++fn symbol_kind_text(kind: object::wasm::SymbolKind) -> &'static str {
++    match kind {
++        object::wasm::SYM_TYPE_FUNCTION => "WASM_SYMBOL_TYPE_FUNCTION",
++        object::wasm::SYM_TYPE_DATA => "WASM_SYMBOL_TYPE_DATA",
++        object::wasm::SYM_TYPE_GLOBAL => "WASM_SYMBOL_TYPE_GLOBAL",
++        object::wasm::SYM_TYPE_SECTION => "WASM_SYMBOL_TYPE_SECTION",
++        object::wasm::SYM_TYPE_EVENT => "WASM_SYMBOL_TYPE_TAG",
++        object::wasm::SYM_TYPE_TABLE => "WASM_SYMBOL_TYPE_TABLE",
++        _ => "an unknown symbol type",
++    }
++}
++
++/// Check each symbol against the definition it resolves to, and give a reference whose function
++/// type differs from its definition's a stub that traps.
++///
++/// A call of a function through a declaration of another type would not validate, and a module
++/// that does not validate is no output at all. As `wasm-ld` does, warn, leave the definition to
++/// the references that agree with it, and point each disagreeing reference at an `unreachable`
++/// function of the type it declared, so the output only fails if such a call is reached. The same
++/// holds for a weak definition that lost to a definition of another type: the calls compiled
++/// against the weak one go to a stub of its type. One warning per definition and other type,
++/// naming the first object that has it, whether or not the reference survived garbage collection.
++/// A symbol that resolves to a definition of another kind of thing (a function declared, data
++/// defined) is an error.
++fn absorb_signature_mismatch_imports<'data>(
++    inputs: &[WasmObjectLayoutInput<'data>],
++    resolutions: &mut [ObjectImportResolutions],
++    stubs: &mut Vec<WeakUndefFunctionStub>,
++    symbol_db: &SymbolDb<'data, Wasm>,
++    file_id_to_index: &HashMap<crate::input_data::FileId, usize>,
++) -> Result {
++    // Per definition and other type: the stub, once something needed one.
++    let mut reported: HashMap<(usize, u32, wasmparser::FuncType), Option<u32>> = HashMap::new();
++    let mut kind_errors = Vec::new();
++
++    for (object_index, (input, res)) in inputs.iter().zip(resolutions.iter_mut()).enumerate() {
++        for (sym_offset, sym) in input.symbols.iter().enumerate() {
++            let is_weak_definition =
++                sym.kind == object::wasm::SYM_TYPE_FUNCTION && sym.is_weak() && !sym.is_undefined();
++            if !sym.is_undefined() && !is_weak_definition {
++                continue;
++            }
++            let own_id = input.symbol_id_range.offset_to_id(sym_offset);
++            let def_id = symbol_db.definition(own_id);
++            if def_id == own_id {
++                continue;
++            }
++            let Some(&def_object) = file_id_to_index.get(&symbol_db.file_id_for_symbol(def_id))
++            else {
++                continue;
++            };
++            let definition = &inputs[def_object];
++            let def_sym = &definition.symbols[definition.symbol_id_range.id_to_offset(def_id)];
++            if def_sym.is_undefined() {
++                continue;
++            }
++            if def_sym.kind != sym.kind {
++                kind_errors.push(format!(
++                    "symbol type mismatch: {}\n>>> defined as {} in {}\n>>> defined as {} in {}",
++                    wasm_symbol_name_str(definition.data, def_sym).unwrap_or("<unnamed>"),
++                    symbol_kind_text(sym.kind),
++                    symbol_db.file(input.file_id),
++                    symbol_kind_text(def_sym.kind),
++                    symbol_db.file(definition.file_id),
++                ));
++                continue;
++            }
++            if sym.kind != object::wasm::SYM_TYPE_FUNCTION {
++                continue;
++            }
++
++            let name = wasm_symbol_name_str(definition.data, def_sym).unwrap_or("<unnamed>");
++            let function_imports = input.function_imports.len() as u32;
++            let own_type_index = if sym.is_undefined() {
++                input
++                    .function_imports
++                    .get(sym.index as usize)
++                    .map(|import| import.type_index)
++            } else {
++                sym.index
++                    .checked_sub(function_imports)
++                    .and_then(|function| input.defined_function_types.get(function as usize))
++                    .copied()
++            };
++            let own_type = own_type_index
++                .and_then(|type_index| input.types.get(type_index as usize))
++                .with_context(|| format!("Wasm function symbol `{name}` has no type"))?;
++            let def_function = def_sym
++                .index
++                .checked_sub(definition.function_imports.len() as u32)
++                .with_context(|| format!("defined Wasm function `{name}` is an import"))?;
++            let def_type = definition
++                .defined_function_types
++                .get(def_function as usize)
++                .and_then(|&type_index| definition.types.get(type_index as usize))
++                .with_context(|| format!("Wasm function `{name}` has no type"))?;
++            if own_type == def_type {
++                continue;
++            }
++
++            let stub = reported
++                .entry((def_object, def_function, own_type.clone()))
++                .or_insert_with(|| {
++                    symbol_db.warning(format!(
++                        "function signature mismatch: {name}\n>>> defined as {} in {}\n>>> \
++                         defined as {} in {}",
++                        function_type_text(own_type),
++                        symbol_db.file(input.file_id),
++                        function_type_text(def_type),
++                        symbol_db.file(definition.file_id),
++                    ));
++                    None
++                });
++            let is_live_reference = sym.is_undefined()
++                && matches!(
++                    res.function_resolutions.get(sym.index as usize),
++                    Some(ImportResolution::ResolvedFunction { .. })
++                );
++            if !is_live_reference && !is_weak_definition {
++                continue;
++            }
++            let stub_index = match *stub {
++                Some(index) => index,
++                None => {
++                    let index = u32::try_from(stubs.len())
++                        .context("too many Wasm signature mismatch stubs")?;
++                    stubs.push(WeakUndefFunctionStub {
++                        ty: own_type.clone(),
++                        function_index: 0,
++                        name: None,
++                        mismatched_symbol: Some(name.to_owned()),
++                        weak_losers: Vec::new(),
++                    });
++                    *stub = Some(index);
++                    index
++                }
++            };
++            if is_weak_definition {
++                stubs[stub_index as usize]
++                    .weak_losers
++                    .push((object_index, sym_offset));
++            } else {
++                res.function_resolutions[sym.index as usize] =
++                    ImportResolution::WeakUndefStub { stub_index };
++            }
++        }
++    }
++
++    ensure!(kind_errors.is_empty(), "{}", kind_errors.join("\n"));
++    Ok(())
++}
++
+ fn absorb_signature_undef_stubs<'data>(
+     inputs: &[WasmObjectLayoutInput<'data>],
+     resolutions: &mut [ObjectImportResolutions],
+@@ -4244,6 +4430,8 @@ fn absorb_signature_undef_stubs<'data>(
+                     ty,
+                     function_index: 0,
+                     name: Some("undefined_stub"),
++                    mismatched_symbol: None,
++                    weak_losers: Vec::new(),
+                 });
+                 idx
+             };
+@@ -6237,6 +6425,14 @@ fn wasm_name_inputs<'data>(
+             .filter(|stub| stub.name.is_some())
+             .map(|stub| stub.function_index)
+             .collect(),
++        signature_mismatch_funcs: indices
++            .weak_undef_stubs
++            .iter()
++            .filter_map(|stub| {
++                let symbol = stub.mismatched_symbol.as_ref()?;
++                Some((stub.function_index, format!("signature_mismatch:{symbol}")))
++            })
++            .collect(),
+     }
+ }
+ 
+@@ -6659,6 +6855,13 @@ where
+                 symbol_db,
+                 &file_id_to_index,
+             );
++            // A weak definition that lost to a definition of another type goes to its stub.
++            for stub in &indices.weak_undef_stubs {
++                for &(object_index, sym_offset) in &stub.weak_losers {
++                    layout.object_index_maps[object_index].function_symbol_redirects[sym_offset] =
++                        Some(stub.function_index);
++                }
++            }
+         }
+         {
+             for input in &layout_inputs {
+@@ -8579,6 +8782,7 @@ mod tests {
+             table_imports: Vec::new(),
+             tags: Vec::new(),
+             module_functions: Vec::new(),
++            defined_function_types: Vec::new(),
+             globals: Vec::new(),
+             exports: Vec::new(),
+             function_bodies: Vec::new(),
+diff --git a/libwild/src/wasm_writer.rs b/libwild/src/wasm_writer.rs
+index 58a76b99..9fa1030a 100644
+--- a/libwild/src/wasm_writer.rs
++++ b/libwild/src/wasm_writer.rs
+@@ -1740,6 +1740,9 @@ fn build_name_section(layout: &WasmLayout<'_>) -> Option<Vec<u8>> {
+         for &idx in &names.undefined_stub_funcs {
+             set_name_first_wins(&mut function_names, idx, "undefined_stub");
+         }
++        for (idx, name) in &names.signature_mismatch_funcs {
++            set_name_first_wins(&mut function_names, *idx, name);
++        }
+     }
+ 
+     let per_object_names: Vec<ObjectNameEntries<'_>> = {

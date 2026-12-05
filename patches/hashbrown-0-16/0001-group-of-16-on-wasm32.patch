@@ -1,0 +1,50 @@
+# 0001-group-of-16-on-wasm32: branch rp/group-of-16-on-wasm32-0.16.1 of the local repository of the published crate source.
+# Its commits, oldest first:
+#   a group is 16 tags on wasm32, so that a table places its keys where SSE2 does
+diff --git a/src/control/group/generic.rs b/src/control/group/generic.rs
+index ecb81d2..2b079b8 100644
+--- a/src/control/group/generic.rs
++++ b/src/control/group/generic.rs
+@@ -4,13 +4,25 @@ use core::{mem, ptr};
+ // Use the native word size as the group size. Using a 64-bit group size on
+ // a 32-bit architecture will just end up being more expensive because
+ // shifts and multiplies will need to be emulated.
++//
++// Except on wasm32, where a group is 16 tags, the width of the SSE2 group that
++// an x86_64 host probes with. The width decides where a key goes when the slots
++// after its home are full, and whether an erased slot becomes empty or deleted.
++// With any other width a table holds the same keys in other slots, and is
++// walked in another order, than on an x86_64 host, so a compiler compiled to
++// wasm32 that walks a table into a result gets another result than the same
++// compiler on x86_64. Every operation below is exact per tag except match_tag,
++// whose false positives only cost a key comparison, so with 16 tags a key lands
++// where SSE2 puts it. A u128 is aligned to 16 bytes on wasm32, as SSE2 is.
+ 
+ cfg_if! {
+-    if #[cfg(any(
++    if #[cfg(target_arch = "wasm32")] {
++        type GroupWord = u128;
++        type NonZeroGroupWord = core::num::NonZeroU128;
++    } else if #[cfg(any(
+         target_pointer_width = "64",
+         target_arch = "aarch64",
+         target_arch = "x86_64",
+-        target_arch = "wasm32",
+     ))] {
+         type GroupWord = u64;
+         type NonZeroGroupWord = core::num::NonZeroU64;
+@@ -23,9 +35,11 @@ cfg_if! {
+ pub(crate) type BitMaskWord = GroupWord;
+ pub(crate) type NonZeroBitMaskWord = NonZeroGroupWord;
+ pub(crate) const BITMASK_STRIDE: usize = 8;
+-// We only care about the highest bit of each tag for the mask.
+-#[allow(clippy::cast_possible_truncation, clippy::unnecessary_cast)]
+-pub(crate) const BITMASK_MASK: BitMaskWord = u64::from_ne_bytes([Tag::DELETED.0; 8]) as GroupWord;
++// We only care about the highest bit of each tag for the mask, in every byte of
++// the word: a u64 constant cast to a wider word would leave the upper half out
++// (BitMask::invert, and so match_full, would miss the upper eight tags).
++pub(crate) const BITMASK_MASK: BitMaskWord =
++    GroupWord::from_ne_bytes([Tag::DELETED.0; mem::size_of::<GroupWord>()]);
+ pub(crate) const BITMASK_ITER_MASK: BitMaskWord = !0;
+ 
+ /// Helper function to replicate a tag across a `GroupWord`.

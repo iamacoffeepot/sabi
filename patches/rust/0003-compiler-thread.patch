@@ -1,0 +1,16 @@
+--- a/compiler/rustc_interface/src/util.rs
++++ b/compiler/rustc_interface/src/util.rs
+@@ -172,6 +172,13 @@
+     })
+ }
+ 
++#[cfg(rp_fills)]
++#[path = "rp_fills/calling_thread.rs"]
++mod rp_calling_thread;
++#[cfg(rp_fills)]
++use rp_calling_thread::run_in_thread_with_globals;
++
++#[cfg(not(rp_fills))]
+ fn run_in_thread_with_globals<F: FnOnce(CurrentGcx) -> R + Send, R: Send>(
+     thread_stack_size: usize,
+     edition: Edition,

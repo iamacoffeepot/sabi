@@ -1,0 +1,32 @@
+# 0110-switch-wide-cases: branch rp/switch-wide-cases of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   a SwitchInt on a 128-bit value compares case by case
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 638463b5c..bfe7aa245 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -498,6 +498,24 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+                             fx.bcx.ins().brif(discr, then_block, &[], else_block, &[]);
+                         }
+                     }
++                } else if fx.bcx.func.dfg.value_type(discr) == types::I128 {
++                    // rustc-programs: a 128-bit value is compared with each case in turn. Cranelift's
++                    // `Switch` (cranelift-frontend, `build_jump_table`) subtracts a jump table's first
++                    // case as a 64-bit immediate, which is sign-extended to the wrong number for a
++                    // 128-bit value when that case is 2^63 or above: every case of the table then goes
++                    // to `otherwise`.
++                    let otherwise_block = fx.get_block(targets.otherwise());
++                    for (value, block) in targets.iter() {
++                        let block = fx.get_block(block);
++                        let next = fx.bcx.create_block();
++                        let low = fx.bcx.ins().iconst(types::I64, value as u64 as i64);
++                        let high = fx.bcx.ins().iconst(types::I64, (value >> 64) as u64 as i64);
++                        let case = fx.bcx.ins().iconcat(low, high);
++                        let equal = fx.bcx.ins().icmp(IntCC::Equal, discr, case);
++                        fx.bcx.ins().brif(equal, block, &[], next, &[]);
++                        fx.bcx.switch_to_block(next);
++                    }
++                    fx.bcx.ins().jump(otherwise_block, &[]);
+                 } else {
+                     let mut switch = ::cranelift_frontend::Switch::new();
+                     for (value, block) in targets.iter() {

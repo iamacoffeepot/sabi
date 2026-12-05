@@ -1,0 +1,98 @@
+# 0111-simd-funnel-and-bitmask: branch rp/simd-funnel-and-bitmask of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   rustc_codegen_cranelift: SIMD funnel shifts, and the bitmask widths of LLVM path
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+index f04c32a70..7b8015f2e 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+@@ -486,6 +486,47 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+         }
+ 
+         // FIXME: simd_relaxed_fma doesn't relax to non-fused multiply-add
++        // rustc-programs: a funnel shift, lane by lane, as LLVM's `fshl` and `fshr`: the lanes of `a` and `b`
++        // joined into one integer twice as wide (`a` the high half), shifted by `shift` (less than the lane's
++        // width, or the behaviour is undefined), and the high half kept (`simd_funnel_shl`) or the low half
++        // (`simd_funnel_shr`). The half shifted the other way is shifted by one and then by `width - 1 - shift`,
++        // so that a shift of 0 needs no branch. Upstream's backend had no arm: "Unknown SIMD intrinsic".
++        sym::simd_funnel_shl | sym::simd_funnel_shr => {
++            intrinsic_args!(fx, args => (a, b, shift); intrinsic);
++
++            if !a.layout().ty.is_simd() {
++                report_simd_type_validation_error(fx, intrinsic, span, a.layout().ty);
++                return;
++            }
++            let (_, lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
++            if !matches!(lane_ty.kind(), ty::Int(_) | ty::Uint(_)) {
++                report_simd_type_validation_error(fx, intrinsic, span, a.layout().ty);
++                return;
++            }
++            assert_eq!(a.layout(), b.layout());
++            assert_eq!(a.layout(), shift.layout());
++
++            simd_trio_for_each_lane(fx, a, b, shift, ret, &|fx, _lane_ty, _ret_lane_ty, a_lane, b_lane, shift_lane| {
++                let width = i64::from(fx.bcx.func.dfg.value_type(a_lane).bits());
++                let other_way = fx.bcx.ins().bxor_imm_u(shift_lane, width - 1);
++                match intrinsic {
++                    sym::simd_funnel_shl => {
++                        let high = fx.bcx.ins().ishl(a_lane, shift_lane);
++                        let low = fx.bcx.ins().ushr_imm_u(b_lane, 1);
++                        let low = fx.bcx.ins().ushr(low, other_way);
++                        fx.bcx.ins().bor(high, low)
++                    }
++                    sym::simd_funnel_shr => {
++                        let low = fx.bcx.ins().ushr(b_lane, shift_lane);
++                        let high = fx.bcx.ins().ishl_imm_u(a_lane, 1);
++                        let high = fx.bcx.ins().ishl(high, other_way);
++                        fx.bcx.ins().bor(high, low)
++                    }
++                    _ => unreachable!(),
++                }
++            });
++        }
++
+         sym::simd_fma | sym::simd_relaxed_fma => {
+             intrinsic_args!(fx, args => (a, b, c); intrinsic);
+ 
+@@ -842,8 +883,11 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+             let (lane_count, lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
+             let lane_layout = fx.layout_of(lane_ty);
+ 
+-            let expected_int_bits = lane_count.max(8);
+-            let expected_bytes = expected_int_bits / 8 + ((expected_int_bits % 8 > 0) as u64);
++            // rustc-programs: as LLVM's path (`rustc_codegen_llvm/src/intrinsic.rs`), an integer result is
++            // as wide as the lane count rounded up to a power of two, at least 8 bits, and an array result
++            // has one byte for each 8 lanes or part of 8. Upstream asked for a `u10` for 10 lanes.
++            let expected_int_bits = lane_count.max(8).next_power_of_two();
++            let expected_bytes = lane_count.div_ceil(8);
+ 
+             let m = match m.layout().ty.kind() {
+                 ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => m.load_scalar(fx),
+@@ -909,8 +953,11 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+             //
+             // The bit order of the result depends on the byte endianness, LSB-first for little
+             // endian and MSB-first for big endian.
+-            let expected_int_bits = lane_count.max(8);
+-            let expected_bytes = expected_int_bits / 8 + ((expected_int_bits % 8 > 0) as u64);
++            // rustc-programs: as LLVM's path (`rustc_codegen_llvm/src/intrinsic.rs`), an integer result is
++            // as wide as the lane count rounded up to a power of two, at least 8 bits, and an array result
++            // has one byte for each 8 lanes or part of 8. Upstream asked for a `u10` for 10 lanes.
++            let expected_int_bits = lane_count.max(8).next_power_of_two();
++            let expected_bytes = lane_count.div_ceil(8);
+ 
+             match lane_ty.kind() {
+                 ty::Int(_) | ty::Uint(_) => {}
+@@ -928,8 +975,12 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+                 }
+             }
+ 
+-            let res_type =
+-                Type::int_with_byte_size(u16::try_from(expected_bytes).unwrap()).unwrap();
++            // rustc-programs: the result is built in an integer of the returned type's size.
++            let res_bytes = match ret.layout().ty.kind() {
++                ty::Uint(_) => expected_int_bits / 8,
++                _ => expected_bytes,
++            };
++            let res_type = Type::int_with_byte_size(u16::try_from(res_bytes).unwrap()).unwrap();
+             let mut res = type_zero_value(&mut fx.bcx, res_type);
+ 
+             let lanes = match fx.tcx.sess.target.endian {

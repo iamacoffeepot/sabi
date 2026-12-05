@@ -1,0 +1,12 @@
+upstream = "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:5098-5137"
+also = [
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:5207-5207",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:6742-6745",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:7426-7426",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:7472-7474",
+    "wild@e89476ea1813a32f32421beac52392569e8c3460:libwild/src/wasm.rs:8053-8053",
+]
+hole = "A logic patch (CHARTER, 'Local patches close gaps'), not a hole. When no input refers to __wasm_call_ctors (a WASI link with no start object: rustc 1.99.0 for every wasm32-wasip1 cdylib, rustc 1.100.1 under -C link-self-contained=no), rust-lld keeps libc's __wasm_call_dtors and wraps every exported function as <name>.command_export: the export, then __wasm_call_dtors, with __wasm_call_ctors first when there are InitFuncs. Wild at the pin wraps only when there are InitFuncs and calls only __wasm_call_ctors, so destructors (libc's atexit list, stdio flushing) never run in our module. The patch roots __wasm_call_dtors under the same condition (no input object refers to __wasm_call_ctors, which Wasm's layout resources now record before garbage collection because the linker's own definition sits in the prelude; not the entry; not exported), refuses one with arguments or results as wasm-ld does, and adds the call to the wrappers. It cannot live in our crate: liveness and the wrappers are made inside libwild's layout. Written from rust-lld's observed output (COUPLING row 33); no wasm-ld source is carried. Residual: Wild does not load an archive member for __wasm_call_dtors by itself; in every Rust link with std, std's reference to exit loads libc's exit.c.obj, which defines it."
+filled_by = "patches/wild/0006-run-wasm-call-dtors-after-every-wrapped-command-export.patch"
+tested_by = "programs/link/tests/cases/wasi-cdylib-no-start-object, through programs/link/bin/prove; at 1.99.0 also wasi-cdylib"
+upstream_candidate = true

@@ -1,0 +1,177 @@
+--- a/compiler/rustc_codegen_cranelift/Cargo.toml
++++ b/compiler/rustc_codegen_cranelift/Cargo.toml
+@@ -4,7 +4,7 @@
+ edition = "2024"
+ 
+ [lib]
+-crate-type = ["dylib"]
++crate-type = ["rlib"]
+ 
+ [dependencies]
+ # These have to be in sync with each other
+--- a/compiler/rustc_codegen_cranelift/src/allocator.rs
++++ b/compiler/rustc_codegen_cranelift/src/allocator.rs
+@@ -9,7 +9,7 @@
+ 
+ use crate::prelude::*;
+ 
+-pub(crate) fn codegen(tcx: TyCtxt<'_>, module: &mut dyn Module, methods: &[AllocatorMethod]) {
++pub fn codegen(tcx: TyCtxt<'_>, module: &mut dyn Module, methods: &[AllocatorMethod]) {
+     let usize_ty = module.target_config().pointer_type();
+ 
+     for method in methods {
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -24,16 +24,16 @@
+ use crate::pretty_clif::{CommentWriter, format_clif_ir_header};
+ use crate::{codegen_f16_f128, enable_verifier};
+ 
+-pub(crate) struct CodegenedFunction {
++pub struct CodegenedFunction {
+     symbol_name: String,
+     func_id: FuncId,
+-    func: Function,
++    pub func: Function,
+     clif_comments: CommentWriter,
+-    func_debug_cx: Option<FunctionDebugContext>,
++    pub func_debug_cx: Option<FunctionDebugContext>,
+     inline_asm: String,
+ }
+ 
+-pub(crate) fn codegen_fn<'tcx>(
++pub fn codegen_fn<'tcx>(
+     tcx: TyCtxt<'tcx>,
+     cgu_name: Symbol,
+     mut debug_context: Option<&mut DebugContext>,
+@@ -149,7 +149,7 @@
+     CodegenedFunction { symbol_name, func_id, func, clif_comments, func_debug_cx, inline_asm }
+ }
+ 
+-pub(crate) fn compile_fn(
++pub fn compile_fn(
+     prof: &SelfProfilerRef,
+     dcx: DiagCtxtHandle<'_>,
+     output_filenames: &OutputFilenames,
+--- a/compiler/rustc_codegen_cranelift/src/constant.rs
++++ b/compiler/rustc_codegen_cranelift/src/constant.rs
+@@ -34,7 +34,7 @@
+     }
+ }
+ 
+-pub(crate) fn codegen_static(tcx: TyCtxt<'_>, module: &mut dyn Module, def_id: DefId) -> DataId {
++pub fn codegen_static(tcx: TyCtxt<'_>, module: &mut dyn Module, def_id: DefId) -> DataId {
+     let mut constants_cx = ConstantCx::new();
+     constants_cx.todo.push(TodoItem::Static(def_id));
+     constants_cx.finalize(tcx, module);
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+@@ -26,21 +26,21 @@
+ use rustc_target::callconv::FnAbi;
+ 
+ pub(crate) use self::emit::{DebugReloc, DebugRelocName};
+-pub(crate) use self::types::TypeDebugContext;
++pub use self::types::TypeDebugContext;
+ pub(crate) use self::unwind::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, UnwindContext};
+ use crate::debuginfo::emit::{address_for_data, address_for_func};
+ use crate::prelude::*;
+ 
+-pub(crate) fn producer(sess: &Session) -> String {
++pub fn producer(sess: &Session) -> String {
+     format!("rustc version {} with cranelift {}", sess.cfg_version, cranelift_codegen::VERSION)
+ }
+ 
+-pub(crate) struct DebugContext {
++pub struct DebugContext {
+     endian: RunTimeEndian,
+ 
+     dwarf: DwarfUnit,
+     unit_range_list: RangeList,
+-    created_files: FxHashMap<(StableSourceFileId, SourceFileHash), FileId>,
++    pub created_files: FxHashMap<(StableSourceFileId, SourceFileHash), FileId>,
+     stack_pointer_register: Register,
+     namespace_map: DefIdMap<UnitEntryId>,
+     array_size_type: Option<UnitEntryId>,
+@@ -48,14 +48,14 @@
+     embed_source: bool,
+ }
+ 
+-pub(crate) struct FunctionDebugContext {
++pub struct FunctionDebugContext {
+     entry_id: Option<UnitEntryId>,
+     function_source_loc: (FileId, u64, u64),
+-    source_loc_set: IndexSet<(FileId, u64, u64)>,
++    pub source_loc_set: IndexSet<(FileId, u64, u64)>,
+ }
+ 
+ impl DebugContext {
+-    pub(crate) fn new(
++    pub fn new(
+         tcx: TyCtxt<'_>,
+         isa: &dyn TargetIsa,
+         force_disable_debuginfo: bool,
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
+@@ -10,7 +10,7 @@
+ use crate::{DebugContext, FullyMonomorphizedLayoutCx};
+ 
+ #[derive(Default)]
+-pub(crate) struct TypeDebugContext<'tcx> {
++pub struct TypeDebugContext<'tcx> {
+     type_map: FxHashMap<Ty<'tcx>, UnitEntryId>,
+ }
+ 
+--- a/compiler/rustc_codegen_cranelift/src/driver/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/driver/mod.rs
+@@ -14,7 +14,7 @@
+ #[cfg(feature = "jit")]
+ pub(crate) mod jit;
+ 
+-fn predefine_mono_items<'tcx>(
++pub fn predefine_mono_items<'tcx>(
+     tcx: TyCtxt<'tcx>,
+     module: &mut dyn Module,
+     mono_items: &[(MonoItem<'tcx>, MonoItemData)],
+--- a/compiler/rustc_codegen_cranelift/src/lib.rs
++++ b/compiler/rustc_codegen_cranelift/src/lib.rs
+@@ -51,24 +51,24 @@
+ use crate::prelude::*;
+ 
+ mod abi;
+-mod allocator;
++pub mod allocator;
+ mod analyze;
+-mod base;
++pub mod base;
+ mod cast;
+ mod codegen_f16_f128;
+ mod codegen_i128;
+ mod common;
+ mod compiler_builtins;
+ mod config;
+-mod constant;
+-mod debuginfo;
++pub mod constant;
++pub mod debuginfo;
+ mod discriminant;
+-mod driver;
++pub mod driver;
+ mod global_asm;
+ mod inline_asm;
+ mod intrinsics;
+ mod linkage;
+-mod main_shim;
++pub mod main_shim;
+ mod num;
+ mod optimize;
+ mod pointer;
+--- a/compiler/rustc_codegen_cranelift/src/main_shim.rs
++++ b/compiler/rustc_codegen_cranelift/src/main_shim.rs
+@@ -8,7 +8,7 @@
+ 
+ /// Create the `main` function which will initialize the rust runtime and call
+ /// users main function.
+-pub(crate) fn maybe_create_entry_wrapper(
++pub fn maybe_create_entry_wrapper(
+     tcx: TyCtxt<'_>,
+     module: &mut dyn Module,
+     is_jit: bool,

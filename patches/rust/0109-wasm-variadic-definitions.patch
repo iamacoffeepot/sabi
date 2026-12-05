@@ -1,0 +1,87 @@
+# 0109-wasm-variadic-definitions: branch rp/wasm-variadic-definitions of the working clone, cut from the pinned rust commit.
+# Exported by factory/bin/patch-branch. Its commits, oldest first:
+#   a C variadic function is defined on a WASM target: the VaList is the buffer address, va_arg reads it
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+index 7f46b19f7..ea265f3e0 100644
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -278,12 +278,18 @@ enum ArgKind<'tcx> {
+     }
+ 
+     // FIXME implement variadics in cranelift
+-    if fx.fn_abi.c_variadic {
++    // rustc-programs: on a WASM target the variadic arguments are in a buffer the caller made, whose
++    // address is the last parameter (`clif_sig_from_fn_abi`), and a `VaList` there is one pointer
++    // into that buffer. So the function's last argument local, the `VaList`, starts as that address,
++    // which is what `va_start` gives on this target.
++    let variadic_buffer = fx.fn_abi.c_variadic && fx.tcx.sess.target.is_like_wasm;
++    if fx.fn_abi.c_variadic && !variadic_buffer {
+         fx.tcx.dcx().span_fatal(
+             fx.mir.span,
+             "Defining variadic functions is not yet supported by Cranelift",
+         );
+     }
++    let variadic_local = if variadic_buffer { fx.mir.args_iter().last() } else { None };
+ 
+     let mut arg_abis_iter = fx.fn_abi.args.iter();
+ 
+@@ -293,6 +299,13 @@ enum ArgKind<'tcx> {
+         .map(|local| {
+             let arg_ty = fx.monomorphize(fx.mir.local_decls[local].ty);
+ 
++            if Some(local) == variadic_local {
++                let buffer = block_params_iter.next().unwrap();
++                let value = CValue::by_val(buffer, fx.layout_of(arg_ty));
++                let param = ArgValue { value, is_underaligned_pointee: false };
++                return (local, ArgKind::Normal(Some(param)), arg_ty);
++            }
++
+             // FIXME(splat): un-tuple splatted arguments in codegen, for performance
+             // Adapted from https://github.com/rust-lang/rust/blob/145155dc96757002c7b2e9de8489416e2fdbbd57/src/librustc_codegen_llvm/mir/mod.rs#L442-L482
+             if Some(local) == fx.mir.spread_arg {
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+index cf1c1f027..d4196efe0 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+@@ -1558,6 +1558,41 @@ enum IntrinsicFallback {
+             ret.write_cvalue(fx, a);
+         }
+ 
++        // rustc-programs: on a WASM target a `VaList` is one pointer into the caller's buffer. The
++        // next value is at that pointer, rounded up to the value's alignment when that is above the
++        // 4-byte slot; an aggregate is there as its address; the pointer then steps past the value.
++        // As `emit_ptr_va_arg` in `rustc_codegen_llvm/src/va_arg.rs` with the WASM arm's arguments.
++        sym::va_arg if fx.tcx.sess.target.is_like_wasm => {
++            intrinsic_args!(fx, args => (list); intrinsic);
++
++            let list = Pointer::new(list.load_scalar(fx));
++            let layout = ret.layout();
++            let indirect = layout.is_aggregate() || layout.is_zst();
++            let slot_layout =
++                if indirect { fx.layout_of(Ty::new_imm_ptr(fx.tcx, layout.ty)) } else { layout };
++            let slot_bytes = 4;
++            let align_bytes = slot_layout.align.abi.bytes();
++            let pointer_type = fx.pointer_type;
++
++            let current = list.load(fx, pointer_type, MemFlagsData::trusted());
++            let address = if align_bytes > slot_bytes {
++                let bumped = fx.bcx.ins().iadd_imm_u(current, (align_bytes - 1) as i64);
++                fx.bcx.ins().band_imm_s(bumped, -(align_bytes as i64))
++            } else {
++                current
++            };
++            let step_bytes = slot_layout.size.bytes().next_multiple_of(slot_bytes);
++            let next = fx.bcx.ins().iadd_imm_u(address, step_bytes as i64);
++            list.store(fx, next, MemFlagsData::trusted());
++
++            let value_address = if indirect {
++                Pointer::new(address).load(fx, pointer_type, MemFlagsData::trusted())
++            } else {
++                address
++            };
++            ret.write_cvalue(fx, CValue::by_ref(Pointer::new(value_address), layout));
++        }
++
+         // FIXME implement variadics in cranelift
+         sym::va_arg => {
+             fx.tcx.dcx().span_fatal(

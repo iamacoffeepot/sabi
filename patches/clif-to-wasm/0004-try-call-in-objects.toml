@@ -1,0 +1,13 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:64-470"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:28-330",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/env.rs:114-126",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lower.rs:756-761",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object.rs:174-817",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:21-490",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole. The lowering refused `try_call` whenever it wrote a relocatable object (src/structure.rs:428-430), because a catch clause names a WASM tag and in an object that has to be a relocation against a tag symbol, which `ObjectBuilder` could not declare; and it had no way to throw. The patch: (1) `ObjectBuilder::declare_tag` and `define_tag`, the tag import, the tag section, the tag entry of the symbol table, and the `exception-handling` feature; (2) `try_table` and `throw` written with a `TagIndexLeb` relocation; (3) `Env::exception_payload_len` and `Env::throw_tag`, by which the object module maps every Cranelift exception tag to one tag (`__cpp_exception`, one pointer, as LLVM-built `unwind` and `panic_unwind` use), lowers a call to the symbol `llvm.wasm.throw` to a `throw` of it with the call's last argument, and defines the tag weakly in an object that throws; (4) every handler restores the shadow stack pointer, which a callee that throws leaves where its frame put it. Still refused: two tagged handlers on one call, a handler that reads the second payload value, a catch-all handler that reads the payload, 128-bit results and by-value struct arguments of a `try_call`. It cannot be our own code: the refusal and the catch clause are inside the function compiler, and a relocation can only be recorded where the instruction is written."
+branch = "rp/try-call-in-objects in $RP/upstream-work/clif-to-wasm, cut from rp/instruction-offsets (the pin with patches 0001 to 0003); exported with `git diff rp/instruction-offsets rp/try-call-in-objects`"
+filled_by = "programs/emit/fixtures/try_call.clif"
+guarded_by = "programs/emit/fixtures/try_call.clif (11 stated runs at two optimisation levels, in process and as the program), fixtures/try_call_llvm_thrower.clif (the thrower and the tag from an object LLVM built) and the two gap_try_call_*.clif fixtures for what is still refused; all in bin/prove"
+upstream_candidate = true

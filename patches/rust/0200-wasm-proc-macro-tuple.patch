@@ -1,0 +1,24 @@
+--- a/compiler/rustc_session/src/session.rs
++++ b/compiler/rustc_session/src/session.rs
+@@ -1327,6 +1327,10 @@
+     }
+ }
+ 
++#[cfg(rp_fills)]
++#[path = "rp_fills/wasm_proc_macro_tuple.rs"]
++mod rp_wasm_proc_macro_tuple;
++
+ // JUSTIFICATION: literally session construction
+ #[allow(rustc::bad_opt_access)]
+ pub fn build_early_session(
+@@ -1386,7 +1390,10 @@
+     let EarlySession { target, host, opts: sopts, psess } = &early_sess;
+     let dcx = psess.dcx();
+ 
++    #[cfg(not(rp_fills))]
+     let wasm_proc_macro_tuple = TargetTuple::from_tuple("wasm32-wasip2");
++    #[cfg(rp_fills)]
++    let wasm_proc_macro_tuple = TargetTuple::from_tuple(rp_wasm_proc_macro_tuple::TUPLE);
+     let (wasm_proc_macro_target, target_warnings) = Target::search(
+         &wasm_proc_macro_tuple,
+         sopts.sysroot.path(),
