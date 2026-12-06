@@ -11,6 +11,7 @@ mod prepare;
 mod prepare_rust;
 mod provenance;
 mod toml_lite;
+mod ui;
 mod upstreams;
 mod verify;
 mod wasm_inspect;
@@ -22,6 +23,7 @@ use std::process::ExitCode;
 use build::BuildTarget;
 use check::CheckStep;
 use prepare::PrepareTarget;
+use ui::UiRun;
 use verify::VerifyTarget;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ enum Action {
     Fetch(Option<String>),
     Prepare(PrepareTarget),
     RecordCorpus,
+    RecordUi(UiRun),
     Verify(VerifyTarget),
     Help,
 }
@@ -64,6 +67,7 @@ fn dispatch(action: Action) -> Result<(), String> {
         Action::Fetch(only) => fetch::run(only.as_deref()),
         Action::Prepare(target) => prepare::run(target),
         Action::RecordCorpus => verify::record_corpus(),
+        Action::RecordUi(run) => ui::record(&run),
         Action::Verify(target) => verify::run(target),
         Action::Help => Ok(()),
     }
@@ -103,7 +107,11 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         }
         "record" => match rest {
             [arg] if arg == "corpus" => Ok(Action::RecordCorpus),
-            _ => Err("`record` expects `corpus` (`cargo xtask record corpus`)".to_owned()),
+            [arg, rest @ ..] if arg == "ui" => Ok(Action::RecordUi(UiRun::parse(rest, true)?)),
+            _ => {
+                Err("`record` expects `corpus` or `ui` (`cargo xtask record corpus`, `cargo xtask record ui run-pass`)"
+                    .to_owned())
+            }
         },
         "verify" => Ok(Action::Verify(VerifyTarget::parse(rest)?)),
         other => Err(format!("unknown subcommand `{other}`")),
@@ -120,7 +128,9 @@ fn write_usage() {
          cargo xtask build [sysroot | emit | link | analyse | web | all]\n  \
          cargo xtask verify [browser-surface | corpus | tree | speed | repro [--full] | all]\n  \
          cargo xtask verify digest-identity --old ROOT\n  \
-         cargo xtask record corpus"
+         cargo xtask verify ui [front-end | run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]\n  \
+         cargo xtask record corpus\n  \
+         cargo xtask record ui [front-end | run-pass] [--jobs N]"
     );
 }
 
