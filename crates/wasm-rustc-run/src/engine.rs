@@ -249,6 +249,12 @@ pub struct State {
     memory_bytes: u64,
 }
 
+impl State {
+    pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
+        Self { wasi, memory_limit_bytes, memory_bytes: 0 }
+    }
+}
+
 impl AsMut<Wasi> for State {
     fn as_mut(&mut self) -> &mut Wasi {
         &mut self.wasi

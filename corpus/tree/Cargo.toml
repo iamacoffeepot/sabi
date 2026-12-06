@@ -1,0 +1,21 @@
+# A real dependency tree compiled crate by crate through the pipeline and by native rustc 1.100.1, for
+# `wasm32-wasip1` (`corpus/bin/tree`). Every registry crate is the version and checksum the pinned rust tree's own
+# lockfile names (`upstream/rust-1.100.1/Cargo.lock`), which `corpus/bin/tree` checks before it compiles anything
+# (CHARTER.md, decisions: "Dependencies an upstream pins"). A workspace of its own, so that these crates are in no
+# lockfile but `Cargo.lock` beside this file.
+#
+# - `large`: regex (with regex-automata, regex-syntax, aho-corasick, memchr), serde with derives, serde_json and
+#   hashbrown, doing work whose printed result and exit status depend on all of them.
+# - `serde-user`, `hashbrown-user`: a small program for each of the two crates alone.
+# - `macro-libraries`: the libraries `serde_derive` is compiled against, with the features `serde_derive` asks
+#   for, for the macro program (`programs/macro/bin/pipeline-macro-program --libraries-of`).
+# - `macro-reference`: `serde_derive` as a native proc macro library, which native rustc loads as the reference
+#   (decisions: "Native macro reference").
+[workspace]
+resolver = "3"
+members = ["large", "serde-user", "hashbrown-user", "macro-libraries", "macro-reference"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

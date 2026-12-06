@@ -850,6 +850,9 @@ dependencies = [
 [[package]]
 name = "wasm-rustc-diff"
 version = "0.1.0"
+dependencies = [
+ "wasm-rustc-run",
+]
 
 [[package]]
 name = "wasm-rustc-digest"
@@ -1126,5 +1129,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "wasm-rustc-contracts",
  "wasm-rustc-digest",
+ "wasm-rustc-store",
 ]

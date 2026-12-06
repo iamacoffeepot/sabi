@@ -1,0 +1,12 @@
+# The three libraries `serde_derive` 1.0.228 uses, with the features it asks for (`corpus/bin/tree` checks that
+# they are the same), built for the macro programs' target. The crate itself is empty.
+[package]
+name = "rp-tree-macro-libraries"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+proc-macro2 = { version = "=1.0.106", default-features = false, features = ["proc-macro"] }
+quote = { version = "=1.0.45", default-features = false, features = ["proc-macro"] }
+syn = { version = "=2.0.117", default-features = false, features = ["clone-impls", "derive", "parsing", "printing", "proc-macro"] }

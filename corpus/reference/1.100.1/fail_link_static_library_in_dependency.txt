@@ -1,0 +1,6 @@
+outcome=compile-failed
+standard-output=
+standard-error=
+diagnostics=2
+{"$message_type":"diagnostic","message":"could not find native static library `rp_static_library_that_does_not_exist`, perhaps an -L flag is missing?","code":null,"level":"error","spans":[],"children":[],"rendered":"error: could not find native static library `rp_static_library_that_does_not_exist`, perhaps an -L flag is missing?\n\n"}
+{"$message_type":"diagnostic","message":"aborting due to 1 previous error","code":null,"level":"error","spans":[],"children":[],"rendered":"error: aborting due to 1 previous error\n\n"}
