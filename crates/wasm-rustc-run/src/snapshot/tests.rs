@@ -211,3 +211,39 @@ fn only_a_bound_of_fuel_or_memory_is_run_again_fresh() {
         assert!(!bound(&fault(reason), true), "{reason}");
     }
 }
+
+#[cfg(all(feature = "pooling", target_os = "linux"))]
+#[test]
+fn a_pooled_slot_holds_none_of_an_image_for_its_next_instance() {
+    // Catches: a pooling engine given a snapshot by mapping its file. The allocator keeps the memory's slot for the
+    // next instance and gives back its pages with `madvise`, which under a private file mapping brings back the
+    // file's pages: the next instance in the slot would start with the image where it expects its own memory.
+    let mut pool = wasmtime::PoolingAllocationConfig::new();
+    pool.total_core_instances(1).total_memories(1).total_tables(1).total_gc_heaps(1).max_memory_size(4 << 20);
+    let mut config = wasmtime::Config::new();
+    config.memory_reservation(4 << 20).allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let module = Module::new(&engine, state_module()).unwrap();
+    let limits = Limits { fuel: None, memory_limit_bytes: None };
+
+    let (mut store, fresh) = instantiate(&engine, &module, quiet_world(), limits).unwrap();
+    let own = memory(&mut store, &fresh).unwrap().data(&store).to_vec();
+    drop(store);
+
+    let pages = (0..16).map(|index| (index, vec![0xa5; PAGE_BYTES])).collect();
+    let made = Made { memory_bytes: 65_536, fuel_burned: 0, globals: Vec::new(), pages };
+    let (program, set) = (Digest::of(b"program"), Digest::of(b"set"));
+    let path = scratch("pooled").join("state.snapshot");
+    file::write(&path, program, set, &made).unwrap();
+    let snapshot = Snapshot::read(&path, program, set).unwrap();
+
+    let (mut store, first) = instantiate(&engine, &module, quiet_world(), limits).unwrap();
+    snapshot.give(&mut store, &first, limits, Restore::for_engine(&engine)).unwrap();
+    let given = memory(&mut store, &first).unwrap().data(&store).iter().all(|byte| *byte == 0xa5);
+    assert!(given, "the image was not given");
+    drop(store);
+
+    let (mut store, next) = instantiate(&engine, &module, quiet_world(), limits).unwrap();
+    let seen = memory(&mut store, &next).unwrap().data(&store).to_vec();
+    assert!(seen == own, "the next instance in the slot starts with the image given to the one before it");
+}

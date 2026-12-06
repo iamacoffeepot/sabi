@@ -7,7 +7,7 @@ use crate::Fault;
 use crate::engine::{Limits, State};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use wasmtime::{Instance, Store, Val};
+use wasmtime::{Engine, Instance, Store, Val};
 
 /// How kept pages reach an instance's memory.
 #[derive(Clone, Copy, Debug)]
@@ -16,14 +16,26 @@ pub enum Restore {
     /// costs a page fault for each page it touches; a run that is not aligned is read in.
     ///
     /// Only for an engine that unmaps a memory when its instance is dropped, as the runner's on-demand allocator
-    /// does: an allocator that keeps the memory's slot for the next instance and releases its pages with
-    /// `madvise` would leave that instance the file's pages where it expects zeros.
+    /// does: see [`Restore::for_engine`].
     Map { host_page_bytes: usize },
-    /// Every run is read into the memory: a platform without `mmap`.
+    /// Every run is read into the memory: a platform without `mmap`, or a pooling engine.
     Read,
 }
 
 impl Restore {
+    /// The way to restore into a memory of `engine`. A pooling engine reads the image in, and never maps it: its
+    /// allocator keeps a memory's slot for the next instance and gives back the slot's pages with `madvise`, and
+    /// under a private file mapping that brings back the file's pages, so the next instance in the slot could start
+    /// with the image where it expects its own memory. Any other engine unmaps a memory when its instance is dropped,
+    /// and restores as the host can.
+    pub fn for_engine(engine: &Engine) -> Self {
+        if pools(engine) {
+            Self::Read
+        } else {
+            Self::of_host()
+        }
+    }
+
     /// The way this platform restores.
     #[cfg(unix)]
     pub fn of_host() -> Self {
@@ -109,6 +121,19 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+/// Whether `engine` uses Wasmtime's pooling allocator.
+#[cfg(feature = "pooling")]
+fn pools(engine: &Engine) -> bool {
+    engine.pooling_allocator_metrics().is_some()
+}
+
+/// Whether `engine` uses Wasmtime's pooling allocator: never without this crate's `pooling` feature, since the
+/// runner's own engine (`engine::engine`) allocates on demand and the pooling configuration is not built.
+#[cfg(not(feature = "pooling"))]
+const fn pools(_engine: &Engine) -> bool {
+    false
 }
 
 /// Maps `length` bytes of `file` from `offset`, private and copy-on-write, at `address`, replacing what was there.

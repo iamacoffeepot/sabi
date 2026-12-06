@@ -306,7 +306,7 @@ fn second_step(
     limits: Limits,
 ) -> Result<Second, Fault> {
     let (mut store, instance) = instantiate(engine, module, wasi, limits)?;
-    if let Err(fault) = snapshot.give(&mut store, &instance, limits, Restore::of_host()) {
+    if let Err(fault) = snapshot.give(&mut store, &instance, limits, Restore::for_engine(engine)) {
         // The kept memory is itself past the memory's bound.
         if store.data().memory_refused {
             return Ok(Second::Bound(fault));
