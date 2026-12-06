@@ -14,6 +14,7 @@ mod toml_lite;
 mod ui;
 mod upstreams;
 mod verify;
+mod verify_repro;
 mod wasm_inspect;
 
 use std::env;

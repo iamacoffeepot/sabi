@@ -4,16 +4,16 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use wasm_rustc_contracts::Module;
-use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
 
 use crate::build::rustc_stdout;
 use crate::command::workspace_root;
 use crate::ui::{self, UiRun};
 use crate::upstreams;
+use crate::verify_repro::verify_repro;
 use crate::wasm_inspect;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,80 +241,6 @@ fn verify_speed(root: &Path) -> Result<(), String> {
         Command::new("python3").current_dir(root).arg(&script).args(["--work"]).arg(&tree_work),
         "tools/tree-speed.py",
     )
-}
-
-fn verify_repro(root: &Path, include_analyse: bool) -> Result<(), String> {
-    let programs: &[&str] = if include_analyse {
-        &["emit", "link", "analyse"]
-    } else {
-        &["emit", "link"]
-    };
-
-    let mut baseline = Vec::new();
-    for name in programs {
-        let path = root.join("build/programs").join(format!("{name}.wasm"));
-        if !path.is_file() {
-            return Err(format!("missing {} (run `cargo xtask build {name}` first)", path.display()));
-        }
-        let bytes = fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        baseline.push((*name, Digest::of(&bytes)));
-    }
-
-    let second = root.join("build/verify/repro-checkout");
-    if second.exists() {
-        fs::remove_dir_all(&second).map_err(|error| format!("cannot clean {}: {error}", second.display()))?;
-    }
-    fs::create_dir_all(&second).map_err(|error| format!("cannot create {}: {error}", second.display()))?;
-
-    let _ = writeln!(io::stdout(), "==> exporting second clean checkout to {}", second.display());
-    let archive_out = Command::new("git")
-        .current_dir(root)
-        .args(["archive", "HEAD"])
-        .output()
-        .map_err(|error| format!("git archive HEAD failed: {error}"))?;
-    if !archive_out.status.success() {
-        return Err(format!("git archive HEAD exited with {}", archive_out.status));
-    }
-
-    let mut tar = Command::new("tar")
-        .args(["-x", "-C"])
-        .arg(&second)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("tar extract failed: {error}"))?;
-    if let Some(mut stdin) = tar.stdin.take() {
-        stdin.write_all(&archive_out.stdout).map_err(|error| format!("writing archive to tar failed: {error}"))?;
-    }
-    let tar_status = tar.wait().map_err(|error| format!("waiting for tar failed: {error}"))?;
-    if !tar_status.success() {
-        return Err(format!("tar extract exited with {tar_status}"));
-    }
-
-    let upstream_base = upstreams::upstream_root(root);
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for (name, expected) in baseline {
-        let _ = writeln!(io::stdout(), "==> rebuilding {name}.wasm from second checkout");
-        run_checked(
-            Command::new(&cargo)
-                .current_dir(&second)
-                .env("WASM_RUSTC_UPSTREAM", &upstream_base)
-                .args(["xtask", "build", name]),
-            &format!("second-checkout build {name}"),
-        )?;
-
-        let rebuilt_path = second.join("build/programs").join(format!("{name}.wasm"));
-        let rebuilt_bytes =
-            fs::read(&rebuilt_path).map_err(|error| format!("cannot read {}: {error}", rebuilt_path.display()))?;
-        let actual = Digest::of(&rebuilt_bytes);
-        let matches = actual == expected;
-        let _ = writeln!(io::stdout(), "repro program={name} matches={matches} expected={expected} actual={actual}");
-        if !matches {
-            return Err(format!("reproducibility failed for {name}.wasm: expected {expected}, got {actual}"));
-        }
-    }
-
-    let _ = fs::remove_dir_all(&second);
-    Ok(())
 }
 
 /// Admits built `.wasm` programs into `store_dir`, packs the target sysroot `LibrarySet`, and writes a programs file.

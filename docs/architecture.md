@@ -37,7 +37,7 @@ With both patches applied, `core`'s `.rmeta` matches native `rustc` byte-for-byt
 Official Rust toolchains can hit an LLVM WebAssembly backend miscompilation that hoists/sinks a pointer increment across an unwinding call inside `analyse.wasm`. The build pipeline runs an automated codegen gate over compiled unwinding objects to verify zero affected patterns before accepting a build.
 
 ### Reproducibility & Browser Compatibility
-- **Two-root reproducibility:** All build scripts scrub checkout paths so building the same commit from two separate directory paths yields byte-identical `analyse.wasm`, `emit.wasm`, and `link.wasm` digests.
+- **Two-root reproducibility:** All build scripts scrub checkout, target, sysroot, and registry paths so building the same commit from two separate directory paths, with a warm or a fresh `CARGO_HOME`, yields byte-identical `analyse.wasm`, `emit.wasm`, and `link.wasm` digests. The registry paths are listed after `cargo fetch` has unpacked every package a program builds. `cargo xtask verify repro` proves it: it rebuilds in two differently named checkouts, the second with a fresh `CARGO_HOME`, and fails on any differing byte or any host path in a program.
 - **Minimal WASI surface:** Programs use a tight, audited subset of `wasi_snapshot_preview1` imports. The exact same `.wasm` artifacts run natively under Wasmtime and inside browser Web Workers backed by an in-memory WASI shim and IndexedDB/OPFS cache.
 
 ### Single-Version `main` & Versioned Release Branches
