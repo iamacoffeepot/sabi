@@ -1,0 +1,7 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:897-940"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs:833-896",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). After 0111, `simd_bitmask` still built an array result in one Cranelift integer of the array's byte count, and Cranelift has no integer of 3, 5, 6, 7 or 9 to 15 bytes: `simd/simd-bitmask-notpow2` (20 lanes into `[u8; 3]`) panicked in analyse at `Type::int_with_byte_size(3).unwrap()`. `simd_select_bitmask` had the silent twin: it read a `[u8; 3]` mask with one 4-byte load, one byte past the array. Both now build, write and read an array mask one byte at a time, each lane at the (byte, bit) of LLVM's layout (`rustc_codegen_llvm/src/intrinsic.rs`: the lane count's integer, zero-extended to `bytes * 8` and stored in the target's byte order), and `simd_bitmask` checks its return type before it builds any code, so a bad type is refused with the backend's diagnostic and not an unwrap. The integer forms are unchanged. No library code reaches the array form; `std::simd` resizes to a power-of-two lane count and uses the integer form. The array form ends as every other arm does, at the jump to the call's target block: an early `return` there had left the block ending in a store, which emit refuses (`unsupported: terminator store`)."
+filled_by = "patches/rust/0112-simd-bitmask-array-bytes.patch"
+upstream_candidate = true

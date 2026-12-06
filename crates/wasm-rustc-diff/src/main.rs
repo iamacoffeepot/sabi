@@ -26,7 +26,9 @@
 //! does not exist. rustc runs in the file's directory, so a diagnostic names the file alone. The
 //! pipeline's source tree is the file alone, or its whole directory with `--whole-directory` (a file
 //! whose `mod` items are in sibling files). The lines are `check`'s; the exit status is 0 when the two
-//! sides are the same, 1 when they differ or a side could not be observed.
+//! sides are the same, 1 when they differ or a side could not be observed. Run with `RUSTC_BOOTSTRAP=1`, as
+//! a file of rustc's own tests with `#![feature]` needs, native rustc reads it and the pipeline side passes
+//! `--allow-unstable-features`, so both sides allow unstable features or neither does.
 
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "CLI binary prints to stdout/stderr")]
 
