@@ -3,7 +3,7 @@
 compares each crate, and runs each program in Wasmtime on both sides.
 
 usage: corpus/bin/tree --work DIR [--workspace DIR] [--libraries DIGEST] [--sides native|both] [--times] [--cold]
-                      [--lints warn|own] PACKAGE...
+                      [--lints warn|own] [--rustflags FLAGS] PACKAGE...
 
 Run it in a root, after the root's builds: `corpus/bin/in-root <root> <root>/wt/release/corpus/bin/tree ...`
 (`tools/build-version 1.100.1 --no-proofs` makes such a root). PACKAGE names a `bin` package of the workspace
@@ -39,7 +39,9 @@ What happens, in order:
 
 `--libraries` is the standard library set the pipeline compiles against (default: team sysroot's `wasm32-wasip1`
 set, the toolchain's own library, from `sysroot/bin/library-set`); a pipeline-built `std` set is given by its
-digest. Native rustc always uses the toolchain's library. `--sides native` compiles and runs the native side only.
+digest. Native rustc always uses the toolchain's library. `--rustflags` gives further rustc flags, split as a shell
+would, to every crate for the target on both sides after the codegen flags (`-C target-feature=+simd128`); the
+proc macro and its native library do not take them. `--sides native` compiles and runs the native side only.
 
 Times (`--times`, `--cold`): every compiler process is timed by wall clock and by processor time (user and system,
 its own and that of every process it waited for, from `getrusage(RUSAGE_CHILDREN)`); the driver runs one at a time,
@@ -290,6 +292,7 @@ class Tree:
         for kind in target["crate_types"]:
             flags += ["--crate-type", kind]
         flags += CODEGEN
+        flags += shlex.split(self.arguments.rustflags)
         flags += ["-C", "metadata=" + hashlib.sha256(unit["pkg_id"].encode()).hexdigest()[:16]]
         for feature in unit["features"]:
             flags += ["--cfg", f'feature="{cfg_value(feature)}"']
@@ -779,6 +782,7 @@ def main():
     parser.add_argument("--times", action="store_true")
     parser.add_argument("--cold", action="store_true")
     parser.add_argument("--lints", choices=["warn", "own"], default="")
+    parser.add_argument("--rustflags", default="")
     parser.add_argument("package", nargs="+")
     arguments = parser.parse_args()
     try:
