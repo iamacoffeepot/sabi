@@ -105,6 +105,11 @@ pub enum Finished {
         library_set: Ref<LibrarySet>,
         objects: usize,
     },
+    /// A library crate checked (`--emit=metadata`): its metadata alone joined the libraries it was compiled
+    /// against, as native rustc's `.rmeta` (`LibraryCode::Metadata`). No unit was announced.
+    PackedMetadata {
+        library_set: Ref<LibrarySet>,
+    },
     /// A library crate that names a `static` library the build was not given: nothing is packed, and the
     /// crate's diagnostics end with rustc's own error for it (`Report::pack_diagnostics`).
     PackFailed,
@@ -440,6 +445,11 @@ impl<'a> Reactor<'a> {
                         self.stage = Stage::Done(Finished::Analysed { units: units.len() });
                         return Ok(());
                     }
+                    CrateEnd::Metadata => {
+                        let library_set = self.pack(&packing, metadata, LibraryCode::Metadata {})?;
+                        self.stage = Stage::Done(Finished::PackedMetadata { library_set });
+                        return Ok(());
+                    }
                     CrateEnd::Module(output) => End::Link(output),
                     CrateEnd::Library => End::Library(packing),
                     CrateEnd::Objects => End::Objects,
@@ -518,19 +528,9 @@ impl<'a> Reactor<'a> {
                     }
                 }
                 let packed = objects.len();
-                let library = Library {
-                    crate_name: crate_name.clone(),
-                    extern_name: None,
-                    metadata: compiled.metadata,
-                    code: LibraryCode::Objects { objects },
-                    // A diagnostic of a crate that uses this one may quote this crate's text.
-                    source: Some(self.input.source),
-                };
-                let mut set = self.store.get_kind(*libraries).map_err(store_error)?;
-                set.libraries.push(library);
-                set.libraries
-                    .sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
-                let library_set = self.store.put_kind(&set).map_err(store_error)?;
+                let packing = Packing { libraries: *libraries, crate_name: crate_name.clone() };
+                let metadata = compiled.metadata;
+                let library_set = self.pack(&packing, metadata, LibraryCode::Objects { objects })?;
                 self.stage = Stage::Done(Finished::Packed { library_set, objects: packed });
                 return Ok(());
             }
@@ -551,9 +551,8 @@ impl<'a> Reactor<'a> {
         // A link reads only each library's name and objects, so its input cites that much of the set and no more:
         // the crates analyse says rustc links, in rustc's order.
         let library_set = self.store.get_kind(self.input.libraries).map_err(store_error)?;
-        let linked = LinkLibraries::of(&library_set, &compiled.linked_libraries).map_err(|index| {
-            store_error(format!("analyse links library {index}, which the library set does not hold"))
-        })?;
+        let linked = LinkLibraries::of(&library_set, &compiled.linked_libraries)
+            .map_err(|unlinkable| store_error(format!("analyse links {unlinkable}")))?;
         let libraries = self.store.put_kind(&linked).map_err(store_error)?;
 
         let named = self.natives.for_link(&compiled.directives.native_libraries);
@@ -571,6 +570,27 @@ impl<'a> Reactor<'a> {
         self.waiting.push_back(reference.erase());
         self.stage = Stage::Linking;
         Ok(())
+    }
+
+    /// The set `packing` names with this crate added under its name: its metadata, `code`, and its source, so that a
+    /// diagnostic of a crate that uses this one may quote this crate's text.
+    fn pack(
+        &self,
+        packing: &Packing,
+        metadata: Ref<CrateMetadata>,
+        code: LibraryCode,
+    ) -> Result<Ref<LibrarySet>, PipeError> {
+        let library = Library {
+            crate_name: packing.crate_name.clone(),
+            extern_name: None,
+            metadata,
+            code,
+            source: Some(self.input.source),
+        };
+        let mut set = self.store.get_kind(packing.libraries).map_err(store_error)?;
+        set.libraries.push(library);
+        set.libraries.sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
+        self.store.put_kind(&set).map_err(store_error)
     }
 
     /// Join: a link result ends the crate.

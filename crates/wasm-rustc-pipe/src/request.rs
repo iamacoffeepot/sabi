@@ -173,6 +173,10 @@ pub enum CrateEnd {
     /// No kind `--emit` asked for is made of code (`metadata`, `dep-info`, `mir`): analyse wrote no units, and
     /// the crate ends with it.
     Analysis,
+    /// A library checked: `lib` or `rlib`, `--emit` with `metadata` and no kind made of code (what `cargo check`
+    /// passes for a dependency). Analyse wrote no units; the crate's metadata alone is packed for other crates to be
+    /// checked against, as native rustc writes the `.rmeta` file and no `.rlib` (`LibraryCode::Metadata`).
+    Metadata,
     /// `bin` (a command) or `cdylib` (a module with exports and no entry point): link runs.
     Module(LinkOutput),
     /// `lib` or `rlib` and nothing that is linked: the crate is packed for other crates, and link never
@@ -199,6 +203,10 @@ pub enum CrateEnd {
 ///
 /// Then the types: a crate of several is the first of these it has: a `bin`, a `cdylib`, a library. So a crate
 /// that is both `rlib` and `cdylib` is linked and not packed; no program of ours needs both yet.
+///
+/// A library asked for `metadata` and no code is packed with its metadata alone: native rustc writes its `.rmeta`
+/// (`rustc_metadata/src/fs.rs`, `encode_and_write_metadata`, under `OutputType::Metadata`), which a later crate
+/// may be checked against. A library asked for `metadata` beside `obj` is not packed yet (see `CrateEnd::Objects`).
 pub fn crate_end(crate_types: &[String], emit: &[String]) -> CrateEnd {
     let kinds: Vec<&str> =
         emit.iter().map(|kind| kind.split_once('=').map_or(kind.as_str(), |(bare, _)| bare)).collect();
@@ -208,7 +216,10 @@ pub fn crate_end(crate_types: &[String], emit: &[String]) -> CrateEnd {
     let codes = links || kinds.iter().any(made_of_code);
     let has = |name: &str| crate_types.iter().any(|crate_type| crate_type == name);
     let library = has("lib") || has("rlib");
-    if !codes {
+    let metadata = kinds.contains(&"metadata");
+    if !codes && library && metadata {
+        CrateEnd::Metadata
+    } else if !codes {
         CrateEnd::Analysis
     } else if !links {
         CrateEnd::Objects
@@ -340,11 +351,21 @@ mod tests {
     /// wants objects pass.
     const OBJECTS: [&str; 4] = ["obj", "obj,metadata", "metadata,obj", "obj,dep-info"];
 
-    /// The lists with no kind made of code: a check (`metadata`, what `cargo check` passes) and the front's files.
-    const NO_CODE: [&str; 5] = ["metadata", "metadata,dep-info", "dep-info", "mir", "dep-info,mir=-"];
+    /// The lists with no kind made of code: a check (`metadata`, what `cargo check` passes) and the front's files,
+    /// each with whether native rustc writes a library's `.rmeta` for it.
+    const NO_CODE: [(&str, bool); 6] = [
+        ("metadata", true),
+        ("metadata,dep-info", true),
+        ("dep-info,metadata=-", true),
+        ("dep-info", false),
+        ("mir", false),
+        ("dep-info,mir=-", false),
+    ];
 
     /// The end of every crate type the guest target meets, under each list: the type's own end where `--emit` links,
-    /// objects alone where it asks for code without `link`, analysis alone where it asks for no code. Catches the
+    /// objects alone where it asks for code without `link`, analysis alone where it asks for no code, and a library's
+    /// metadata packed alone where it asks for `metadata` and no code. Catches a checked library ending with nothing
+    /// for a later crate to be checked against (`cargo check` of a crate with a dependency), and catches the
     /// decision falling back to the types alone (a `bin` under `--emit=obj,metadata` sent to link, which fails
     /// `_start` undefined where native rustc writes an object and calls no linker; a `lib` packed where native
     /// writes no `.rlib`), a library being sent to link as a final module (the link then fails with "the link asks
@@ -370,8 +391,14 @@ mod tests {
             for emit in OBJECTS {
                 assert_eq!(end_of(crate_types, emit), CrateEnd::Objects, "{crate_types:?} --emit={emit}");
             }
-            for emit in NO_CODE {
-                assert_eq!(end_of(crate_types, emit), CrateEnd::Analysis, "{crate_types:?} --emit={emit}");
+            let library = crate_types.iter().any(|crate_type| matches!(*crate_type, "lib" | "rlib"));
+            for (emit, writes_metadata) in NO_CODE {
+                let no_code_end = if library && writes_metadata {
+                    CrateEnd::Metadata
+                } else {
+                    CrateEnd::Analysis
+                };
+                assert_eq!(end_of(crate_types, emit), no_code_end, "{crate_types:?} --emit={emit}");
             }
         }
     }

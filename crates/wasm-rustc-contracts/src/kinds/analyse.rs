@@ -26,7 +26,7 @@ plain_struct! {
     }
 }
 
-plain_kind!(AnalyseInput, "wasm_rustc.analyse.input.v1");
+plain_kind!(AnalyseInput, "wasm_rustc.analyse.input.v2");
 
 plain_struct! {
     /// A native library named with `#[link]` or `-l`, in rustc's own words. It is a name and no more: the pipeline

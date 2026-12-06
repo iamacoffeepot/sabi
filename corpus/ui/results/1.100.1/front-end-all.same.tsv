@@ -3987,6 +3987,7 @@ coroutine/issue-69017	check-pass	back-end=analysed
 coroutine/issue-88653	check-fail
 coroutine/issue-91477	check-fail
 coroutine/layout-error	check-fail
+coroutine/metadata-sufficient-for-layout	check-pass	back-end=analysed
 coroutine/missing_coroutine_attr_suggestion	check-fail
 coroutine/moved-twice	check-fail
 coroutine/not-send-sync	check-fail
@@ -12120,6 +12121,7 @@ rfcs/rfc-3467-unsafe-pinned/unsafe-pinned-hides-niche	check-pass	back-end=analys
 rfcs/type-alias-impl-trait/higher-ranked-regions-basic	check-fail
 rfcs/type-alias-impl-trait/higher-ranked-regions-gat	check-fail
 rmeta/rmeta	check-fail
+rmeta/rmeta_meta_main	check-fail
 runtime/on-broken-pipe/default	check-fail
 runtime/on-broken-pipe/no-flag-arg	check-fail
 runtime/on-broken-pipe/wrong-flag-arg	check-fail

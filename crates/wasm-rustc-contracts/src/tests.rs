@@ -6,8 +6,8 @@ use crate::{
     EmitResult, EnvironmentVariable, Function, FunctionEncoding, Kind, Library, LibraryCode, LibrarySet,
     LinkDirectives, LinkInput, LinkLibraries, LinkLibrary, LinkOutcome, LinkOutput, LinkResult, Linkage, LinkerLint,
     LintLevel, MacroStep, Module, NamedNativeLibrary, NativeLibrary, Object, Options, OutputFile, Ref, Refusal,
-    SourceLocation, SourceTree, Symbol, SymbolKind, Tag, TokensReply, TokensRequest, UnitIr, UnstableFeatures,
-    WasmImport, citations, frame, from_plain, kind_name, kinds, reference, to_plain, unframe,
+    SourceLocation, SourceTree, Symbol, SymbolKind, Tag, TokensReply, TokensRequest, UnitIr, Unlinkable,
+    UnstableFeatures, WasmImport, citations, frame, from_plain, kind_name, kinds, reference, to_plain, unframe,
 };
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -218,11 +218,50 @@ fn citations_reach_every_nested_reference() {
                 code: LibraryCode::ProcMacro { program },
                 source: Some(sources),
             },
+            Library {
+                crate_name: "gamma".to_string(),
+                extern_name: None,
+                metadata,
+                code: LibraryCode::Metadata {},
+                source: Some(sources),
+            },
         ],
     };
 
     let cited = citations(&frame(&set).unwrap()).unwrap();
-    assert_eq!(cited, vec![metadata.erase(), object.erase(), metadata.erase(), program.erase(), sources.erase()]);
+    let expected = vec![
+        metadata.erase(),
+        object.erase(),
+        metadata.erase(),
+        program.erase(),
+        sources.erase(),
+        metadata.erase(),
+        sources.erase(),
+    ];
+    assert_eq!(cited, expected);
+}
+
+#[test]
+fn a_library_with_its_metadata_alone_is_not_a_library_with_no_objects() {
+    // Catches a metadata-only library written as one whose code is no objects: the set's digest would then say a
+    // checked library could be linked, and two inputs that rustc treats apart (an `.rmeta` and an `.rlib` with no
+    // code) would share a memoised result. The selector is the variant's number in the layout.
+    let library = |code: LibraryCode| LibrarySet {
+        libraries: vec![Library {
+            crate_name: "shapes".to_string(),
+            extern_name: None,
+            metadata: Ref::new(digest_of_byte(1)),
+            code,
+            source: None,
+        }],
+    };
+    let checked = frame(&library(LibraryCode::Metadata {})).unwrap();
+    let built = frame(&library(LibraryCode::Objects { objects: Vec::new() })).unwrap();
+
+    let selector_at = 8 + 4 + 4 + "shapes".len() + 1 + 40;
+    assert_eq!(&checked[selector_at..], [2, 0, 0, 0, 0]);
+    assert_eq!(&built[selector_at..], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_ne!(reference::<LibrarySet>(&checked), reference::<LibrarySet>(&built));
 }
 
 #[test]
@@ -579,10 +618,26 @@ fn no_kind_changed_under_its_name() {
     // name leaves every earlier artifact of that name unreadable, as happened to `rp.options.v1` on 2026-12-05. A
     // kind's shape holds the names of the kinds it refers to, so renaming one kind fails this test for each kind that
     // refers to it until that one is renamed too.
-    let recorded: BTreeMap<&str, &str> = include_str!("../shapes.txt")
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    //
+    // A kind renamed for a new layout leaves its recorded line, and a line `superseded <old name> <new name>` says
+    // which kind took its place: its artifacts belong to an earlier revision of the contracts, and a run given one
+    // faults (`InputKind`).
+    let lines = include_str!("../shapes.txt").lines().filter(|line| !line.is_empty() && !line.starts_with('#'));
+    let (superseded_lines, shape_lines): (Vec<&str>, Vec<&str>) =
+        lines.partition(|line| line.starts_with("superseded "));
+    let recorded: BTreeMap<&str, &str> = shape_lines
+        .into_iter()
         .map(|line| line.split_once(' ').expect("a line of shapes.txt is a name, a space, then the tag and shape"))
+        .collect();
+    let superseded: BTreeMap<&str, &str> = superseded_lines
+        .into_iter()
+        .map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let [_, old, new] = words[..] else {
+                panic!("a superseded line of shapes.txt is `superseded <old name> <new name>`: {line}")
+            };
+            (old, new)
+        })
         .collect();
 
     for row in kinds() {
@@ -600,9 +655,17 @@ fn no_kind_changed_under_its_name() {
         );
     }
 
+    let is_kind = |name: &str| kinds().iter().any(|row| row.name == name);
     for name in recorded.keys() {
-        let listed = kinds().iter().any(|row| row.name == *name);
-        assert!(listed, "`{name}` is recorded in shapes.txt and is no longer a kind");
+        let listed = is_kind(name);
+        let retired = superseded.contains_key(name);
+        assert!(listed != retired, "`{name}` is recorded in shapes.txt: it must be a kind, or superseded, not both");
+    }
+    for (old, new) in &superseded {
+        let old_recorded = recorded.contains_key(old);
+        let new_is_kind = is_kind(new);
+        assert!(old_recorded, "`{old}` is superseded in shapes.txt but has no recorded line");
+        assert!(new_is_kind, "`{old}` is superseded by `{new}`, which is no kind");
     }
 }
 
@@ -635,7 +698,13 @@ fn what_a_link_reads_of_a_library_set_is_the_linked_crates_in_link_order_without
     assert_eq!(read.libraries.iter().map(|library| library.crate_name.clone()).collect::<Vec<_>>(), in_link_order);
 
     // An index past the set's end is an analyse result of another set: an error, never a library skipped.
-    assert_eq!(LinkLibraries::of(&set, &[0, 4]), Err(4));
+    assert_eq!(LinkLibraries::of(&set, &[0, 4]), Err(Unlinkable::Missing(4)));
+
+    // A library with its metadata alone has nothing to link: rustc refuses the crate before any link, so an index
+    // that names one is an error too, never a library skipped as a proc macro is.
+    let mut checked = set.clone();
+    checked.libraries[2].code = LibraryCode::Metadata {};
+    assert_eq!(LinkLibraries::of(&checked, &[0, 2]), Err(Unlinkable::MetadataOnly(2)));
 
     // An empty list is a crate linked with no Rust crate: no library, though the set has some with objects. (Until
     // the analyse program filled the list, an empty one was read as every library of the set; a reading left behind
