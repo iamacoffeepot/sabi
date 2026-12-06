@@ -20,6 +20,7 @@ self_contained="$(rustc --print sysroot)/lib/rustlib/$wasm_target/lib/self-conta
 
 rm -rf "$work"
 mkdir -p "$work/native" "$work/user"
+work=$(readlink -f "$work")
 cp "$case_dir/user/main.rs" "$work/user/main.rs"
 
 # Native: the proc macro for the host, the user program for the target.
