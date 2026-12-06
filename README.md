@@ -2,6 +2,8 @@
 
 `rustc` compiled into three pure, deterministic WebAssembly (`wasm32-wasip1`) programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real Rust crates (including `core`, `alloc`, `std`, and procedural macros) directly inside Wasmtime or a web browser.
 
+**Live Browser Playground (Bad Apple!! + Rust REPL):** https://iamacoffeepot.github.io/wasm-rustc/
+
 > **Disclaimer:** `wasm-rustc` is an independent, unofficial project and is not affiliated with or endorsed by the Rust Foundation.
 
 ## Architecture
