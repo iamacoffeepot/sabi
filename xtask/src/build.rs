@@ -9,14 +9,18 @@ use std::process::Command;
 
 use wasm_rustc_digest::Digest;
 
+use crate::build_analyse;
+use crate::build_sysroot;
 use crate::command::workspace_root;
 use crate::prepare;
 use crate::upstreams::{self, Upstream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildTarget {
+    Sysroot,
     Emit,
     Link,
+    Analyse,
     All,
 }
 
@@ -24,9 +28,13 @@ impl BuildTarget {
     pub fn parse(word: Option<&str>) -> Result<Self, String> {
         match word {
             None | Some("all") => Ok(Self::All),
+            Some("sysroot") => Ok(Self::Sysroot),
             Some("emit") => Ok(Self::Emit),
             Some("link") => Ok(Self::Link),
-            Some(other) => Err(format!("unknown build target `{other}` (expected emit, link, or all)")),
+            Some("analyse") => Ok(Self::Analyse),
+            Some(other) => {
+                Err(format!("unknown build target `{other}` (expected sysroot, emit, link, analyse, or all)"))
+            }
         }
     }
 }
@@ -37,11 +45,18 @@ pub fn run(target: BuildTarget) -> Result<(), String> {
     let upstream_base = upstreams::upstream_root(&root);
 
     match target {
+        BuildTarget::Sysroot => {
+            build_sysroot::ensure(&root)?;
+            Ok(())
+        }
         BuildTarget::Emit => build_emit(&root, &upstream_base, &pinned),
         BuildTarget::Link => build_link(&root, &upstream_base, &pinned),
+        BuildTarget::Analyse => build_analyse::build(&root, &upstream_base, &pinned),
         BuildTarget::All => {
+            build_sysroot::ensure(&root)?;
             build_emit(&root, &upstream_base, &pinned)?;
-            build_link(&root, &upstream_base, &pinned)
+            build_link(&root, &upstream_base, &pinned)?;
+            build_analyse::build(&root, &upstream_base, &pinned)
         }
     }
 }
@@ -78,7 +93,7 @@ fn build_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     stage_program(root, "link", &built)
 }
 
-fn stage_program(root: &Path, name: &str, built: &Path) -> Result<(), String> {
+pub fn stage_program(root: &Path, name: &str, built: &Path) -> Result<(), String> {
     let bytes = fs::read(built).map_err(|error| format!("cannot read {}: {error}", built.display()))?;
     let digest = Digest::of(&bytes);
     let out_dir = root.join("build/programs");
@@ -135,7 +150,7 @@ pub fn deterministic_rustflags(root: &Path, target_dir: &Path) -> Result<String,
     Ok(flags.join(" "))
 }
 
-fn rustc_stdout(args: &[&str]) -> Result<String, String> {
+pub fn rustc_stdout(args: &[&str]) -> Result<String, String> {
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let output = Command::new(rustc)
         .args(args)

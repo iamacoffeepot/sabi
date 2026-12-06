@@ -1,0 +1,67 @@
+# An empty crate. Building it with -Zbuild-std is what makes cargo compile the standard library
+# from the toolchain's rust-src; the crate itself is thrown away.
+#
+# Under -Zbuild-std the profile that applies to the library is this file's, not the library
+# workspace's own. The profile below therefore restates the settings upstream builds its
+# distributed library with (the "dist" profile and the package overrides in rust-src's
+# library/Cargo.toml), plus the one change this sysroot exists for: -Cpanic=unwind everywhere
+# except in panic_abort. bin/build refuses to run when that upstream file is not the one this
+# restatement was last compared with; see teams/sysroot/COUPLING.md.
+cargo-features = ["profile-rustflags"]
+
+[package]
+name = "sysroot-seed"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[workspace]
+
+[profile.release]
+codegen-units = 1
+debug = 1
+rustflags = [
+    "-Cpanic=unwind",
+    # Cargo passes -Cembed-bitcode=no when the profile has no LTO; a program that links this
+    # library with LTO needs the bitcode.
+    "-Cembed-bitcode=yes",
+    "-Zunstable-options",
+    "-Cforce-frame-pointers=non-leaf",
+    # RP_MODULE_CODEGEN_FLAGS of factory/settings.sh: the toolchain's LLVM miscompiles some loops
+    # that catch an unwind and go on; every crate of a module that unwinds wants this, the
+    # library included (teams/analyse-host/experiments/does-not-finish/README.md).
+    # bin/unwinding-sysroot stops when this list and that setting disagree.
+    "-Cllvm-args=-phi-elim-split-all-critical-edges",
+]
+
+# One intrinsic per object file, as upstream does.
+[profile.release.package.compiler_builtins]
+codegen-units = 10000
+
+# The backtrace symbolication crates: no debug information and small code, as upstream does.
+[profile.release.package]
+addr2line.debug = 0
+addr2line.opt-level = "s"
+adler2.debug = 0
+gimli.debug = 0
+gimli.opt-level = "s"
+miniz_oxide.debug = 0
+miniz_oxide.opt-level = "s"
+object.debug = 0
+rustc-demangle.debug = 0
+rustc-demangle.opt-level = "s"
+
+# panic_abort must be compiled with panic=abort even when the rest of the library unwinds, or
+# rustc refuses to link it into a program that chooses -Cpanic=abort. A package's rustflags
+# replace the profile's, so the others are repeated.
+[profile.release.package.panic_abort]
+rustflags = [
+    "-Cpanic=abort",
+    "-Cembed-bitcode=yes",
+    "-Zunstable-options",
+    "-Cforce-frame-pointers=non-leaf",
+    "-Cllvm-args=-phi-elim-split-all-critical-edges",
+]

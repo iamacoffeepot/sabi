@@ -1,4 +1,4 @@
 upstream = "rust@1.100.1:library/proc_macro/src/bridge/server.rs:186-223"
 hole = "The thread the proc macro bridge server starts for a client when one is already running on this thread (a nested expansion through TokenStream::expand_expr) or when the cross-thread strategy is asked for; thread creation fails on wasm32-wasip1 and the result is unwrapped."
-filled_by = "programs/analyse/host/fills/proc_macro/calling_thread_client.rs"
+filled_by = "programs/analyse/fills/proc_macro/calling_thread_client.rs"
 upstream_candidate = false

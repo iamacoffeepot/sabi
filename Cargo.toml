@@ -1,8 +1,18 @@
 [workspace]
 resolver = "3"
 exclude = [
+    "factory",
+    "programs/analyse/driver",
+    "programs/analyse/lower",
+    "programs/analyse/rustc-driver-stand-in",
     "programs/emit",
     "programs/link",
+    "programs/macro/abi",
+    "programs/macro/bridge",
+    "programs/macro/guest",
+    "programs/macro/interp",
+    "programs/macro/relay",
+    "sysroot/unwind-seed",
 ]
 members = [
     "crates/wasm-rustc-digest",
@@ -13,6 +23,7 @@ members = [
     "crates/wasm-rustc-run",
     "crates/wasm-rustc-pipe",
     "crates/wasm-rustc-diff",
+    "crates/wasm-rustc-sysroot",
     "xtask",
 ]
 default-members = [
@@ -24,6 +35,7 @@ default-members = [
     "crates/wasm-rustc-run",
     "crates/wasm-rustc-pipe",
     "crates/wasm-rustc-diff",
+    "crates/wasm-rustc-sysroot",
 ]
 
 [workspace.package]

@@ -1,0 +1,22 @@
+[package]
+name = "wasm-rustc-macro-interp"
+description = "In-process wasmi interpreter (with load-time WASM exception lowering) for proc macro programs."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+wasm-rustc-contracts = { path = "../../../crates/wasm-rustc-contracts" }
+wasm-rustc-digest = { path = "../../../crates/wasm-rustc-digest" }
+wasm-rustc-macro-abi = { path = "../abi" }
+wasm-rustc-macro-relay = { path = "../relay" }
+wasm-rustc-wasi = { path = "../../../crates/wasm-rustc-wasi" }
+wasmi = { version = "=2.0.5", default-features = false, features = ["std", "validate", "portable-dispatch", "prefer-btree-collections"] }
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-rustc-program = { path = "../../../crates/wasm-rustc-program" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wasm-rustc-store = { path = "../../../crates/wasm-rustc-store" }

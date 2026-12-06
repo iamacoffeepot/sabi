@@ -5,9 +5,8 @@
 //!        [--twice | --fresh] [--fuel <units>] [--memory-limit-bytes <bytes>]
 //! ```
 //!
-//! `wasm-rustc-run macro --program <digest> [--fuel <units>] [--memory-limit-bytes <bytes>]` runs a proc macro program as
-//! one side of a conversation: the frames of `contracts/proc-macro-edge.md` travel on this process's standard input
-//! and output, and the exit status is 0 when the program's was. `rp-macro-host` starts it.
+//! `wasm-rustc-run admit <module.wasm>` puts a compiled WebAssembly program module into the store as a
+//! `wasm_rustc.module.v1` artifact and prints `admitted program=<digest> bytes=<n>`.
 //!
 //! `wasm-rustc-run load --program <digest> [--fuel <units>] [--forget]` loads a program without running it and prints
 //! `loaded from=compile|cache load_millis=<n>`: how long the engine took to compile the module, or to open the
@@ -25,14 +24,19 @@
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "CLI binary prints to stdout/stderr")]
 
 use std::env;
+use std::fs;
 use std::process::ExitCode;
-use wasm_rustc_contracts::Tag;
+use wasm_rustc_contracts::{Module, Tag};
 use wasm_rustc_digest::Digest;
 use wasm_rustc_run::{Mode, Outcome, Request, command_flags, engine_settings, load, run};
 use wasm_rustc_store::Store;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
+    if arguments.first().is_some_and(|first| first == "admit") {
+        return admit(&arguments[1..]);
+    }
+
     if arguments.first().is_some_and(|first| first == "load") {
         return loading(&arguments[1..]);
     }
@@ -162,6 +166,33 @@ fn settings(arguments: &[String]) -> ExitCode {
         }
         Err(fault) => {
             eprintln!("wasm-rustc-run: fault reason={} {}", fault.reason, fault.detail);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `wasm-rustc-run admit <module.wasm>`: puts a compiled WebAssembly module into the store.
+fn admit(arguments: &[String]) -> ExitCode {
+    let [path] = arguments else {
+        eprintln!("usage: wasm-rustc-run admit <module.wasm>");
+        return ExitCode::from(2);
+    };
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let len = bytes.len();
+    let store = Store::from_environment();
+    match store.put_kind(&Module(bytes)) {
+        Ok(reference) => {
+            println!("admitted program={} bytes={len}", reference.digest());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("wasm-rustc-run: store: {error}");
             ExitCode::FAILURE
         }
     }

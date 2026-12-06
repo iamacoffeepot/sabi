@@ -1,4 +1,4 @@
 upstream = "rust@1.100.1:compiler/rustc_interface/src/util.rs:175-212"
 hole = "The thread spawned for the compiler's body (run_in_thread_with_globals); thread creation fails on wasm32-wasip1 and the result is unwrapped."
-filled_by = "programs/analyse/host/fills/rustc_interface/calling_thread.rs"
+filled_by = "programs/analyse/fills/rustc_interface/calling_thread.rs"
 upstream_candidate = true

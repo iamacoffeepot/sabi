@@ -1,0 +1,20 @@
+# The factory workspace: compiles `analyse.wasm` against the patched copy of rustc 1.100.1 at `factory/rust`.
+[workspace]
+resolver = "2"
+exclude = ["rust"]
+members = [
+    "../programs/analyse/driver",
+    "../programs/analyse/lower",
+    "../programs/macro/bridge",
+]
+
+[profile.dev]
+debug = false
+
+[profile.release]
+debug = false
+
+[patch.crates-io]
+rustc-hash = { path = "rust/patched-crates/rustc-hash" }
+hashbrown = { path = "rust/patched-crates/hashbrown" }
+hashbrown-0-16 = { package = "hashbrown", path = "rust/patched-crates/hashbrown-0-16" }
