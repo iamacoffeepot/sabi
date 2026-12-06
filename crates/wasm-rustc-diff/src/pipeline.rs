@@ -21,6 +21,9 @@ pub struct Pipeline {
     extra_flags: Vec<String>,
     /// Whether every program run is made twice and its two results compared (`wasm-rustc-pipe --twice`).
     twice: bool,
+    /// Whether unstable features are allowed (`wasm-rustc-pipe --allow-unstable-features`): set when this process
+    /// runs with `RUSTC_BOOTSTRAP=1`, which native rustc on the other side reads from the same environment.
+    unstable_features: bool,
     source_directory: PathBuf,
     work: PathBuf,
 }
@@ -88,6 +91,7 @@ impl Pipeline {
             programs_file,
             extra_flags: extra_flags.to_vec(),
             twice,
+            unstable_features: env::var_os("RUSTC_BOOTSTRAP").is_some_and(|value| value == "1"),
             source_directory: source_directory.to_path_buf(),
             work: work.to_path_buf(),
         })
@@ -238,6 +242,9 @@ impl Pipeline {
         command.arg("compile");
         if self.twice {
             command.arg("--twice");
+        }
+        if self.unstable_features {
+            command.arg("--allow-unstable-features");
         }
         command.arg("--programs").arg(&self.programs_file);
         command.arg("--source").arg(crate_run.tree);
