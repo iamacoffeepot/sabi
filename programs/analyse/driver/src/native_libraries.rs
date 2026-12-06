@@ -117,6 +117,12 @@ fn for_link(sess: &Session, crate_info: &CrateInfo, crate_type: CrateType) -> Na
     if !sess.opts.unstable_opts.link_native_libraries {
         return Named::default();
     }
+    // `--emit` with no kind that links (`metadata`, `dep-info`: a check): upstream starts no linker and its
+    // dependency formats are empty lists (`rustc_metadata/src/dependency_format.rs`, `calculate_type`), so
+    // there is nothing to walk and nothing is named.
+    if !sess.opts.output_types.should_link() {
+        return Named::default();
+    }
 
     let is_static_executable =
         crate_type == CrateType::Executable && !sess.is_wasi_reactor() && sess.crt_static(Some(crate_type));
