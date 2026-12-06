@@ -391,12 +391,19 @@ fn auxiliary_failed(paths: &HostPaths, case_name: &str, plan: &plan::Plan, faile
             field(paths, "detail", &detail)
         );
     }
+    // An auxiliary the programs were stopped building at the time limit is `ours=timeout`, which the join reports as
+    // unsettled and the table counts at the limit, as for the test's own compile.
+    let ours = if failed.ended == "timeout" {
+        "timeout"
+    } else {
+        "auxiliary-failed"
+    };
     let mut line = format!(
         "differ{}{}{}{}",
         field(paths, "case", case_name),
         field(paths, "mode", plan.mode.word()),
         field(paths, "native", "auxiliary-built"),
-        field(paths, "ours", "auxiliary-failed"),
+        field(paths, "ours", ours),
     );
     line.push_str(&field(paths, "outcome", "differs"));
     line.push_str(&field(paths, "kind", "auxiliary"));

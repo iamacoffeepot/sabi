@@ -146,7 +146,9 @@ pub fn auxiliaries(
                 let complaint = lines_of(&standard_error).last().cloned().unwrap_or_default();
                 let says =
                     lines_of(&diagnostics).into_iter().find(|line| line.contains("\"error\"")).unwrap_or(complaint);
-                let how = if last_line.is_empty() {
+                // A run stopped by the time limit has printed its `input` line and no more: it says `timeout`.
+                let stopped = matches!(ended, Ended::TimedOut);
+                let how = if stopped || last_line.is_empty() {
                     ended.word()
                 } else {
                     last_line
