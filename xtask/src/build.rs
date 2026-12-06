@@ -166,7 +166,7 @@ pub fn rustc_stdout(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn cargo_home_dir() -> Option<PathBuf> {
+pub fn cargo_home_dir() -> Option<PathBuf> {
     if let Some(home) = env::var_os("CARGO_HOME") {
         return Some(PathBuf::from(home));
     }
