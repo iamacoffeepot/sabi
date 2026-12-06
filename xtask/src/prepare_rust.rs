@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use wasm_rustc_digest::Hasher;
 
 use crate::prepare::sorted_patches;
+use crate::upstream_locks;
 use crate::upstreams::{CrateUpstream, GitUpstream, Upstream};
 
 /// Ensures `build/rust-source/live` and the `factory/rust` symlink are prepared and patched.
@@ -155,7 +156,7 @@ fn install_patched_crates(root: &Path, staging: &Path, pinned: &BTreeMap<String,
         let Some(Upstream::Crate(entry)) = pinned.get(key) else {
             return Err(format!("upstreams.toml missing crate entry `[{key}]`"));
         };
-        let crate_archive = fetch_crate_archive(entry, &fetch_scratch)?;
+        let crate_archive = fetch_crate_archive(root, entry, &fetch_scratch)?;
         let crate_dest = target_dir.join(key);
         fs::create_dir_all(&crate_dest).map_err(|error| format!("cannot create {}: {error}", crate_dest.display()))?;
 
@@ -175,7 +176,7 @@ fn install_patched_crates(root: &Path, staging: &Path, pinned: &BTreeMap<String,
     Ok(())
 }
 
-fn fetch_crate_archive(entry: &CrateUpstream, scratch: &Path) -> Result<PathBuf, String> {
+fn fetch_crate_archive(root: &Path, entry: &CrateUpstream, scratch: &Path) -> Result<PathBuf, String> {
     let cargo_home = cargo_home_dir()?;
     let file_name = format!("{}-{}.crate", entry.package, entry.version);
 
@@ -183,28 +184,17 @@ fn fetch_crate_archive(entry: &CrateUpstream, scratch: &Path) -> Result<PathBuf,
         return Ok(found);
     }
 
+    // The recorded lock lists the pinned crate's whole dependency closure, so `--locked` leaves cargo nothing to add.
+    let recorded = upstream_locks::lock_path(root, &entry.name);
+    if !recorded.is_file() {
+        return Err(format!(
+            "no recorded lock for upstreams.toml [{}] at {} (run `cargo xtask record upstream-locks`)",
+            entry.name,
+            recorded.display()
+        ));
+    }
     let fetcher = scratch.join(format!("{}-{}", entry.package, entry.version));
-    fs::create_dir_all(fetcher.join("src")).map_err(|error| format!("cannot create {}: {error}", fetcher.display()))?;
-    fs::write(fetcher.join("src/lib.rs"), "").map_err(|error| format!("cannot write fetcher lib.rs: {error}"))?;
-    fs::write(
-        fetcher.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"wasm-rustc-fetch\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
-             [workspace]\n\n[dependencies]\n{} = \"={}\"\n",
-            entry.package, entry.version
-        ),
-    )
-    .map_err(|error| format!("cannot write fetcher Cargo.toml: {error}"))?;
-    fs::write(
-        fetcher.join("Cargo.lock"),
-        format!(
-            "version = 4\n\n[[package]]\nname = \"wasm-rustc-fetch\"\nversion = \"0.0.0\"\n\
-             dependencies = [\n \"{}\",\n]\n\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n\
-             source = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n",
-            entry.package, entry.package, entry.version, entry.checksum
-        ),
-    )
-    .map_err(|error| format!("cannot write fetcher Cargo.lock: {error}"))?;
+    upstream_locks::write_fetcher(&fetcher, entry, &recorded)?;
 
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     run_checked(
