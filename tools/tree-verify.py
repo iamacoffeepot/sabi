@@ -218,6 +218,8 @@ class Tree:
         self.self_contained = os.path.join(sysroot, "lib", "rustlib", TARGET, "lib", "self-contained")
         commit = re.search(r"commit-hash: (\S+)", run([self.rustc, "-vV"]).stdout).group(1)
         self.library_prefix = (os.path.join(sysroot, "lib", "rustlib", "src", "rust") + "/", f"/rustc/{commit}/")
+        # Each run stages the packages afresh: a copy left by an earlier run would hide every edit made since.
+        shutil.rmtree(os.path.join(self.work, "stage"), ignore_errors=True)
         for directory in ("stage", "native/deps", "pipeline", "run", "macro"):
             os.makedirs(os.path.join(self.work, directory), exist_ok=True)
         self.metadata = json.loads(cargo(self.workspace, ["metadata", "--format-version", "1", "--locked"]))
