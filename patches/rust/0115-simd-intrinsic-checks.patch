@@ -83,10 +83,10 @@ index 50505af..5dd72ac 100644
                  }
 diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs
 new file mode 100644
-index 0000000..4fdb546
+index 0000000..951f36c
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,571 @@
 +//! rustc-programs: the type and index checks of `rustc_codegen_llvm`'s `generic_simd_intrinsic`
 +//! (`rustc_codegen_llvm/src/intrinsic.rs`), made before a SIMD intrinsic call is lowered.
 +//!
@@ -99,7 +99,8 @@ index 0000000..4fdb546
 +//! `span_bug!` (`simd_arith_offset`, an unknown name), which are compiler bugs and not diagnostics.
 +
 +use rustc_codegen_ssa::diagnostics::{ExpectedPointerMutability, InvalidMonomorphization};
-+use rustc_middle::mir::interpret::{ConstValue, alloc_range, read_target_uint};
++use rustc_middle::mir::interpret::{alloc_range, read_target_uint};
++use rustc_middle::ty::consts::ConstExt;
 +use rustc_span::ErrorGuaranteed;
 +
 +use super::*;
