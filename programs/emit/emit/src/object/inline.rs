@@ -14,18 +14,26 @@
 //! - a callee whose symbol another definition may replace at link time (`Linkage::Preemptible`, a weak symbol), since
 //!   the call may reach that other body;
 //! - the caller itself, and a callee whose signature differs from the call's (the inliner asserts they are equal);
-//! - a callee holding a `try_call`, a tail call or a dynamic stack slot, or a block its entry does not reach (the
-//!   inliner copies reachable blocks only and would leave such a block empty in the caller);
+//! - a callee holding a `try_call`, a tail call or a dynamic stack slot;
 //! - anything past the size and growth bounds below.
+//!
+//! What is offered is a cleaned copy of each callee: Cranelift's unreachable-code pass takes out the blocks its entry
+//! never reaches (cg_clif keeps unreachable MIR blocks, and the inliner would leave them empty in the caller), and its
+//! confined frame slots become SSA values (`promote.rs`), as they would in the callee's own body. The size bound counts
+//! the cleaned copy, so a `ControlFlow::branch` or an iterator adapter's closure is measured by what it computes rather
+//! than by the frame traffic and dead blocks the lowering left in it. A copy that fails Cranelift's verifier is not
+//! offered.
 //!
 //! The inlined instructions keep no source location: line tables lose those runs, as they lose the bodies rustc's MIR
 //! inliner moved. Only units whose flags ask for optimisation are inlined into, so `-C opt-level=0` is unchanged.
 
 use super::function::Prepared;
+use super::promote;
 use cranelift_codegen::CodegenResult;
 use cranelift_codegen::Context;
 use cranelift_codegen::inline::{Inline, InlineCommand};
 use cranelift_codegen::ir::{self, ExternalName, Opcode};
+use cranelift_codegen::settings::Flags;
 use cranelift_codegen::traversals::Dfs;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -33,28 +41,39 @@ use std::collections::BTreeMap;
 /// The namespace `cranelift_module` gives functions in a body's names (as in `function.rs`).
 const FUNCTION_NAMESPACE: u32 = 0;
 
-/// A callee of more instructions than this, as read, is never inlined.
+/// A callee of more instructions than this, once cleaned, is never inlined.
 const CALLEE_INSTRUCTIONS: usize = 48;
+
+/// A body of more instructions than this, as read, is not cleaned to be measured: cleaning takes out well under three
+/// quarters of a body, so it would stay past the bound above, and the cleaning is not paid for it.
+const READ_INSTRUCTIONS: usize = 4 * CALLEE_INSTRUCTIONS;
 
 /// A caller takes in at most this many instructions in all, which also ends a chain of calls inlined into each other
 /// and any recursion between small functions.
 const GROWTH_INSTRUCTIONS: usize = 1_200;
 
-/// The bodies that may be inlined, by module function id, as read (not yet optimised).
+/// The bodies that may be inlined, by module function id, cleaned as above (not yet optimised).
 pub(super) struct Inlinable {
     bodies: BTreeMap<u32, (ir::Function, usize)>,
 }
 
 impl Inlinable {
-    /// The unit's functions that pass the rules above.
-    pub(super) fn of<'a>(functions: impl Iterator<Item = &'a Prepared>) -> Self {
+    /// The unit's functions that pass the rules above, each cleaned; `flags` are the unit's, for the verifier.
+    pub(super) fn of<'a>(functions: impl Iterator<Item = &'a Prepared>, flags: &Flags) -> Self {
         let mut bodies = BTreeMap::new();
         for function in functions {
-            let size = instruction_count(&function.body);
+            let readable = instruction_count(&function.body) <= READ_INSTRUCTIONS;
+            let candidate = readable && !function.overridable;
+            if !candidate {
+                continue;
+            }
+            let Some(body) = cleaned(&function.body, flags) else {
+                continue;
+            };
+            let size = instruction_count(&body);
             let small = size <= CALLEE_INSTRUCTIONS;
-            let offered = small && !function.overridable && plain_body(&function.body);
-            if offered {
-                bodies.insert(function.id.as_u32(), (function.body.clone(), size));
+            if small && plain_body(&body) {
+                bodies.insert(function.id.as_u32(), (body, size));
             }
         }
         Self { bodies }
@@ -146,6 +165,18 @@ fn unit_callee(caller: &ir::Function, callee: ir::FuncRef) -> Option<u32> {
     function_name.then_some(name.index)
 }
 
+/// A copy of the body without the blocks its entry never reaches and with its confined slots promoted, or nothing when
+/// that copy fails Cranelift's verifier.
+fn cleaned(body: &ir::Function, flags: &Flags) -> Option<ir::Function> {
+    let mut context = Context::for_function(body.clone());
+    context.compute_cfg();
+    context.compute_domtree();
+    context.eliminate_unreachable_code(flags).ok()?;
+    promote::promote(&mut context.func);
+    cranelift_codegen::verify_function(&context.func, flags).ok()?;
+    Some(context.func)
+}
+
 /// The instructions in the body's layout.
 fn instruction_count(body: &ir::Function) -> usize {
     body.layout.blocks().map(|block| body.layout.block_insts(block).count()).sum()
@@ -191,7 +222,7 @@ mod tests {
     }
 
     fn inline_into(caller: ir::Function, offered: &[Prepared]) -> ir::Function {
-        let inlinable = Inlinable::of(offered.iter());
+        let inlinable = Inlinable::of(offered.iter(), &Flags::new(cranelift_codegen::settings::builder()));
         let mut context = Context::for_function(caller);
         inlinable.inline_into(0, &mut context).unwrap();
         context.func
@@ -273,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn a_callee_with_a_block_its_entry_never_reaches_is_called() {
+    fn a_callee_with_a_block_its_entry_never_reaches_is_inlined_without_it() {
         let (_, caller) = unit(PLAIN_CALLER);
         let callee = cranelift_reader::parse_functions(
             "function u0:1(i32) -> i32 system_v {
@@ -286,7 +317,8 @@ mod tests {
         .unwrap()
         .pop()
         .unwrap();
-        let kept = inline_into(caller, &[prepared(1, &callee, false)]);
-        assert_eq!(calls_left(&kept), 1);
+        let inlined = inline_into(caller, &[prepared(1, &callee, false)]);
+        assert_eq!(calls_left(&inlined), 0);
+        cranelift_codegen::verify_function(&inlined, &Flags::new(cranelift_codegen::settings::builder())).unwrap();
     }
 }

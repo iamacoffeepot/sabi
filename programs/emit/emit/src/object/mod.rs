@@ -27,6 +27,7 @@ use crate::unit_ir::{SymbolKind, UnitIr};
 use clif_to_wasm::AddressType;
 use clif_to_wasm::object_module::{ObjectOptions, WasmObjectModule, frontend_isa};
 use cranelift_codegen::settings::OptLevel;
+use cranelift_module::Module;
 use data::Placed;
 use function::Optimisation;
 use inline::Inlinable;
@@ -79,7 +80,7 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
         }
     }
     let optimisation = match optimising {
-        true => Optimisation::On(Inlinable::of(prepared.iter().map(|(_, one)| one))),
+        true => Optimisation::On(Inlinable::of(prepared.iter().map(|(_, one)| one), module.isa().flags())),
         false => Optimisation::Off,
     };
     for (symbol, one) in prepared {
