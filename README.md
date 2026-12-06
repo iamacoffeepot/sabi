@@ -38,7 +38,7 @@ cargo xtask verify browser-surface   # WASI-only import audit + raw/compressed s
 cargo xtask verify corpus            # 63 differential programs vs native rustc 1.100.1
 cargo xtask verify tree              # 17-crate / 209k-line tree (regex, serde + serde_derive, serde_json, hashbrown)
 cargo xtask verify speed             # Output size + runtime benchmark on rp_tree_large.wasm
-cargo xtask verify repro             # Second-checkout byte-identical digest check (--full adds analyse.wasm)
+cargo xtask verify repro             # Two-checkout byte-identical check, one with a fresh CARGO_HOME (--full adds analyse.wasm)
 ```
 
 ## Releases
