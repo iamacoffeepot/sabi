@@ -21,6 +21,9 @@ pub struct Pipeline {
     extra_flags: Vec<String>,
     /// Whether every program run is made twice and its two results compared (`wasm-rustc-pipe --twice`).
     twice: bool,
+    /// Whether unstable features are allowed (`wasm-rustc-pipe --allow-unstable-features`): set when this process
+    /// runs with `RUSTC_BOOTSTRAP=1`, which native rustc on the other side reads from the same environment.
+    unstable_features: bool,
     source_directory: PathBuf,
     work: PathBuf,
 }
@@ -88,6 +91,7 @@ impl Pipeline {
             programs_file,
             extra_flags: extra_flags.to_vec(),
             twice,
+            unstable_features: env::var_os("RUSTC_BOOTSTRAP").is_some_and(|value| value == "1"),
             source_directory: source_directory.to_path_buf(),
             work: work.to_path_buf(),
         })
@@ -137,11 +141,12 @@ impl Pipeline {
         let crate_run = CrateRun {
             tree: &tree,
             root: root.to_string(),
-            flags,
             label: program.name.clone(),
             libraries: None,
             direct_dependencies: &[],
             module: None,
+            link_inputs: wasip1_command_inputs(&flags)?,
+            flags,
         };
         let mut said = Said::default();
         let last_line = self.run_crate(&crate_run, &kept, &mut said)?;
@@ -188,6 +193,7 @@ impl Pipeline {
                 libraries: libraries.as_deref(),
                 direct_dependencies: &program.dependencies[..position],
                 module: None,
+                link_inputs: Vec::new(),
             };
             let last_line = self.run_crate(&crate_run, &kept, &mut said)?;
             match status_of(&last_line) {
@@ -215,6 +221,7 @@ impl Pipeline {
             libraries: libraries.as_deref(),
             direct_dependencies: &program.dependencies,
             module: Some(&module),
+            link_inputs: Vec::new(),
         };
         let last_line = self.run_crate(&crate_run, &kept, &mut said)?;
         let outcome = match status_of(&last_line) {
@@ -239,6 +246,9 @@ impl Pipeline {
         if self.twice {
             command.arg("--twice");
         }
+        if self.unstable_features {
+            command.arg("--allow-unstable-features");
+        }
         command.arg("--programs").arg(&self.programs_file);
         command.arg("--source").arg(crate_run.tree);
         command.args(["--root", &crate_run.root]);
@@ -252,6 +262,7 @@ impl Pipeline {
             let _ = fs::remove_file(module);
             command.arg("--out-module").arg(module);
         }
+        command.args(&crate_run.link_inputs);
         command.arg("--out-diagnostics").arg(&diagnostics_file);
         command.arg("--out-link-diagnostics").arg(&link_diagnostics_file);
         command.arg("--out-standard-output").arg(&standard_output_file);
@@ -310,6 +321,34 @@ struct CrateRun<'a> {
     direct_dependencies: &'a [String],
     /// Where the linked module goes, for the crate that is linked.
     module: Option<&'a Path>,
+    /// Objects and libraries the link takes besides the crates: a `wasm32-wasip1` program's C start file and libc.
+    link_inputs: Vec<String>,
+}
+
+/// A plain file compiled as a `wasm32-wasip1` program (`--crate-type bin`, or no crate type) links the C start
+/// file and libc of the native toolchain's self-contained directory, which native rustc links on its own;
+/// `tools/tree-verify.py` gives the pipeline the same two. Any other crate takes nothing more.
+fn wasip1_command_inputs(flags: &[String]) -> Result<Vec<String>, String> {
+    let target = flags.windows(2).find(|pair| pair[0] == "--target").map(|pair| pair[1].as_str());
+    let crate_types: Vec<&str> =
+        flags.windows(2).filter(|pair| pair[0] == "--crate-type").map(|pair| pair[1].as_str()).collect();
+    let for_wasip1 = target == Some("wasm32-wasip1");
+    let program = crate_types.is_empty() || crate_types.contains(&"bin");
+    if !(for_wasip1 && program) {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .map_err(|error| format!("cannot start rustc: {error}"))?;
+    let sysroot = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let directory = Path::new(&sysroot).join("lib/rustlib/wasm32-wasip1/lib/self-contained");
+    Ok(vec![
+        "--start-object".to_string(),
+        directory.join("crt1-command.o").display().to_string(),
+        "--native-library".to_string(),
+        format!("c={}", directory.join("libc.a").display()),
+    ])
 }
 
 /// The first word of the line `wasm-rustc-pipe` ends with.

@@ -16,5 +16,10 @@ wasm-rustc-wasi.workspace = true
 # Its tree is pinned by harness/Cargo.lock. No WASI crate: `wasi_snapshot_preview1` is served by our own `wasm-rustc-wasi`.
 wasmtime = { version = "=48.0.11", default-features = false, features = ["cranelift", "runtime", "std", "gc", "gc-drc", "parallel-compilation", "demangle"] }
 
+[features]
+# Wasmtime's pooling allocator, for an engine that pools instances; the runner's own engine allocates on demand. It
+# adds no crate. With it the runner can tell a pooling engine, and restores a snapshot into one by reading it in.
+pooling = ["wasmtime/pooling-allocator"]
+
 [lints]
 workspace = true

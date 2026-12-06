@@ -10,7 +10,7 @@ Guidance for coding agents and contributors working in `wasm-rustc`. The code wi
 
 ## Commands
 
-- Full local/CI check: `cargo xtask check` (or individual steps: `fmt`, `clippy`, `deny`, `test`)
+- Full local/CI check: `cargo xtask check` (or individual steps: `fmt`, `clippy`, `deny`, `provenance`, `locks`, `test`)
 - Format: `cargo fmt`
 - Lint: `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 - Test: `cargo nextest run --workspace --all-features`, then `cargo test --workspace --all-features --doc`

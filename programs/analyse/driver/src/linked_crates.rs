@@ -14,13 +14,19 @@ use std::path::PathBuf;
 
 use rustc_codegen_ssa::CrateInfo;
 use rustc_middle::middle::dependency_format::Linkage;
+use rustc_session::Session;
 use rustc_span::def_id::CrateNum;
 
 use crate::native_libraries::linked_type;
 
 /// The file of each Rust crate rustc would pass to the linker, in its order. Empty for a crate that is only
-/// packed. A crate rustc does not link is not in it: a proc macro, a crate only another crate's macros use.
-pub fn files(crate_info: &CrateInfo) -> Vec<PathBuf> {
+/// packed, or whose `--emit` has no kind that links (a check: upstream's dependency formats are then empty lists,
+/// `rustc_metadata/src/dependency_format.rs`, `calculate_type`). A crate rustc does not link is not in it: a proc
+/// macro, a crate only another crate's macros use.
+pub fn files(sess: &Session, crate_info: &CrateInfo) -> Vec<PathBuf> {
+    if !sess.opts.output_types.should_link() {
+        return Vec::new();
+    }
     let Some(crate_type) = linked_type(crate_info) else { return Vec::new() };
     let formats =
         crate_info.dependency_formats.get(&crate_type).expect("failed to find crate type in dependency format list");

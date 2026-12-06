@@ -1,0 +1,6 @@
+outcome=returned
+ret=0000000000000000
+out=efcdab8967452301feffffffffffff7f00000000ffffffff010000000000008045450101efefabababaaaaaaaaaaaa2ae0c0a0806f4f2f0ffeffffffffffffffeecdab896745230101ffffffffffff80
+standard-output=
+standard-error=
+diagnostics=0

@@ -1,0 +1,16 @@
+[package]
+name = "wasm-rustc-link-fold"
+description = "Folds identical functions in a linked WASM module and writes its numbers at their shortest length."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The reader the linker and `module-check` already use, named with `module-check`'s features, so
+# nothing changes in how it is built and nothing is added to the lock but this crate's edge. It
+# checks the pass's own walk over every function body.
+wasmparser = { version = "0.263.0", default-features = false, features = ["validate"] }
+
+[lints]
+workspace = true

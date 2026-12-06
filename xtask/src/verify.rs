@@ -4,25 +4,37 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use wasm_rustc_contracts::Module;
-use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
 
 use crate::build::rustc_stdout;
 use crate::command::workspace_root;
+use crate::ui::{self, UiRun};
 use crate::upstreams;
+use crate::verify_repro::verify_repro;
 use crate::wasm_inspect;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyTarget {
     BrowserSurface,
     Corpus,
     Tree,
+    /// The simd128 proc macro case (`corpus/macro-simd`).
+    MacroSimd,
+    /// The checked-library case (`corpus/metadata-library`): crates compiled against a library checked with
+    /// `--emit=metadata`.
+    MetadataLibrary,
     Speed,
     Repro,
     ReproFull,
+    /// Every result digest this root's last `verify corpus` and `verify tree` wrote, against another root's.
+    DigestIdentity {
+        old: PathBuf,
+    },
+    /// `ui [front-end|run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]`: rustc's `tests/ui` (`ui.rs`).
+    Ui(UiRun),
     All,
 }
 
@@ -34,11 +46,18 @@ impl VerifyTarget {
             [arg] if arg == "browser-surface" => Ok(Self::BrowserSurface),
             [arg] if arg == "corpus" => Ok(Self::Corpus),
             [arg] if arg == "tree" => Ok(Self::Tree),
+            [arg] if arg == "macro-simd" => Ok(Self::MacroSimd),
+            [arg] if arg == "metadata-library" => Ok(Self::MetadataLibrary),
             [arg] if arg == "speed" => Ok(Self::Speed),
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
+            [arg, rest @ ..] if arg == "ui" => Ok(Self::Ui(UiRun::parse(rest, false)?)),
+            [arg, flag, old] if arg == "digest-identity" && flag == "--old" => {
+                Ok(Self::DigestIdentity { old: PathBuf::from(old) })
+            }
             _ => Err(format!(
-                "unknown verify target `{}` (expected browser-surface, corpus, tree, speed, repro [--full], or all)",
+                "unknown verify target `{}` (expected browser-surface, corpus, tree, macro-simd, metadata-library, speed, \
+                 repro [--full], digest-identity --old ROOT, ui, or all)",
                 args.join(" ")
             )),
         }
@@ -51,13 +70,19 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::BrowserSurface => wasm_inspect::check_all(&root),
         VerifyTarget::Corpus => verify_corpus(&root),
         VerifyTarget::Tree => verify_tree(&root),
+        VerifyTarget::MacroSimd => verify_macro_simd(&root),
+        VerifyTarget::MetadataLibrary => verify_metadata_library(&root),
         VerifyTarget::Speed => verify_speed(&root),
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
+        VerifyTarget::DigestIdentity { old } => verify_digest_identity(&root, &old),
+        VerifyTarget::Ui(run) => ui::verify(&run),
         VerifyTarget::All => {
             wasm_inspect::check_all(&root)?;
             verify_corpus(&root)?;
             verify_tree(&root)?;
+            verify_macro_simd(&root)?;
+            verify_metadata_library(&root)?;
             Ok(())
         }
     }
@@ -103,8 +128,11 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
         "wasm-rustc-diff reference vs native",
     )?;
 
-    let _ = writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm");
-    let right_side = format!("pipeline {}", programs_file.display());
+    // Every program run is made twice and compared (`wasm-rustc-pipe --twice`), so this comparison is also the
+    // purity check, and no result remembered in the store from an earlier run stands in for a run of this one.
+    let _ =
+        writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm, each run twice");
+    let right_side = format!("pipeline-twice {}", programs_file.display());
     run_checked(
         Command::new(&diff)
             .current_dir(root)
@@ -113,6 +141,34 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
             .arg(&diff_work)
             .args(["--left", "native-with-library-source", "--right", &right_side]),
         "wasm-rustc-diff native vs pipeline",
+    )?;
+
+    // The comparison must be able to fail: with the pipeline side broken on purpose, exactly the canaries
+    // differ, each in the channel it was written to break, and the control program does not.
+    let _ =
+        writeln!(io::stdout(), "==> verifying the comparison catches a pipeline broken on purpose (--cfg rp_break)");
+    let broken_side = format!("pipeline {} --cfg rp_break", programs_file.display());
+    let break_work = verify_dir.join("corpus-break");
+    fs::create_dir_all(&break_work).map_err(|error| format!("cannot create {}: {error}", break_work.display()))?;
+    run_checked(
+        Command::new(&diff)
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .args(["check", "--corpus", "corpus", "--work"])
+            .arg(&break_work)
+            .args(["--left", "native-with-library-source", "--right", &broken_side])
+            .args(["--expect", "canary_return=return", "--expect", "canary_buffer=buffer"])
+            .args(["--expect", "canary_trap=outcome", "--expect", "canary_compile=outcome,diagnostics"])
+            .args(["--expect", "canary_warning=diagnostics"])
+            .args([
+                "canary_return",
+                "canary_buffer",
+                "canary_trap",
+                "canary_compile",
+                "canary_warning",
+                "int_wrapping",
+            ]),
+        "wasm-rustc-diff break is caught",
     )
 }
 
@@ -146,6 +202,91 @@ fn verify_tree(root: &Path) -> Result<(), String> {
     )
 }
 
+/// A proc macro whose expansion is computed with simd128 lanes, built as a macro program by the pipeline and run in
+/// the in-guest interpreter, against the same macro loaded by native rustc (`tools/macro-simd-verify.sh`). Its store
+/// is its own, so `verify digest-identity` compares the corpus and the tree alone.
+fn verify_macro_simd(root: &Path) -> Result<(), String> {
+    build_host_tools(root)?;
+    let verify_dir = root.join("build/verify");
+    let work = verify_dir.join("macro-simd");
+    let store_dir = verify_dir.join("macro-simd-store");
+    let programs_dir = verify_dir.join("macro-simd-programs");
+    for dir in [&store_dir, &programs_dir] {
+        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+
+    let programs_file = prepare_programs_file(root, &store_dir, &programs_dir, "wasm32-wasip1")?;
+    let _ = writeln!(io::stdout(), "==> verifying a simd128 proc macro against native (corpus/macro-simd)");
+    run_checked(
+        Command::new(root.join("tools/macro-simd-verify.sh"))
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .arg(&programs_file)
+            .arg(&work),
+        "tools/macro-simd-verify.sh",
+    )
+}
+
+/// A library checked with `--emit=metadata`, then crates checked and built against it, through the pipeline and
+/// native rustc (`tools/metadata-library-verify.sh`): each must end the same way with the same diagnostics. Its store
+/// is its own, so `verify digest-identity` compares the corpus and the tree alone.
+fn verify_metadata_library(root: &Path) -> Result<(), String> {
+    build_host_tools(root)?;
+    let verify_dir = root.join("build/verify");
+    let work = verify_dir.join("metadata-library");
+    let store_dir = verify_dir.join("metadata-library-store");
+    let programs_dir = verify_dir.join("metadata-library-programs");
+    for dir in [&store_dir, &programs_dir] {
+        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+
+    let programs_file = prepare_programs_file(root, &store_dir, &programs_dir, "wasm32-wasip1")?;
+    let _ = writeln!(io::stdout(), "==> verifying crates against a checked library (corpus/metadata-library)");
+    run_checked(
+        Command::new(root.join("tools/metadata-library-verify.sh"))
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .arg(&programs_file)
+            .arg(&work),
+        "tools/metadata-library-verify.sh",
+    )
+}
+
+/// Compares every run this root's store recorded with the runs of the same inputs in `old`'s store, program by
+/// program (`tools/digest-identity.py`). Both roots must have run the same verify steps from an empty
+/// `build/store`; the old root is usually a checkout of the commit a change is measured against.
+fn verify_digest_identity(root: &Path, old: &Path) -> Result<(), String> {
+    let programs_files = |side: &Path| -> Result<Vec<PathBuf>, String> {
+        let verify_dir = side.join("build/verify");
+        let files: Vec<PathBuf> = ["wasm32-unknown-unknown", "wasm32-wasip1"]
+            .iter()
+            .map(|target| verify_dir.join(format!("programs-{target}.txt")))
+            .filter(|path| path.is_file())
+            .collect();
+        if files.is_empty() {
+            return Err(format!(
+                "{} holds no programs file (run `cargo xtask verify corpus` there)",
+                verify_dir.display()
+            ));
+        }
+        Ok(files)
+    };
+
+    let script = root.join("tools/digest-identity.py");
+    let mut command = Command::new("python3");
+    command.current_dir(root).arg(&script).arg("--old-store").arg(old.join("build/store"));
+    for file in programs_files(old)? {
+        command.arg("--old-programs").arg(file);
+    }
+    command.arg("--new-store").arg(root.join("build/store"));
+    for file in programs_files(root)? {
+        command.arg("--new-programs").arg(file);
+    }
+
+    let _ = writeln!(io::stdout(), "==> comparing every result digest against {}", old.display());
+    run_checked(&mut command, "tools/digest-identity.py")
+}
+
 fn verify_speed(root: &Path) -> Result<(), String> {
     build_host_tools(root)?;
     let tree_work = root.join("build/verify/tree");
@@ -161,80 +302,6 @@ fn verify_speed(root: &Path) -> Result<(), String> {
         Command::new("python3").current_dir(root).arg(&script).args(["--work"]).arg(&tree_work),
         "tools/tree-speed.py",
     )
-}
-
-fn verify_repro(root: &Path, include_analyse: bool) -> Result<(), String> {
-    let programs: &[&str] = if include_analyse {
-        &["emit", "link", "analyse"]
-    } else {
-        &["emit", "link"]
-    };
-
-    let mut baseline = Vec::new();
-    for name in programs {
-        let path = root.join("build/programs").join(format!("{name}.wasm"));
-        if !path.is_file() {
-            return Err(format!("missing {} (run `cargo xtask build {name}` first)", path.display()));
-        }
-        let bytes = fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        baseline.push((*name, Digest::of(&bytes)));
-    }
-
-    let second = root.join("build/verify/repro-checkout");
-    if second.exists() {
-        fs::remove_dir_all(&second).map_err(|error| format!("cannot clean {}: {error}", second.display()))?;
-    }
-    fs::create_dir_all(&second).map_err(|error| format!("cannot create {}: {error}", second.display()))?;
-
-    let _ = writeln!(io::stdout(), "==> exporting second clean checkout to {}", second.display());
-    let archive_out = Command::new("git")
-        .current_dir(root)
-        .args(["archive", "HEAD"])
-        .output()
-        .map_err(|error| format!("git archive HEAD failed: {error}"))?;
-    if !archive_out.status.success() {
-        return Err(format!("git archive HEAD exited with {}", archive_out.status));
-    }
-
-    let mut tar = Command::new("tar")
-        .args(["-x", "-C"])
-        .arg(&second)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("tar extract failed: {error}"))?;
-    if let Some(mut stdin) = tar.stdin.take() {
-        stdin.write_all(&archive_out.stdout).map_err(|error| format!("writing archive to tar failed: {error}"))?;
-    }
-    let tar_status = tar.wait().map_err(|error| format!("waiting for tar failed: {error}"))?;
-    if !tar_status.success() {
-        return Err(format!("tar extract exited with {tar_status}"));
-    }
-
-    let upstream_base = upstreams::upstream_root(root);
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for (name, expected) in baseline {
-        let _ = writeln!(io::stdout(), "==> rebuilding {name}.wasm from second checkout");
-        run_checked(
-            Command::new(&cargo)
-                .current_dir(&second)
-                .env("WASM_RUSTC_UPSTREAM", &upstream_base)
-                .args(["xtask", "build", name]),
-            &format!("second-checkout build {name}"),
-        )?;
-
-        let rebuilt_path = second.join("build/programs").join(format!("{name}.wasm"));
-        let rebuilt_bytes =
-            fs::read(&rebuilt_path).map_err(|error| format!("cannot read {}: {error}", rebuilt_path.display()))?;
-        let actual = Digest::of(&rebuilt_bytes);
-        let matches = actual == expected;
-        let _ = writeln!(io::stdout(), "repro program={name} matches={matches} expected={expected} actual={actual}");
-        if !matches {
-            return Err(format!("reproducibility failed for {name}.wasm: expected {expected}, got {actual}"));
-        }
-    }
-
-    let _ = fs::remove_dir_all(&second);
-    Ok(())
 }
 
 /// Admits built `.wasm` programs into `store_dir`, packs the target sysroot `LibrarySet`, and writes a programs file.
@@ -302,7 +369,7 @@ pub fn prepare_programs_file(
     Ok(programs_file)
 }
 
-fn build_host_tools(root: &Path) -> Result<(), String> {
+pub fn build_host_tools(root: &Path) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let _ = writeln!(io::stdout(), "==> building release host tools");
     run_checked(
@@ -324,7 +391,7 @@ fn build_host_tools(root: &Path) -> Result<(), String> {
     )
 }
 
-fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
+pub fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     let status = cmd.status().map_err(|error| format!("{label}: {error}"))?;
     if status.success() {
         Ok(())

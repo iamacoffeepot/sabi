@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>wasm-rustc — Pure Browser Rust Compiler</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <span class="brand-name">wasm-rustc</span>
+      <span class="pill" id="rustc-badge">rustc 1.100.1 • browser WASM</span>
+    </div>
+
+    <div class="toolbar">
+      <label class="select-group">
+        <span>Template</span>
+        <select id="preset-select"></select>
+      </label>
+      <label class="select-group">
+        <span>Opt</span>
+        <select id="opt-select">
+          <option value="0">-O0</option>
+          <option value="1">-O1</option>
+          <option value="2" selected>-O2</option>
+          <option value="3">-O3</option>
+          <option value="s">-Os</option>
+        </select>
+      </label>
+      <label class="select-group" title="Control -C strip passed to link.wasm (libwild)">
+        <span>Strip</span>
+        <select id="strip-select">
+          <option value="debuginfo" selected>debuginfo</option>
+          <option value="symbols">symbols</option>
+          <option value="none">none</option>
+        </select>
+      </label>
+      <button id="run-btn" class="btn btn-run" disabled>
+        <span class="btn-icon">▶</span>
+        <span id="run-btn-label">Loading…</span>
+        <kbd>⌘↵</kbd>
+      </button>
+      <button id="download-btn" class="btn btn-ghost" disabled title="Download compiled .wasm binary">
+        ↓ .wasm
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Files -->
+    <aside class="sidebar">
+      <div class="pane-header">
+        <span>FILES</span>
+        <button id="new-file-btn" class="icon-btn" title="New Rust file">+ New</button>
+      </div>
+      <ul id="file-list" class="file-list"></ul>
+
+      <div class="sidebar-footer">
+        <div class="meta-title">PIPELINE</div>
+        <div class="meta-row"><span>Frontend</span><code>analyse.wasm</code></div>
+        <div class="meta-row"><span>Codegen</span><code>emit.wasm</code></div>
+        <div class="meta-row"><span>Linker</span><code>link.wasm</code></div>
+        <div class="meta-row"><span>Runtime</span><code id="cache-badge">Waiting…</code></div>
+      </div>
+    </aside>
+
+    <!-- Center Pane: Code Editor -->
+    <section class="editor-pane">
+      <div class="pane-header">
+        <div class="editor-tab" id="active-file-tab">src/lib.rs</div>
+        <div class="stage-pill" id="stage-pill">Ready to load</div>
+      </div>
+      <div class="editor-shell">
+        <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
+        <div class="code-stack">
+          <pre id="code-highlight" class="code-highlight" aria-hidden="true"></pre>
+          <textarea
+            id="code-input"
+            class="code-input"
+            spellcheck="false"
+            autocomplete="off"
+            autocapitalize="off"
+          ></textarea>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Pane: Preview Canvas + Console / WASM Inspector + Waterfall -->
+    <section class="output-pane">
+      <div id="canvas-section" class="canvas-section hidden">
+        <div class="pane-header">
+          <span>PREVIEW CANVAS</span>
+          <div class="canvas-controls">
+            <span class="fps-chip" id="fps-chip">0 fps</span>
+            <span class="fps-chip" id="frame-chip">frame 0</span>
+            <button id="play-pause-btn" class="icon-btn">❚❚ Pause</button>
+            <button id="reset-frame-btn" class="icon-btn">↺ Reset</button>
+          </div>
+        </div>
+        <div class="canvas-stage">
+          <canvas id="preview-canvas" width="160" height="120"></canvas>
+          <div id="scrubber-row" class="scrubber-row hidden">
+            <span id="time-now" class="time-label">0:00</span>
+            <input id="frame-scrubber" type="range" min="0" max="100" value="0" />
+            <span id="time-total" class="time-label">3:39</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="console-section">
+        <div class="pane-header">
+          <div class="pane-tabs" role="tablist">
+            <button id="tab-console" class="pane-tab active" role="tab" aria-selected="true">
+              CONSOLE &amp; DIAGNOSTICS
+            </button>
+            <button id="tab-inspector" class="pane-tab" role="tab" aria-selected="false">
+              WASM INSPECTOR
+            </button>
+          </div>
+          <button id="clear-console-btn" class="icon-btn">Clear</button>
+        </div>
+        <div id="console-output" class="console-output"></div>
+        <div id="inspector-output" class="inspector-output hidden">
+          <div class="inspector-empty">Compile a crate to inspect its WebAssembly sections, imports, and exports.</div>
+        </div>
+      </div>
+
+      <div class="waterfall-bar" id="waterfall-bar">
+        <div class="waterfall-item">
+          <span class="wf-label">Analyse</span>
+          <strong id="wf-analyse">—</strong>
+        </div>
+        <div class="waterfall-item">
+          <span class="wf-label">Emit</span>
+          <strong id="wf-emit">—</strong>
+        </div>
+        <div class="waterfall-item">
+          <span class="wf-label">Link</span>
+          <strong id="wf-link">—</strong>
+        </div>
+        <div class="waterfall-item">
+          <span class="wf-label">Total</span>
+          <strong id="wf-total">—</strong>
+        </div>
+        <div class="waterfall-item">
+          <span class="wf-label">Output</span>
+          <strong id="wf-size">—</strong>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- First-load opt-in / progress overlay -->
+  <div id="boot-overlay" class="boot-overlay">
+    <div class="boot-card">
+      <div class="boot-header">
+        <div class="logo-dot"></div>
+        <h2><code>wasm-rustc</code> Browser Playground</h2>
+      </div>
+      <p class="boot-sub">
+        Real <code>rustc 1.100.1</code> + Cranelift + Wild linker running 100% client-side in WebAssembly—no server required.
+      </p>
+
+      <div id="boot-optin" class="boot-optin hidden">
+        <div class="boot-breakdown">
+          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code>26.9 MB gz</code></div>
+          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code>34.9 MB gz</code></div>
+          <div class="boot-stat"><span>Repeat visits</span><code>0 B (Cache API)</code></div>
+        </div>
+        <button id="boot-load-btn" class="btn btn-run boot-load-btn">
+          ▶ Load Compiler (~62 MB, cached locally)
+        </button>
+        <div class="boot-note">
+          Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+).
+        </div>
+      </div>
+
+      <div id="boot-progress-box">
+        <div id="boot-status" class="boot-status">Checking local cache…</div>
+        <div id="boot-bars" class="boot-bars"></div>
+      </div>
+      <div id="boot-error" class="boot-error hidden"></div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/analysis.rs:240-265"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:575-590",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:725-760",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole; output size only (OS-2, round 1 seat os-emit, its 0001). `stack_addr` was written as `local.get fp; i32.const K; i32.add` at its definition and, once GVN merged a slot's addresses, held in a local. The patch makes `stack_addr` rematerialisable like a constant (written at each use, never a local of its own), folds it into a load or store's memarg (`local.get fp` and `offset=K`, as LLVM writes it) when the address operand is a `stack_addr` of the address type and the sum of offsets is not negative, and writes no `i32.const 0; i32.add` for the slot at the frame pointer. The memarg's add does not wrap where CLIF's does, but the frame pointer plus an offset inside the frame lies below the old stack pointer, so the two agree on every access the frame can hold."
+filled_by = "patches/clif-to-wasm/0015-stack-addresses-in-the-memarg.patch"
+guarded_by = "every corpus case and the 17-crate tree (verify corpus, verify tree), and the corpus at opt-level=0, where every local lives in a slot"
+upstream_candidate = true

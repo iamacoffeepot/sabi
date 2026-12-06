@@ -1,0 +1,1060 @@
+abi/avr-sram#has_sram	build-pass	not-front-end	build-pass
+abi/avr-sram#no_sram	build-pass	not-front-end	build-pass
+abi/avr-sram#disable_sram	build-pass	not-front-end	build-pass
+abi/avr-sram#default_cpu	check-pass	needs-llvm	needs-llvm-components avr
+abi/bad-custom	check-fail	needs-another-target	needs-asm-support
+abi/c-zst#aarch64-darwin	check-fail	needs-llvm	needs-llvm-components aarch64
+abi/c-zst#x86_64-linux	check-fail	needs-llvm	needs-llvm-components x86
+abi/c-zst#powerpc-linux	check-fail	needs-llvm	needs-llvm-components powerpc
+abi/c-zst#s390x-linux	check-fail	needs-llvm	needs-llvm-components systemz
+abi/c-zst#sparc-none	check-fail	needs-llvm	needs-llvm-components sparc
+abi/c-zst#sparc-linux	check-fail	needs-llvm	needs-llvm-components sparc
+abi/c-zst#sparc64-linux	check-fail	needs-llvm	needs-llvm-components sparc
+abi/c-zst#x86_64-pc-windows-gnu	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-called#x64	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-called#x64_win	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-called#i686	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-called#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/cannot-be-called#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/cannot-be-called#avr	check-fail	needs-llvm	needs-llvm-components avr
+abi/cannot-be-called#msp430	check-fail	needs-llvm	needs-llvm-components msp430
+abi/cannot-be-called#amdgpu	check-fail	needs-llvm	needs-llvm-components amdgpu
+abi/cannot-be-called#nvptx	check-fail	needs-llvm	needs-llvm-components nvptx
+abi/cannot-be-coroutine#x64	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-coroutine#x64_win	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-coroutine#i686	check-fail	needs-llvm	needs-llvm-components x86
+abi/cannot-be-coroutine#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/cannot-be-coroutine#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/cannot-be-coroutine#avr	check-fail	needs-llvm	needs-llvm-components avr
+abi/cannot-be-coroutine#msp430	check-fail	needs-llvm	needs-llvm-components msp430
+abi/cannot-be-coroutine#amdgpu	check-fail	needs-llvm	needs-llvm-components amdgpu
+abi/cannot-be-coroutine#nvptx	check-fail	needs-llvm	needs-llvm-components nvptx
+abi/cannot-return#amdgpu	check-fail	needs-llvm	needs-llvm-components amdgpu
+abi/cannot-return#nvptx	check-fail	needs-llvm	needs-llvm-components nvptx
+abi/compatibility#i686	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#i686-reg-struct-return	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#i686-win	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#i686-win-gnu	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#x86-64	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#x86-64-win	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#x86-64-win-gnu	check-pass	needs-llvm	needs-llvm-components x86
+abi/compatibility#arm	check-pass	needs-llvm	needs-llvm-components arm
+abi/compatibility#thumb	check-pass	needs-llvm	needs-llvm-components arm
+abi/compatibility#aarch64	check-pass	needs-llvm	needs-llvm-components aarch64
+abi/compatibility#aarch64-win	check-pass	needs-llvm	needs-llvm-components aarch64
+abi/compatibility#s390x	check-pass	needs-llvm	needs-llvm-components systemz
+abi/compatibility#mips	check-pass	needs-llvm	needs-llvm-components mips
+abi/compatibility#mips64	check-pass	needs-llvm	needs-llvm-components mips
+abi/compatibility#sparc	check-pass	needs-llvm	needs-llvm-components sparc
+abi/compatibility#sparc64	check-pass	needs-llvm	needs-llvm-components sparc
+abi/compatibility#powerpc	check-pass	needs-llvm	needs-llvm-components powerpc
+abi/compatibility#powerpc64	check-pass	needs-llvm	needs-llvm-components powerpc
+abi/compatibility#aix	check-pass	needs-llvm	needs-llvm-components powerpc
+abi/compatibility#riscv	check-pass	needs-llvm	needs-llvm-components riscv
+abi/compatibility#loongarch32	check-pass	needs-llvm	needs-llvm-components loongarch
+abi/compatibility#loongarch64	check-pass	needs-llvm	needs-llvm-components loongarch
+abi/compatibility#wasm	check-pass	needs-llvm	needs-llvm-components webassembly
+abi/compatibility#wasip1	check-pass	needs-llvm	needs-llvm-components webassembly
+abi/compatibility#bpf	check-pass	needs-llvm	needs-llvm-components bpf
+abi/compatibility#m68k	check-pass	needs-llvm	needs-llvm-components m68k
+abi/compatibility#csky	check-pass	needs-llvm	needs-llvm-components csky
+abi/compatibility#nvptx64	check-pass	needs-llvm	needs-llvm-components nvptx
+abi/debug#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/debug#loongarch64	check-fail	needs-llvm	needs-llvm-components loongarch
+abi/fixed_x18#x64	check-fail	needs-llvm	needs-llvm-components x86
+abi/fixed_x18#i686	check-fail	needs-llvm	needs-llvm-components x86
+abi/fixed_x18#arm	check-fail	needs-llvm	needs-llvm-components arm
+abi/fixed_x18#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/fixed_x18#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/interrupt-invalid-signature#x64	check-fail	needs-llvm	needs-llvm-components x86
+abi/interrupt-invalid-signature#i686	check-fail	needs-llvm	needs-llvm-components x86
+abi/interrupt-invalid-signature#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/interrupt-invalid-signature#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/interrupt-invalid-signature#avr	check-fail	needs-llvm	needs-llvm-components avr
+abi/interrupt-invalid-signature#msp430	check-fail	needs-llvm	needs-llvm-components msp430
+abi/numbers-arithmetic/x86-64-sysv64-arg-ext#apple	check-fail	needs-another-target	only-x86_64
+abi/numbers-arithmetic/x86-64-sysv64-arg-ext#other	check-fail	needs-another-target	only-x86_64
+abi/riscv-discoverability-guidance#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/riscv-discoverability-guidance#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/shadow-call-stack-without-fixed-x18	check-fail	needs-llvm	needs-llvm-components aarch64
+abi/sparcv8plus#sparc	check-fail	needs-llvm	needs-llvm-components sparc
+abi/sparcv8plus#sparcv8plus	check-fail	needs-llvm	needs-llvm-components sparc
+abi/sparcv8plus#sparc_cpu_v9	check-fail	needs-llvm	needs-llvm-components sparc
+abi/sparcv8plus#sparc_feature_v8plus	check-fail	needs-llvm	needs-llvm-components sparc
+abi/sparcv8plus#sparc_cpu_v9_feature_v8plus	check-fail	needs-llvm	needs-llvm-components sparc
+abi/swift-abi-non-apple	check-fail	needs-llvm	needs-llvm-components x86
+abi/sysv64-zst	check-fail	needs-another-target	only-x86_64
+abi/unsupported-varargs-fnptr	check-fail	needs-another-target	only-x86_64
+abi/unsupported#x64	check-fail	needs-llvm	needs-llvm-components x86
+abi/unsupported#x64_win	check-fail	needs-llvm	needs-llvm-components x86
+abi/unsupported#i686	check-fail	needs-llvm	needs-llvm-components x86
+abi/unsupported#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+abi/unsupported#arm	check-fail	needs-llvm	needs-llvm-components arm
+abi/unsupported#riscv32	check-fail	needs-llvm	needs-llvm-components riscv
+abi/unsupported#riscv64	check-fail	needs-llvm	needs-llvm-components riscv
+abi/unsupported#wasm32	check-fail	needs-llvm	needs-llvm-components webassembly
+abi/unsupported#wasm64	check-fail	needs-llvm	needs-llvm-components webassembly
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-future	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-future-explicit-deny	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-future-deny-reset-by-mitigation	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-allow-then-deny	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-but-allow-control-flow-guard	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#control-flow-guard-future-allow-reset-by-mitigation	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-future-allow-reset-by-mitigation	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-1-error#stack-protector-future-deny-allow-reset-by-mitigation	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-2-errors#both	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-2-errors#enable-separately-disable-together	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-2-errors#enable-together-disable-separately	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-bad-cli	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/err-allow-partial-mitigations-current-edition#control-flow-2024-explicit-deny	check-fail	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/ok-allow-partial-mitigations-current-edition#control-flow-guard-2024-default	check-pass	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/ok-allow-partial-mitigations-current-edition#control-flow-guard-2024-deny-reset-by-mitigation	check-pass	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/ok-allow-partial-mitigations-current-edition#stack-protector-2024-deny-reset-by-mitigation	check-pass	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/ok-allow-partial-mitigations-current-edition#stack-protector-2024-allow-deny-reset-by-mitigation	check-pass	needs-another-target	ignore-wasm32-unknown-unknown
+allow-partial-mitigations/ok-allow-partial-mitigations-minicore#default	check-pass	flag-not-carried	edition future
+allow-partial-mitigations/ok-allow-partial-mitigations-minicore#deny	check-pass	flag-not-carried	edition future
+allow-partial-mitigations/ok-allow-partial-mitigations#stack-protector-explicit-allow	check-pass	flag-not-carried	edition future
+allow-partial-mitigations/ok-allow-partial-mitigations#stack-protector-and-control-flow-guard-explicit-allow	check-pass	flag-not-carried	edition future
+allow-partial-mitigations/ok-allow-partial-mitigations#stack-protector-deny-then-allow	check-pass	flag-not-carried	edition future
+annotate-snippet/missing-type	check-fail	flag-not-carried	--error-format
+annotate-snippet/multiple-files	check-fail	flag-not-carried	--error-format
+annotate-snippet/multispan	check-fail	flag-not-carried	--error-format
+argfile/commandline-argfile-badutf8-windows	check-fail	needs-another-target	only-windows
+argfile/commandline-argfile-badutf8	check-fail	names-a-host-path	@{{src-base}}/argfile/commandline-argfile-badutf8.args
+argfile/commandline-argfile-missing-windows	check-fail	needs-another-target	only-windows
+argfile/commandline-argfile-missing	check-fail	names-a-host-path	@{{src-base}}/argfile/commandline-argfile-missing.args
+argfile/commandline-argfile-multiple-windows	check-fail	needs-another-target	only-windows
+argfile/commandline-argfile-multiple	check-fail	names-a-host-path	@{{src-base}}/argfile/commandline-argfile-missing.args
+argument-suggestions/wrong-highlight-span-extra-arguments-147070	check-fail	needs-another-target	only-linux
+asm/aarch64/arm64ec-sve	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/bad-options	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/bad-reg	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/duplicate-options	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/interpolated-idents	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/parse-error	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/aarch64/type-check-2-2	check-fail	needs-another-target	only-aarch64
+asm/aarch64/type-check-2	check-fail	needs-another-target	only-aarch64
+asm/aarch64/type-check-3	check-fail	needs-another-target	only-aarch64
+asm/arm-high-dregs#baseline	check-fail	needs-another-target	only-arm
+asm/arm-high-dregs#target-cpu	check-pass	needs-another-target	only-arm
+asm/bad-template#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+asm/bad-template#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/binary_asm_labels	check-fail	needs-another-target	needs-asm-support
+asm/cfg-parse-error	check-fail	needs-another-target	needs-asm-support
+asm/conditionally-sized-ptr-fail	check-fail	needs-another-target	needs-asm-support
+asm/conditionally-sized-ptr	check-pass	needs-another-target	needs-asm-support
+asm/const-error	check-pass	needs-another-target	only-x86_64
+asm/const-resolve-error	check-fail	needs-another-target	needs-asm-support
+asm/generic_const_simd_vec_len	check-fail	needs-another-target	only-x86_64
+asm/global-asm-with-error	check-fail	needs-another-target	needs-asm-support
+asm/hexagon-register-pairs	check-fail	needs-llvm	needs-llvm-components hexagon
+asm/hexagon/bad-reg	check-fail	needs-llvm	needs-llvm-components hexagon
+asm/ice-bad-err-span-in-template-129503	check-fail	needs-another-target	needs-asm-support
+asm/inline-asm-with-lifetimes#good	build-pass	not-front-end	build-pass
+asm/inline-asm-with-lifetimes#bad	check-fail	needs-another-target	needs-asm-support
+asm/inline-syntax#x86_64	check-pass	needs-llvm	needs-llvm-components x86
+asm/inline-syntax#arm	build-fail	not-front-end	build-fail
+asm/invalid-const-operand	check-fail	needs-another-target	needs-asm-support
+asm/invalid-repr-simd-on-enum-148634	check-fail	needs-another-target	needs-asm-support
+asm/invalid-sym-operand	check-fail	needs-another-target	needs-asm-support
+asm/issue-113788	check-fail	needs-another-target	needs-asm-support
+asm/issue-72570	check-fail	needs-another-target	needs-asm-support
+asm/issue-85247#ropi	build-pass	not-front-end	build-pass
+asm/issue-85247#rwpi	check-fail	needs-llvm	needs-llvm-components arm
+asm/issue-87802	check-fail	needs-another-target	needs-asm-support
+asm/issue-89305	check-pass	needs-another-target	needs-asm-support
+asm/issue-97490	check-pass	needs-another-target	only-x86_64
+asm/issue-99071	check-fail	needs-llvm	needs-llvm-components arm
+asm/issue-99122-2	check-pass	needs-another-target	needs-asm-support
+asm/issue-99122	check-fail	needs-another-target	needs-asm-support
+asm/loongarch/bad-reg#loongarch32_ilp32d	check-fail	needs-llvm	needs-llvm-components loongarch
+asm/loongarch/bad-reg#loongarch32_ilp32s	check-fail	needs-llvm	needs-llvm-components loongarch
+asm/loongarch/bad-reg#loongarch64_lp64d	check-fail	needs-llvm	needs-llvm-components loongarch
+asm/loongarch/bad-reg#loongarch64_lp64s	check-fail	needs-llvm	needs-llvm-components loongarch
+asm/may_unwind_ffi_unwind	check-fail	needs-another-target	needs-asm-support
+asm/mips/bad-reg#mips32	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/bad-reg#mips64	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/bad-reg#mips32r6	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/bad-reg#mips64r6	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/reg-conflict#mips32	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/reg-conflict#mips64	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/reg-conflict#mips32r6	check-fail	needs-llvm	needs-llvm-components mips
+asm/mips/reg-conflict#mips64r6	check-fail	needs-llvm	needs-llvm-components mips
+asm/naked-asm-outside-naked-fn	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/ffi	check-pass	needs-another-target	needs-asm-support
+asm/naked-functions/inline	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/invalid-attr	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/invalid-repr-attr	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/naked-functions	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/testattrs	check-fail	needs-another-target	needs-asm-support
+asm/naked-functions/unused#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+asm/naked-functions/unused#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+asm/named-asm-labels	check-fail	needs-another-target	needs-asm-support
+asm/named_const_simd_vec_len#current	check-pass	needs-another-target	only-x86_64
+asm/named_const_simd_vec_len#next	check-pass	needs-another-target	only-x86_64
+asm/non-const	check-fail	needs-another-target	needs-asm-support
+asm/noreturn	check-pass	needs-another-target	needs-asm-support
+asm/normalizable-asm-ty#current	check-pass	needs-another-target	needs-asm-support
+asm/normalizable-asm-ty#next	check-pass	needs-another-target	needs-asm-support
+asm/parse-error	check-fail	needs-another-target	needs-asm-support
+asm/powerpc/bad-reg#powerpc	check-fail	needs-llvm	needs-llvm-components powerpc
+asm/powerpc/bad-reg#powerpc64	check-fail	needs-llvm	needs-llvm-components powerpc
+asm/powerpc/bad-reg#powerpc64le	check-fail	needs-llvm	needs-llvm-components powerpc
+asm/powerpc/bad-reg#aix64	check-fail	needs-llvm	needs-llvm-components powerpc
+asm/powerpc/bad-reg#powerpcspe	check-fail	needs-llvm	needs-llvm-components powerpc
+asm/reg-conflict	check-fail	needs-llvm	needs-llvm-components arm
+asm/riscv/bad-reg#riscv32i	check-fail	needs-llvm	needs-llvm-components riscv
+asm/riscv/bad-reg#riscv32imafc	check-fail	needs-llvm	needs-llvm-components riscv
+asm/riscv/bad-reg#riscv32gc	check-fail	needs-llvm	needs-llvm-components riscv
+asm/riscv/bad-reg#riscv32e	check-fail	needs-llvm	needs-llvm-components riscv
+asm/riscv/bad-reg#riscv64imac	check-fail	needs-llvm	needs-llvm-components riscv
+asm/riscv/bad-reg#riscv64gc	check-fail	needs-llvm	needs-llvm-components riscv
+asm/s390x/bad-reg#s390x	check-fail	needs-llvm	needs-llvm-components systemz
+asm/s390x/bad-reg#s390x_vector	check-fail	needs-llvm	needs-llvm-components systemz
+asm/sparc/bad-reg#sparc	check-fail	needs-llvm	needs-llvm-components sparc
+asm/sparc/bad-reg#sparcv8plus	check-fail	needs-llvm	needs-llvm-components sparc
+asm/sparc/bad-reg#sparc64	check-fail	needs-llvm	needs-llvm-components sparc
+asm/sparc/reg-conflict#sparc	check-fail	needs-llvm	needs-llvm-components sparc
+asm/sparc/reg-conflict#sparcv8plus	check-fail	needs-llvm	needs-llvm-components sparc
+asm/sparc/reg-conflict#sparc64	check-fail	needs-llvm	needs-llvm-components sparc
+asm/tainting-on-error	check-fail	needs-another-target	needs-asm-support
+asm/type-check-1	check-fail	needs-another-target	needs-asm-support
+asm/type-check-4	check-fail	needs-another-target	needs-asm-support
+asm/unpretty-expanded	check-pass	needs-another-target	needs-asm-support
+asm/unsupported-option	check-fail	needs-another-target	needs-asm-support
+asm/x86-explicit-register-alias-diagnostic#x86	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86-explicit-register-alias-diagnostic#x86_64	check-pass	needs-llvm	needs-llvm-components x86
+asm/x86_64/bad-clobber-abi	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/bad-options	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/bad-reg#stable	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/bad-reg#experimental_reg	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/duplicate-options	check-fail	needs-another-target	only-x86_64
+asm/x86_64/goto-block-safe	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/interpolated-idents	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/issue-82869	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/target-feature-attr	check-fail	needs-llvm	needs-llvm-components x86
+asm/x86_64/type-check-2	check-fail	needs-another-target	only-x86_64
+asm/x86_64/type-check-3	check-fail	needs-another-target	only-x86_64
+asm/x86_64/type-check-5	check-fail	needs-another-target	only-x86_64
+asm/x86_64/x86_64_parse_error	check-fail	needs-llvm	needs-llvm-components x86
+associated-inherent-types/issue-109768	check-fail	needs-incremental-state	incremental
+associated-type-bounds/return-type-notation/nested-rtn-error-recovery-issue-133613	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+associated-type-bounds/return-type-notation/path-ambiguous-late-bound-vars	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+associated-type-bounds/trait-alias-bound-vars	check-pass	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+associated-type-bounds/traits-assoc-type-macros	check-pass	needs-incremental-state	incremental
+associated-types/issue-67684#build	build-pass	not-front-end	build-pass
+associated-types/long-type-E0308#short	check-fail	flag-not-carried	--diagnostic-width
+associated-types/long-type-E0308#shortest	check-fail	flag-not-carried	--diagnostic-width
+associated-types/long-type-E0308#short-color	check-fail	needs-another-target	only-linux
+associated-types/long-type-E0308#shortest-color	check-fail	needs-another-target	only-linux
+associated-types/nested-assoc-type-projection-ice-109864	check-fail	needs-incremental-state	incremental
+associated-types/projection-dyn-associated-type	check-fail	needs-incremental-state	incremental
+assumptions_on_binders/nested-gat-outlives-issue-161067	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+async-await/async-closures/fn-exception-target-features	check-fail	needs-another-target	only-x86_64
+async-await/coroutine-not-future	check-fail	flag-not-carried	--diagnostic-width
+async-await/drop-tracking-unresolved-typeck-results#assumptions	check-pass	needs-incremental-state	incremental
+async-await/drop-tracking-unresolved-typeck-results#no_assumptions	check-fail	needs-incremental-state	incremental
+async-await/in-trait/hir-hash	check-pass	needs-incremental-state	incremental
+async-await/issue-72442	check-fail	needs-incremental-state	incremental
+async-await/issues/issue-64964	check-pass	needs-incremental-state	incremental
+attributes/ambiguous_derive_helpers	check-fail	needs-another-target	force-host
+attributes/crate-name-empty	check-fail	flag-not-carried	wasm-rustc-pipe: --crate-name and --target are required
+attributes/duplicated-attributes	check-pass	flag-not-carried	--test
+attributes/export/crate-type	check-fail	needs-another-target	crate_type sdylib
+attributes/export/lang-item	check-fail	needs-another-target	crate_type sdylib
+attributes/extented-attribute-macro-error	check-fail	reads-outside-its-directory	../: ../not_existing_file.md is not a file under the tree
+attributes/instruction-set	check-fail	needs-llvm	needs-llvm-components arm
+attributes/invalid-crate-type	check-fail	needs-another-target	crate_type foo
+attributes/invalid-instruction-set-target	check-fail	needs-another-target	only-x86_64-unknown-linux-gnu
+attributes/method-attributes	check-pass	directive-not-evaluated	pp-exact
+attributes/variant-attributes	check-pass	directive-not-evaluated	pp-exact
+autodiff/autodiff_illegal	check-fail	needs-llvm	needs-enzyme
+autodiff/flag_nott	check-pass	needs-llvm	needs-enzyme
+autodiff/macro_hygiene	check-pass	needs-llvm	needs-enzyme
+bootstrap/rustc_bootstrap#default_nightly	check-pass	needs-an-environment	unset-rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#cheat	check-pass	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#cheat_single_crate	check-pass	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#cheat_multi_crate	check-pass	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#force_stable	check-fail	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#invalid_zero	check-pass	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+bootstrap/rustc_bootstrap#invalid_junk	check-pass	needs-an-environment	rustc-env RUSTC_BOOTSTRAP
+borrowck/move-error-snippets-ext	check-fail	not-a-test	ignore-auxiliary
+borrowck/move-error-snippets	check-fail	flag-not-carried	--test
+borrowck/super-let-lifetime-and-drop#runtime	run-pass	not-front-end	run-pass
+c-variadic/naked-invalid	check-fail	needs-llvm	needs-llvm-components x86
+c-variadic/pass-by-value-abi#x86_64	check-fail	needs-another-target	only-x86_64
+c-variadic/pass-by-value-abi#aarch64	check-fail	needs-another-target	only-aarch64
+c-variadic/pass-by-value-abi#win	check-fail	needs-another-target	only-windows
+c-variadic/unsupported-abi	check-fail	needs-llvm	needs-llvm-components x86
+c-variadic/variadic-ffi-1	check-fail	needs-llvm	needs-llvm-components x86
+cfg/cfg_target_object_format#linux_gnu	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#linux_musl	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#linux_ohos	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#linux_powerpc	check-pass	needs-llvm	needs-llvm-components powerpc
+cfg/cfg_target_object_format#darwin	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#ios	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#win_msvc	check-pass	needs-llvm	needs-llvm-components aarch64
+cfg/cfg_target_object_format#win_gnu	check-pass	needs-llvm	needs-llvm-components x86
+cfg/cfg_target_object_format#wasm32	check-pass	needs-llvm	needs-llvm-components webassembly
+cfg/cfg_target_object_format#wasm64	check-pass	needs-llvm	needs-llvm-components webassembly
+cfg/cfg_target_object_format#aix	check-pass	needs-llvm	needs-llvm-components powerpc
+cfg/cfg_target_object_format#hermit	check-pass	needs-llvm	needs-llvm-components x86
+cfg/cfg_target_object_format#sgx	check-pass	needs-llvm	needs-llvm-components x86
+cfg/cfg_target_object_format#uefi	check-pass	needs-llvm	needs-llvm-components x86
+cfg/cfg_target_object_format#bpfeb	check-pass	needs-llvm	needs-llvm-components bpf
+cfg/cfg_target_object_format#bpfel	check-pass	needs-llvm	needs-llvm-components bpf
+cfg/cfg_target_object_format#avr	check-pass	needs-llvm	needs-llvm-components avr
+cfg/cfg_target_object_format#msp430	check-pass	needs-llvm	needs-llvm-components msp430
+cfg/cfg_target_object_format#thumb	check-pass	needs-llvm	needs-llvm-components arm
+cfg/crt-static-with-target-features-works	check-fail	needs-llvm	needs-llvm-components x86
+check-cfg/values-target-json	check-pass	needs-llvm	needs-llvm-components x86
+closures/2229_closure_analysis/migrations/mir_calls_to_shims	check-fail	needs-unwinding	needs-unwind
+closures/closure-clone-requires-captured-clone	check-fail	flag-not-carried	--diagnostic-width
+cmse-nonsecure/cmse-nonsecure-call/generics	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-call/infer	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-call/params-via-stack	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-call/return-via-stack	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-call/undeclared-lifetime	check-fail	needs-incremental-state	incremental
+cmse-nonsecure/cmse-nonsecure-call/wrong-abi-location-1	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-call/wrong-abi-location-2	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/c-variadic	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/generics	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/infer	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/params-via-stack	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/return-via-stack	check-fail	needs-llvm	needs-llvm-components arm
+cmse-nonsecure/cmse-nonsecure-entry/trustzone-only#x86	check-fail	needs-llvm	needs-llvm-components x86
+cmse-nonsecure/cmse-nonsecure-entry/trustzone-only#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+cmse-nonsecure/cmse-nonsecure-entry/trustzone-only#thumb7	check-fail	needs-llvm	needs-llvm-components arm
+codegen/custom-target-invalid-llvm-target	check-fail	names-a-host-path	--target={{src-base}}/codegen/custom-target-invalid-llvm-target.json
+codegen/duplicated-path-in-error#musl	check-fail	needs-another-target	only-linux
+codegen/duplicated-path-in-error#gnu	check-fail	needs-another-target	only-linux
+codegen/target-cpus	check-pass	needs-llvm	needs-llvm-components webassembly
+codemap_tests/huge_multispan_highlight#ascii	check-fail	flag-not-carried	--color
+codemap_tests/huge_multispan_highlight#unicode	check-fail	flag-not-carried	--color
+codemap_tests/two_files_data	check-fail	not-a-test	ignore-auxiliary
+coercion/lub_coercion_handles_safety	check-pass	needs-another-target	only-x86_64
+compile-flags/invalid/branch-protection-missing-pac-ret#BADFLAGS	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/branch-protection-missing-pac-ret#BADFLAGSPC	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/branch-protection-missing-pac-ret#BADTARGET	check-fail	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/codegen-option-without-group	check-fail	flag-not-carried	--llvm-args
+compile-flags/invalid/crate-type-flag#dylib	check-pass	needs-another-target	needs-crate-type dylib
+compile-flags/invalid/crate-type-flag#proc_dash_macro	check-pass	needs-another-target	needs-crate-type proc-macro
+compile-flags/invalid/debug-option-without-group	check-fail	flag-not-carried	--unpretty
+compile-flags/invalid/emit-output-types-without-args	check-fail	flag-not-carried	--emit without a value
+compile-flags/invalid/function-return/requires-x86-or-x86_64#x86	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/function-return/requires-x86-or-x86_64#x86_64	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/function-return/requires-x86-or-x86_64#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/function-return/thunk-extern-requires-non-large-code-model#small	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/function-return/thunk-extern-requires-non-large-code-model#kernel	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/function-return/thunk-extern-requires-non-large-code-model#medium	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/function-return/thunk-extern-requires-non-large-code-model#large	check-fail	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/indirect-branch-cs-prefix/requires-x86-or-x86_64#x86	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/indirect-branch-cs-prefix/requires-x86-or-x86_64#x86_64	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/indirect-branch-cs-prefix/requires-x86-or-x86_64#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/pgo-sample-use-and-generate-conflicting-flags	check-fail	names-a-host-path	-C profile-sample-use
+compile-flags/invalid/pgo-sample-use-and-instrument-use-conflicting-flags	check-fail	names-a-host-path	-C profile-sample-use
+compile-flags/invalid/print-without-arg	check-fail	flag-not-carried	--print without a value
+compile-flags/invalid/reg-struct-return/requires-x86#x86	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/reg-struct-return/requires-x86#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/reg-struct-return/requires-x86#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/regparm/regparm-valid-values#regparm0	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/regparm-valid-values#regparm1	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/regparm-valid-values#regparm2	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/regparm-valid-values#regparm3	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/regparm-valid-values#regparm4	check-fail	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/requires-x86#x86	check-pass	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/requires-x86#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+compile-flags/invalid/regparm/requires-x86#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+compile-flags/invalid/remap-path-scope#foo	check-fail	flag-not-carried	--remap-path-scope
+compile-flags/invalid/remap-path-scope#underscore	check-fail	flag-not-carried	--remap-path-scope
+compile-flags/jobs/jobs-fail-conflict#a	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-conflict#b	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-conflict#c	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-conflict#d	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-conflict#e	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-conflict#f	check-fail	flag-not-carried	--jobs-frontend
+compile-flags/jobs/jobs-fail-conflict#g	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-gate#a	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-gate#b	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-gate#c	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-gate#d	check-fail	flag-not-carried	--jobs-frontend
+compile-flags/jobs/jobs-fail-gate#e	check-fail	flag-not-carried	--jobs-backend
+compile-flags/jobs/jobs-fail-gate#f	check-fail	flag-not-carried	--jobs-linker
+compile-flags/jobs/jobs-fail-range#a	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-range#b	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-range#c	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-range#d	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-fail-range#e	check-fail	flag-not-carried	--jobs-frontend
+compile-flags/jobs/jobs-fail-range#f	check-fail	flag-not-carried	--jobs-backend
+compile-flags/jobs/jobs-fail-range#g	check-fail	flag-not-carried	--jobs-linker
+compile-flags/jobs/jobs-fail-range#i	check-fail	flag-not-carried	-j
+compile-flags/jobs/jobs-fail-range#j	check-fail	flag-not-carried	--jobs
+compile-flags/jobs/jobs-pass#a	check-pass	flag-not-carried	-j
+compile-flags/jobs/jobs-pass#b	check-pass	flag-not-carried	-j
+compile-flags/jobs/jobs-pass#c	check-pass	flag-not-carried	-j
+compile-flags/jobs/jobs-pass#d	check-pass	flag-not-carried	--jobs
+compile-flags/jobs/jobs-pass#e	check-pass	flag-not-carried	--jobs
+compile-flags/version-info-flags#verbose-version	check-pass	flag-not-carried	-vV
+compiletest-self-test/compile-flags-incremental#bad	check-pass	not-a-test	should-fail
+compiletest-self-test/compile-flags-incremental#bad-space	check-pass	not-a-test	should-fail
+compiletest-self-test/compile-flags-last	check-fail	flag-not-carried	--cap-lints without a value
+compiletest-self-test/line-annotation-mismatches	check-fail	not-a-test	should-fail
+compiletest-self-test/meta-expected-error-wrong-rev#a	check-fail	not-a-test	should-fail
+compiletest-self-test/minicore-smoke-test	check-pass	needs-llvm	needs-llvm-components x86
+compiletest-self-test/ui-test-missing-annotations-detection	check-fail	not-a-test	should-fail
+compiletest-self-test/ui-testing-optout	check-fail	flag-not-carried	--diagnostic-width
+conditional-compilation/module_with_cfg	check-fail	not-a-test	ignore-auxiliary
+const-generics/bad-subst-const-kind	check-fail	needs-incremental-state	incremental
+const-generics/generic_const_exprs/cannot-convert-erased-region-vid-ice-125564	check-fail	needs-incremental-state	incremental
+const-generics/invalid-rustc_legacy_const_generics-issue-123077	check-fail	needs-another-target	only-x86_64
+const-generics/issues/issue-74950#full	build-pass	not-front-end	build-pass
+const-generics/mgca/cyclic-type-const-151251	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+const-generics/mgca/type-const-assoc-const-without-body	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+const-generics/mgca/type-const-inherent-assoc-const-without-body	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+const-generics/mgca/type_const-mismatched-type-incremental	check-fail	needs-incremental-state	incremental
+const-generics/mistyped_const_in_pat	check-fail	needs-another-target	only-x86_64
+const-generics/type-dependent/issue-71348#full	run-pass	not-front-end	run-pass
+consts/const-eval/const-pointer-values-in-various-types	check-fail	needs-another-target	only-x86_64
+consts/const-eval/const_fn_target_feature	check-pass	needs-another-target	only-x86_64
+consts/const-eval/union-ice	check-fail	needs-another-target	only-x86_64
+consts/inline_asm	check-fail	needs-another-target	needs-asm-support
+consts/issue-66342	check-pass	needs-another-target	only-x86_64
+consts/issue-66397	check-pass	needs-another-target	only-x86_64
+consts/issue-79690	check-fail	needs-another-target	ignore-32bit
+consts/large_const_alloc	check-fail	needs-another-target	only-64bit
+consts/miri_unleashed/inline_asm	check-fail	needs-another-target	only-x86_64
+consts/missing_span_in_backtrace	check-fail	flag-not-carried	--diagnostic-width
+consts/promoted_running_out_of_memory_issue-130687	check-fail	needs-another-target	only-64bit
+consts/promoted_size_overflow	check-fail	needs-another-target	only-64bit
+coroutine/clone-impl-async	check-fail	flag-not-carried	--diagnostic-width
+coroutine/clone-impl-static	check-fail	flag-not-carried	--diagnostic-width
+coroutine/clone-impl	check-fail	flag-not-carried	--diagnostic-width
+coroutine/gen_block_is_coro	check-fail	flag-not-carried	--diagnostic-width
+coroutine/issue-105084	check-fail	flag-not-carried	--diagnostic-width
+coroutine/static-not-unpin#current	check-fail	flag-not-carried	--diagnostic-width
+coroutine/static-not-unpin#next	check-fail	flag-not-carried	--diagnostic-width
+coroutine/unresolved-ct-var	check-fail	needs-incremental-state	incremental
+coverage-attr/bad-attr-ice#feat	check-fail	needs-llvm	needs-profiler-runtime
+coverage-attr/bad-attr-ice#nofeat	check-fail	needs-llvm	needs-profiler-runtime
+crate-loading/cross-compiled-proc-macro	check-pass	flag-not-carried	wasm-rustc-pipe: --extern reproduction: the crate `reproduction` is already given as `proc_macro`
+crate-loading/invalid-rlib	check-fail	flag-not-carried	--extern
+crate-loading/missing-std-tier-3	check-fail	needs-llvm	needs-llvm-components m68k
+crate-loading/missing-std	check-fail	needs-llvm	needs-llvm-components x86
+crate-loading/missing-target-error	check-fail	needs-llvm	needs-llvm-components arm
+crate-loading/missing-target-no-std-error	check-fail	needs-llvm	needs-llvm-components arm
+crate-loading/no-implicit-sysroot-deps	check-fail	needs-llvm	needs-llvm-components x86
+custom_test_frameworks/mismatch	check-fail	flag-not-carried	--test
+custom_test_frameworks/test-case-on-use-item-129765	check-pass	flag-not-carried	--test
+darwin-objc/darwin-objc-bad-arg	check-fail	needs-another-target	only-apple
+darwin-objc/darwin-objc-bad-const	check-fail	needs-another-target	only-apple
+darwin-objc/darwin-objc-bad-ref	check-fail	needs-another-target	only-apple
+debuginfo/dwarf-versions#zero	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#one	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#two	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#three	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#four	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#five	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/dwarf-versions#six	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#aarch64_gl	check-pass	needs-llvm	needs-llvm-components aarch64
+debuginfo/windows_gnu_split_debuginfo_off#i686_g	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#i686_gl	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#i686_uwp_g	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#x86_64_g	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#x86_64_gl	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_off#x86_64_uwp_g	check-pass	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#aarch64_gl	check-fail	needs-llvm	needs-llvm-components aarch64
+debuginfo/windows_gnu_split_debuginfo_packed#i686_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#i686_gl	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#i686_uwp_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#x86_64_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#x86_64_gl	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_packed#x86_64_uwp_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#aarch64_gl	check-fail	needs-llvm	needs-llvm-components aarch64
+debuginfo/windows_gnu_split_debuginfo_unpacked#i686_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#i686_gl	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#i686_uwp_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#x86_64_g	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#x86_64_gl	check-fail	needs-llvm	needs-llvm-components x86
+debuginfo/windows_gnu_split_debuginfo_unpacked#x86_64_uwp_g	check-fail	needs-llvm	needs-llvm-components x86
+delegation/reuse-trait-path-with-empty-generics	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+dep-graph/dep-graph-assoc-type-codegen	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-caller-callee	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-dump	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-struct-signature	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-trait-impl-two-traits-same-method	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-trait-impl-two-traits	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-trait-impl	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-type-alias	check-fail	needs-incremental-state	incremental
+dep-graph/dep-graph-variance-alias	check-fail	needs-incremental-state	incremental
+diagnostic-flags/colored-session-opt-error	check-pass	flag-not-carried	--error-format
+diagnostic-flags/error-format-short	check-fail	flag-not-carried	--error-format
+diagnostic-flags/terminal_urls	check-fail	flag-not-carried	--error-format
+diagnostic-width/E0271#ascii	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/E0271#unicode	check-fail	flag-not-carried	--error-format
+diagnostic-width/binop	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/command-line-error-format-human	check-fail	flag-not-carried	--error-format
+diagnostic-width/elided-span-with-hard-tabs	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/flag-human#ascii	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/flag-human#unicode	check-fail	flag-not-carried	--error-format
+diagnostic-width/flag-json	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-E0308#ascii	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-E0308#unicode	check-fail	flag-not-carried	--json
+diagnostic-width/long-E0529	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-E0609	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-E0614	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-E0618	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-e0277	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-span#shortest	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-span#short	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-span#long	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/long-span#longest	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-1-width-unicode-multiline-label#ascii	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-1-width-unicode-multiline-label#unicode	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-copy-type-moved	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-whitespace-trimming-2#ascii	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-whitespace-trimming-2#unicode	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-whitespace-trimming-unicode	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/non-whitespace-trimming	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/secondary-label-with-long-type	check-fail	flag-not-carried	--diagnostic-width
+diagnostic-width/tabs-trimming	check-fail	flag-not-carried	--diagnostic-width
+diagnostic_namespace/on_unmatched_args/disabled-feature-issue-159886	check-pass	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+directory_ownership/macro_expanded_mod_helper/foo/bar	check-fail	not-a-test	ignore-auxiliary
+directory_ownership/macro_expanded_mod_helper/foo/mod	check-fail	not-a-test	ignore-auxiliary
+duplicate/multiple-types-with-same-name-and-derive-default-133965	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+eii/duplicate/duplicate1#dylib	check-fail	needs-another-target	needs-crate-type dylib
+eii/duplicate/dylib_default_duplicate	check-fail	needs-another-target	needs-crate-type dylib
+eii/dylib_needs_impl	check-fail	needs-another-target	needs-crate-type dylib
+eii/implementation-attribute-allowlist-issue-159015	check-fail	needs-another-target	needs-asm-support
+eii/static/default_apple	check-fail	needs-another-target	only-apple
+enum-discriminant/invalid-niche-discriminant#normal	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+enum-discriminant/invalid-niche-discriminant#with_delayed	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+enum-discriminant/repr-c-big-discriminant1#ptr32	check-fail	needs-llvm	needs-llvm-components x86
+enum-discriminant/repr-c-big-discriminant1#ptr64	check-fail	needs-llvm	needs-llvm-components x86
+enum-discriminant/repr-c-big-discriminant2#ptr32	check-fail	needs-llvm	needs-llvm-components x86
+enum-discriminant/repr-c-big-discriminant2#ptr64	check-fail	needs-llvm	needs-llvm-components x86
+error-emitter/E0308-clarification	check-fail	needs-another-target	only-linux
+error-emitter/close_window#unicode	check-fail	flag-not-carried	--error-format
+error-emitter/highlighting	check-fail	flag-not-carried	--error-format
+error-emitter/multiline-multipart-suggestion	check-fail	flag-not-carried	--error-format
+error-emitter/multiline-removal-suggestion	check-fail	needs-another-target	only-linux
+error-emitter/trimmed_multiline_suggestion	check-fail	flag-not-carried	--diagnostic-width
+error-emitter/unicode-output	check-fail	needs-another-target	only-linux
+errors/emitter-overflow-bad-whitespace	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+errors/issue-104621-extern-bad-file	check-fail	needs-another-target	only-linux
+errors/issue-104621-extern-not-file	check-fail	flag-not-carried	--extern
+errors/remap-path-prefix-diagnostics#with-diag-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#with-macro-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#with-debuginfo-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#with-doc-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#only-diag-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#only-macro-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#only-debuginfo-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#only-doc-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-diagnostics#not-diag-in-deps	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix-reverse#local-self	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}/errors/auxiliary=remapped-aux
+errors/remap-path-prefix-reverse#remapped-self	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}/errors/auxiliary=remapped-aux
+errors/remap-path-prefix-sysroot#with-remap	check-fail	names-a-host-path	--remap-path-prefix={{rust-src-base}}=remapped
+errors/remap-path-prefix#normal	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix#with-diagnostic-scope	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/remap-path-prefix#without-diagnostic-scope	check-fail	names-a-host-path	--remap-path-prefix={{src-base}}=remapped
+errors/unknown-target-suggestion	check-fail	needs-another-target	--target x86_64-linux-gnu
+errors/wrong-target-spec	check-fail	needs-llvm	needs-llvm-components x86
+explain/ensure-color-always-works	check-pass	flag-not-carried	--color
+explain/explanation-code-rendering-edge-case-regression	check-pass	flag-not-carried	--color
+explicit-tail-calls/ctfe-id-unlimited#become_	run-pass	not-front-end	run-pass
+explicit-tail-calls/no-unsized-arguments#x86	check-fail	needs-llvm	min-llvm-version 22
+explicit-tail-calls/no-unsized-arguments#x86_64	check-fail	needs-llvm	min-llvm-version 22
+explicit-tail-calls/no-unsized-arguments#aarch64	check-fail	needs-llvm	min-llvm-version 22
+explicit-tail-calls/unsupported-abi/cmse-nonsecure-call	check-fail	needs-llvm	needs-llvm-components arm
+explicit-tail-calls/unsupported-abi/cmse-nonsecure-entry	check-fail	needs-llvm	needs-llvm-components arm
+extern-flag/empty-extern-arg	check-fail	needs-unwinding	needs-unwind since
+extern-flag/force-extern	check-pass	needs-another-target	ignore-cross-compile
+extern-flag/invalid-crate-name-dashed	check-fail	flag-not-carried	--extern
+extern-flag/invalid-crate-name-non-ascii	check-fail	flag-not-carried	--extern
+extern-flag/invalid-crate-name	check-fail	flag-not-carried	--extern ?#1%$
+extern-flag/no-force-extern	check-fail	needs-another-target	ignore-cross-compile
+extern-flag/noprelude-and-prelude	check-pass	flag-not-carried	wasm-rustc-pipe: --extern somedep: the crate `somedep` is already given as `noprelude:somedep`
+extern-flag/public-and-private	check-fail	flag-not-carried	wasm-rustc-pipe: --extern somedep: the crate `somedep` is already given as `priv:somedep`
+extern-flag/redundant-force-extern	check-pass	needs-another-target	ignore-cross-compile
+extern/extern-only-quotes-issue-147365	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+feature-gates/feature-gate-abi-avr-interrupt	check-fail	needs-llvm	needs-llvm-components avr
+feature-gates/feature-gate-abi-msp430-interrupt	check-fail	needs-llvm	needs-llvm-components msp430
+feature-gates/feature-gate-abi-riscv-interrupt	check-fail	needs-llvm	needs-llvm-components riscv
+feature-gates/feature-gate-abi-x86-interrupt	check-fail	needs-llvm	needs-llvm-components x86
+feature-gates/feature-gate-abi_gpu_kernel#AMDGPU	check-fail	needs-llvm	needs-llvm-components amdgpu
+feature-gates/feature-gate-abi_gpu_kernel#NVPTX	check-fail	needs-llvm	needs-llvm-components nvptx
+feature-gates/feature-gate-abi_ptx	check-fail	needs-llvm	needs-llvm-components nvptx
+feature-gates/feature-gate-abi_swift	check-fail	needs-llvm	needs-llvm-components aarch64
+feature-gates/feature-gate-apx-target-feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-asm_const_ptr	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-asm_experimental_arch	check-fail	needs-llvm	needs-llvm-components mips
+feature-gates/feature-gate-asm_experimental_reg#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+feature-gates/feature-gate-asm_experimental_reg#loongarch	check-fail	needs-llvm	needs-llvm-components loongarch
+feature-gates/feature-gate-asm_goto_with_outputs	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-asm_unwind	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-autodiff-use#stable	check-fail	needs-another-target	only-stable
+feature-gates/feature-gate-autodiff#has_support	check-fail	needs-llvm	needs-enzyme
+feature-gates/feature-gate-avx10_target_feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-c_variadic_experimental_arch#riscv32e	check-fail	needs-llvm	needs-llvm-components riscv
+feature-gates/feature-gate-c_variadic_experimental_arch#sparc	check-fail	needs-llvm	needs-llvm-components sparc
+feature-gates/feature-gate-c_variadic_experimental_arch#avr	check-fail	needs-llvm	needs-llvm-components avr
+feature-gates/feature-gate-c_variadic_experimental_arch#m68k	check-fail	needs-llvm	needs-llvm-components m68k
+feature-gates/feature-gate-c_variadic_experimental_arch#msp430	check-fail	needs-llvm	needs-llvm-components msp430
+feature-gates/feature-gate-clflushopt_target_feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-effective-target-features#default	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-effective-target-features#feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-explicit-extern-abis#future	check-pass	flag-not-carried	edition future
+feature-gates/feature-gate-explicit-extern-abis#future_feature	check-fail	flag-not-carried	edition future
+feature-gates/feature-gate-fma4_target_feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-movrs_target_feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-naked_functions_rustic_abi	check-fail	needs-another-target	needs-asm-support
+feature-gates/feature-gate-naked_functions_target_feature	check-fail	needs-another-target	needs-asm-support
+feature-gates/feature-gate-raw-dylib-elf	check-fail	needs-another-target	only-elf
+feature-gates/feature-gate-vectorcall	check-fail	needs-llvm	needs-llvm-components x86
+feature-gates/feature-gate-x86_amx_intrinsics	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-xop_target_feature	check-fail	needs-another-target	only-x86_64
+feature-gates/feature-gate-xtensa-target-feature	check-fail	needs-llvm	needs-llvm-components xtensa
+feature-gates/remap-path-scope-documentation	check-fail	flag-not-carried	--remap-path-scope
+fmt/no-inline-literals-out-of-range	check-fail	needs-another-target	only-64bit
+impl-trait/diagnostics/highlight-difference-between-expected-trait-and-found-trait	check-fail	needs-another-target	only-linux
+impl-trait/issues/issue-55872-3	check-fail	flag-not-carried	--diagnostic-width
+impl-trait/malformed-tait-impl-with-const-param#incr	check-fail	needs-incremental-state	incremental
+impl-trait/method/resume-without-personality-issue-159980	check-pass	needs-unwinding	needs-unwind
+imports/extern-prelude-extern-crate-fail	check-fail	flag-not-carried	--extern non_existent
+imports/issue-114682-5	check-fail	flag-not-carried	--extern
+imports/issue-28134	check-fail	flag-not-carried	--test
+imports/resolve-other-libc	check-fail	flag-not-carried	--extern
+imports/unused-imports-in-test-mode	check-fail	flag-not-carried	--test
+include-macros/parent_dir	check-fail	reads-outside-its-directory	../: ../../data.bin is not a file under the tree
+inference/issue-72616	check-fail	needs-another-target	ignore-wasm32
+instrument-xray/flags-always-never-1	check-fail	needs-llvm	needs-xray
+instrument-xray/flags-always-never-2	check-pass	needs-llvm	needs-xray
+instrument-xray/flags-basic	check-pass	needs-llvm	needs-xray
+instrument-xray/flags-dupe-always	check-fail	needs-llvm	needs-xray
+instrument-xray/flags-dupe-ignore-loops	check-fail	needs-llvm	needs-xray
+instrument-xray/platform-support#unsupported	check-fail	needs-llvm	needs-xray
+instrument-xray/platform-support#x86_64-linux	check-pass	needs-llvm	needs-xray
+instrument-xray/platform-support#x86_64-darwin	check-pass	needs-llvm	needs-xray
+instrument-xray/platform-support#aarch64-darwin	check-pass	needs-llvm	needs-xray
+io-checks/non-ice-error-on-worker-io-fail	check-fail	flag-not-carried	-o
+iterators/iter-macro-not-async-closure-simplified#narrow	check-fail	flag-not-carried	--diagnostic-width
+iterators/iter-macro-not-async-closure-simplified#wide	check-fail	flag-not-carried	--diagnostic-width
+json/json-and-color	check-fail	flag-not-carried	--json
+json/json-and-error-format	check-fail	flag-not-carried	--json
+json/json-bom-plus-crlf-multifile-aux	check-fail	not-a-test	ignore-test
+json/json-bom-plus-crlf-multifile	check-fail	flag-not-carried	--json
+json/json-bom-plus-crlf	check-fail	flag-not-carried	--json
+json/json-invalid	check-fail	flag-not-carried	--json
+json/json-short	check-fail	flag-not-carried	--json
+json/multibyte-rendered-ansi-issue-157148	check-pass	flag-not-carried	--error-format
+lang-items/start_lang_item_with_target_feature	check-fail	needs-another-target	only-x86_64
+layout/enum-signedness	check-fail	needs-another-target	only-64bit
+layout/hexagon-enum	check-fail	needs-llvm	needs-llvm-components hexagon
+layout/reprc-power-alignment	check-pass	needs-llvm	needs-llvm-components powerpc
+layout/thumb-enum	check-fail	needs-llvm	needs-llvm-components arm
+layout/unsafe-cell-hides-niche	check-pass	needs-another-target	only-x86
+lifetimes/shorter-tail-expr-lifetime#edition2024	run-pass	not-front-end	run-pass
+limits/huge-static	check-fail	needs-another-target	only-64bit
+link-native-libs/manual-link-bad-search-path	check-fail	flag-not-carried	-L
+linkage-attr/incompatible-flavor	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/link-section-macho	check-fail	needs-llvm	needs-llvm-components aarch64
+linkage-attr/raw-dylib/elf/malformed-link-name	check-fail	needs-another-target	only-elf
+linkage-attr/raw-dylib/windows/dlltool-failed	check-fail	needs-another-target	needs-dlltool
+linkage-attr/raw-dylib/windows/import-name-type-invalid-format	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/raw-dylib/windows/import-name-type-multiple	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/raw-dylib/windows/import-name-type-unknown-value	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/raw-dylib/windows/import-name-type-unsupported-link-kind	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/raw-dylib/windows/import-name-type-x86-only	check-fail	needs-llvm	needs-llvm-components aarch64
+linkage-attr/raw-dylib/windows/invalid-dlltool	check-fail	needs-another-target	needs-dlltool
+linkage-attr/raw-dylib/windows/link-ordinal-multiple	check-fail	needs-another-target	only-windows
+linkage-attr/raw-dylib/windows/multiple-declarations	check-fail	needs-another-target	only-x86
+linkage-attr/raw-dylib/windows/raw-dylib-windows-only#elf	check-fail	needs-another-target	only-elf
+linkage-attr/raw-dylib/windows/unsupported-abi	check-fail	needs-llvm	needs-llvm-components x86
+linkage-attr/unstable-flavor#bpf	check-fail	needs-llvm	needs-llvm-components bpf
+linkage-attr/unstable-flavor#llbc	check-fail	needs-llvm	needs-llvm-components nvptx
+linking/link-self-contained-linker-disallowed#unstable_target_positive	check-fail	needs-llvm	needs-llvm-components x86
+linking/link-self-contained-linker-disallowed#unstable_target_negative	check-fail	needs-llvm	needs-llvm-components x86
+linking/link-self-contained-linker-disallowed#unstable_positive	check-fail	needs-llvm	needs-llvm-components x86
+linking/linker-features-lld-disallowed#unstable_target_positive	check-fail	needs-llvm	needs-llvm-components x86
+linking/linker-features-lld-disallowed#unstable_target_negative	check-fail	needs-llvm	needs-llvm-components x86
+linking/linker-features-lld-disallowed#unstable_positive	check-fail	needs-llvm	needs-llvm-components x86
+linking/linker-features-unstable-cc	check-fail	needs-llvm	needs-llvm-components x86
+lint/bad-lint-cap	check-fail	flag-not-carried	wasm-rustc-pipe: `test` is not a lint level
+lint/dead-code/imported_main_dead_code_under_test	check-pass	flag-not-carried	--test
+lint/dead-code/imported_main_glob_under_test	check-pass	flag-not-carried	--test
+lint/dead-code/imported_main_path_under_test	check-pass	flag-not-carried	--test
+lint/dead-code/imported_main_renamed_from_mod_under_test	check-pass	flag-not-carried	--test
+lint/dead-code/lint-dead-code-2-under-test	check-fail	flag-not-carried	--test
+lint/dead-code/submodule_main_not_entry_under_test	check-fail	flag-not-carried	--test
+lint/expansion-time-include	check-fail	not-a-test	ignore-auxiliary
+lint/future-incompat-json-test	check-pass	flag-not-carried	--json
+lint/known-tool-in-submodule/submodule	check-fail	not-a-test	ignore-auxiliary
+lint/lint-gpu-kernel#amdgpu	check-pass	needs-llvm	needs-llvm-components amdgpu
+lint/lint-gpu-kernel#nvptx	check-pass	needs-llvm	needs-llvm-components nvptx
+lint/lint-invalid-atomic-ordering-bool	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-exchange-weak	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-exchange	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-false-positive	check-pass	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-fence	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-int	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-ptr	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-uint	check-fail	needs-another-target	only-x86_64
+lint/lint-invalid-atomic-ordering-update	check-fail	needs-another-target	only-x86_64
+lint/lint-missing-doc-expect#test_	check-pass	flag-not-carried	--test
+lint/lint-missing-doc-test	check-pass	flag-not-carried	--test
+lint/lint-unsafe-code	check-fail	needs-another-target	only-x86_64
+lint/lint_pre_expansion_extern_module_aux	check-fail	not-a-test	ignore-auxiliary
+lint/non-snake-case/lint-non-snake-case-crate#cdylib_	check-fail	needs-another-target	needs-dynamic-linking
+lint/non-snake-case/lint-non-snake-case-crate#dylib_	check-fail	needs-another-target	needs-dynamic-linking
+lint/non-snake-case/lint-non-snake-case-crate#proc_macro_	check-fail	needs-another-target	force-host
+lint/rfc-2383-lint-reason/expect_unused_inside_impl_block	check-pass	needs-incremental-state	incremental
+lint/runtime-symbols-unix	check-fail	needs-another-target	only-unix
+lint/static-mut-refs#e2021	run-pass	not-front-end	run-pass
+lint/test-inner-fn	check-fail	flag-not-carried	--test
+lint/unknown-lints/other	check-fail	not-a-test	ignore-auxiliary
+lint/unsafe_code/lint-global-asm-as-unsafe	check-fail	needs-another-target	needs-asm-support
+lint/unused/unused-attr-duplicate	check-fail	flag-not-carried	--test
+lint/unused_parens_json_suggestion	check-fail	flag-not-carried	--error-format
+lint/unused_parens_remove_json_suggestion	check-fail	flag-not-carried	--error-format
+lint/use_suggestion_json	check-fail	flag-not-carried	--error-format
+liveness/liveness-asm	check-pass	needs-another-target	only-x86_64
+macros/expand-full-asm	check-pass	needs-another-target	only-aarch64
+macros/include-single-expr-helper-1	check-fail	not-a-test	ignore-auxiliary
+macros/include-single-expr-helper	check-fail	not-a-test	ignore-auxiliary
+macros/issue-69838-dir/bar	check-fail	not-a-test	ignore-auxiliary
+macros/issue-69838-dir/included	check-fail	not-a-test	ignore-auxiliary
+macros/macro-expanded-include/foo/mod	check-fail	not-a-test	ignore-auxiliary
+macros/missing-derive-1	check-fail	needs-another-target	force-host in auxiliary serde.rs
+macros/missing-derive-2	check-fail	needs-another-target	force-host in auxiliary serde.rs
+macros/missing-derive-3	check-fail	needs-another-target	force-host in auxiliary serde.rs
+macros/out-of-scope-calls-false-positives	check-pass	needs-another-target	needs-asm-support
+macros/parse-test	check-pass	flag-not-carried	--test
+macros/underscore	check-fail	not-a-test	ignore-auxiliary
+macros/unreachable-arg#edition_2015	run-fail	not-front-end	run-fail
+macros/unreachable-arg#edition_2021	check-fail	needs-a-process	needs-subprocess
+macros/unreachable-format-args#edition_2015	check-fail	needs-a-process	needs-subprocess
+macros/unreachable-format-args#edition_2021	run-fail	not-front-end	run-fail
+mir/static-by-value-dyn	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
+modules/issue-107649	check-fail	flag-not-carried	--diagnostic-width
+modules/missing_mod	check-fail	not-a-test	ignore-auxiliary
+modules/missing_mod_inline	check-fail	not-a-test	ignore-auxiliary
+modules/mod_file_aux	check-fail	not-a-test	ignore-auxiliary
+modules/mod_file_disambig_aux	check-fail	not-a-test	ignore-auxiliary
+modules/mod_file_disambig_aux/mod	check-fail	not-a-test	ignore-auxiliary
+modules/module_suggestion_when_module_not_found/submodule/mod	check-fail	not-a-test	ignore-auxiliary
+modules/module_suggestion_when_module_not_found/submodule2	check-fail	not-a-test	ignore-auxiliary
+modules/module_suggestion_when_module_not_found/success	check-fail	not-a-test	ignore-auxiliary
+modules/path-attr-inner-attr-nested-mod-rs/name/mod	check-fail	not-a-test	ignore-auxiliary
+modules/path-attr-inner-attr-nested-mod-rs/name/name/mod	check-fail	not-a-test	ignore-auxiliary
+modules/path-no-file-name#u	check-fail	needs-another-target	only-unix
+modules/path-no-file-name#w	check-fail	needs-another-target	only-windows
+move-expr/name-resolution	check-pass	not-a-test	ignore-test
+mut-restriction/mut-restriction-check-asm	check-fail	needs-llvm	needs-llvm-components x86
+no_std/no-std-unwind-binary	check-fail	needs-unwinding	needs-unwind
+non_modrs_mods/foors_mod	check-fail	not-a-test	ignore-auxiliary
+non_modrs_mods_and_inline_mods/x	check-fail	not-a-test	ignore-auxiliary
+non_modrs_mods_and_inline_mods/x/y/z/mod	check-fail	not-a-test	ignore-auxiliary
+numbers-arithmetic/saturating-float-casts-impl	check-fail	not-a-test	ignore-auxiliary
+offload/offload_negative_device	check-fail	needs-llvm	needs-offload
+or-patterns/inner-or-pat#or1	run-pass	not-front-end	run-pass
+packed/packed-struct-borrow-element-64bit	check-fail	needs-another-target	ignore-32bit
+panic-handler/panic-handler-with-target-feature	check-fail	needs-another-target	only-x86_64
+panic-handler/panic-handler-with-track-caller	check-fail	needs-another-target	only-x86_64
+panic-handler/weak-lang-item	check-fail	needs-unwinding	needs-unwind since
+panic-runtime/unwind-tables-target-required	check-fail	needs-another-target	only-x86_64-pc-windows-msvc
+parser/circular_modules_hello	check-fail	not-a-test	ignore-auxiliary
+parser/issues/circular-module-with-doc-comment-issue-97589/recursive	check-fail	not-a-test	ignore-auxiliary
+parser/issues/issue-48508-aux	check-fail	not-a-test	ignore-auxiliary
+parser/issues/issue-5806	check-fail	reads-outside-its-directory	../: ../parser is not a file under the tree
+parser/mod_file_not_exist_windows	check-fail	needs-another-target	only-windows
+pattern/rfc-3627-match-ergonomics-2024/experimental/mut-ref-mut#stable2021	run-pass	not-front-end	run-pass
+pattern/rfc-3627-match-ergonomics-2024/experimental/mut-ref-mut#classic2021	run-pass	not-front-end	run-pass
+pattern/rfc-3627-match-ergonomics-2024/experimental/mut-ref-mut#structural2021	run-pass	not-front-end	run-pass
+pattern/rfc-3627-match-ergonomics-2024/experimental/trait-selection-sanity#with_impl	run-pass	not-front-end	run-pass
+pattern/rfc-3627-match-ergonomics-2024/experimental/well-typed-edition-2024#classic2024	run-pass	not-front-end	run-pass
+pattern/rfc-3627-match-ergonomics-2024/experimental/well-typed-edition-2024#structural2024	run-pass	not-front-end	run-pass
+pointer_authentication/enable_pointer_authentication_validation#empty	check-fail	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/enable_pointer_authentication_validation#unprefixed	check-fail	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/enable_pointer_authentication_validation#all_unknown	check-fail	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/enable_pointer_authentication_validation#all_known	check-pass	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/enable_pointer_authentication_validation#mixed	check-fail	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/invalid_target_pointer_authentication	check-pass	needs-llvm	needs-llvm-components aarch64
+pointer_authentication/type_discrimination_not_supported_pointer_authentication	check-fail	needs-llvm	needs-llvm-components aarch64
+print-request/host	check-pass	needs-another-target	only-x86_64-unknown-linux-gnu
+print-request/invalid-target	check-fail	needs-llvm	needs-llvm-components x86
+print-request/macos-target	check-pass	needs-another-target	only-apple
+print-request/stability#deployment_target	check-pass	needs-another-target	only-apple
+print-request/supported-crate-types#wasm	check-pass	needs-llvm	needs-llvm-components webassembly
+print-request/supported-crate-types#musl	check-pass	needs-llvm	needs-llvm-components x86
+print-request/supported-crate-types#linux	check-pass	needs-llvm	needs-llvm-components x86
+privacy/sysroot-private#default	check-fail	needs-another-target	only-unix
+privacy/sysroot-private#rustc_private_enabled	check-fail	needs-another-target	only-unix
+proc-macro/allowed-signatures	check-pass	needs-another-target	force-host
+proc-macro/ambiguous-builtin-attrs-test	check-fail	flag-not-carried	--test
+proc-macro/attr-complex-fn	check-pass	flag-not-carried	--error-format
+proc-macro/attribute	check-fail	needs-another-target	force-host
+proc-macro/bad-projection	check-fail	needs-another-target	force-host
+proc-macro/define-two	check-fail	needs-another-target	force-host
+proc-macro/expand-to-derive	check-pass	flag-not-carried	--error-format
+proc-macro/export-macro	check-fail	needs-another-target	force-host
+proc-macro/exports	check-fail	needs-another-target	force-host
+proc-macro/invalid-attributes	check-fail	needs-another-target	force-host
+proc-macro/invalid-punct-ident-1	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/invalid-punct-ident-2	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/invalid-punct-ident-3	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/issue-36935	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/issue-59191-replace-root-with-fn	check-fail	needs-unwinding	needs-unwind (affects
+proc-macro/issue-76270-panic-in-libproc-macro	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/load-panic-backtrace	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/load-panic	check-fail	needs-unwinding	needs-unwind proc
+proc-macro/macro-namespace-reserved-2	check-fail	needs-another-target	force-host
+proc-macro/macro-namespace-reserved	check-fail	needs-another-target	force-host
+proc-macro/macro-rules-derive-cfg-nested	check-pass	flag-not-carried	--error-format
+proc-macro/macro-rules-derive-cfg	check-pass	flag-not-carried	--error-format
+proc-macro/meta-macro-hygiene	check-pass	needs-another-target	force-host in auxiliary make-macro.rs
+proc-macro/module	check-fail	not-a-test	ignore-auxiliary
+proc-macro/module_with_attrs	check-fail	not-a-test	ignore-auxiliary
+proc-macro/modules-in-input	check-pass	reads-outside-its-directory	../ with auxiliaries
+proc-macro/nested-derive-cfg	check-pass	flag-not-carried	--error-format
+proc-macro/non-root	check-fail	needs-another-target	force-host
+proc-macro/nonfatal-parsing	check-fail	needs-unwinding	needs-unwind
+proc-macro/outer/inner	check-fail	not-a-test	ignore-auxiliary
+proc-macro/panic-abort	check-pass	needs-another-target	force-host
+proc-macro/proc-macro-abi	check-fail	needs-another-target	force-host
+proc-macro/proc-macro-decls	check-pass	needs-another-target	force-host
+proc-macro/proc-macro-deprecated-attr	check-pass	needs-another-target	force-host
+proc-macro/proc-macro-sanitizer-attr	check-fail	needs-another-target	force-host
+proc-macro/proc-macro-sanitizer	check-fail	needs-another-target	force-host
+proc-macro/pub-at-crate-root	check-fail	needs-another-target	force-host
+proc-macro/quote/debug	check-pass	needs-another-target	force-host
+proc-macro/reserved-macro-names	check-fail	needs-another-target	force-host
+proc-macro/signature-proc-macro-attribute	check-fail	needs-another-target	force-host
+proc-macro/signature-proc-macro-derive	check-fail	needs-another-target	force-host
+proc-macro/signature-proc-macro	check-fail	needs-another-target	force-host
+proc-macro/signature	check-fail	needs-another-target	force-host
+proc-macro/test-count-attributes	check-pass	flag-not-carried	--test
+proc-macro/test-followed-by-attr-macros	check-pass	flag-not-carried	--test
+proc-macro/test-re-emit	check-pass	flag-not-carried	--test
+proc-macro/test-same-crate	check-fail	flag-not-carried	--test
+proc-macro/two-crate-types-1	check-fail	needs-another-target	force-host
+proc-macro/two-crate-types-2	check-fail	needs-another-target	force-host
+proc-macro/visibility-path	check-fail	needs-another-target	force-host
+repr/repr-c-dead-variants#aarch64-unknown-linux-gnu	check-fail	needs-llvm	needs-llvm-components aarch64
+repr/repr-c-dead-variants#i686-pc-windows-msvc	check-fail	needs-llvm	needs-llvm-components x86
+repr/repr-c-dead-variants#x86_64-unknown-linux-gnu	check-fail	needs-llvm	needs-llvm-components x86
+repr/repr-c-dead-variants#armebv7r-none-eabi	check-fail	needs-llvm	needs-llvm-components arm
+repr/repr_align_greater_usize#msp430	check-fail	needs-llvm	needs-llvm-components msp430
+repr/repr_align_greater_usize#aarch32	build-pass	not-front-end	build-pass
+resolve/extern-prelude-speculative	check-pass	flag-not-carried	--extern
+resolve/open-ns-1	check-fail	auxiliary-fails-natively	open-ns-my_api_core.rs exit-1
+resolve/open-ns-2	check-fail	auxiliary-fails-natively	open-ns-my_api_core.rs exit-1
+rfcs/rfc-1937-termination-trait/termination-trait-in-test-should-panic	check-fail	flag-not-carried	--test
+rfcs/rfc-1937-termination-trait/termination-trait-test-wrong-type	check-fail	flag-not-carried	--test
+rfcs/rfc-2091-track-caller/error-with-naked	check-fail	needs-another-target	needs-asm-support
+rfcs/rfc-2396-target_feature-11/check-pass	check-pass	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/closures-inherit-target_feature	check-pass	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/fn-ptr	check-fail	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/fn-traits	check-fail	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/issue-108645-target-feature-on-main	check-fail	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/issue-108655-inline-always-closure	check-pass	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/safe-calls	check-fail	needs-another-target	only-x86_64
+rfcs/rfc-2396-target_feature-11/trait-impl	check-fail	needs-another-target	only-x86_64
+runtime/backtrace-debuginfo-aux	check-fail	not-a-test	ignore-auxiliary
+rust-2018/uniform-paths/deadlock	check-fail	flag-not-carried	--extern foo
+rust-2024/unsafe-before_exec-suggestion	check-fail	needs-another-target	only-unix
+rust-2024/unsafe-before_exec#e2021	check-pass	needs-another-target	only-unix
+rust-2024/unsafe-before_exec#e2024	check-fail	needs-another-target	only-unix
+rustc_public-ir-print/async-closure	check-pass	needs-another-target	only-64bit
+rustc_public-ir-print/basic_function	check-pass	needs-another-target	only-x86_64
+rustc_public-ir-print/operands	check-pass	needs-another-target	only-x86_64
+sanitizer/address	check-fail	needs-llvm	needs-sanitizer-support
+sanitizer/badfree	check-fail	needs-llvm	needs-sanitizer-support
+sanitizer/cfg-kasan#aarch64	check-pass	needs-llvm	needs-llvm-components aarch64
+sanitizer/cfg-kasan#riscv64imac	check-pass	needs-llvm	needs-llvm-components riscv
+sanitizer/cfg-kasan#riscv64gc	check-pass	needs-llvm	needs-llvm-components riscv
+sanitizer/cfg-kasan#x86_64	check-pass	needs-llvm	needs-llvm-components x86
+sanitizer/cfg-khwasan	check-pass	needs-llvm	needs-llvm-components aarch64
+sanitizer/cfg#address	check-pass	needs-llvm	needs-sanitizer-address
+sanitizer/cfg#cfi	check-pass	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfg#kcfi	check-pass	needs-llvm	needs-llvm-components x86
+sanitizer/cfg#leak	check-pass	needs-llvm	needs-sanitizer-leak
+sanitizer/cfg#memory	check-pass	needs-llvm	needs-sanitizer-memory
+sanitizer/cfg#thread	check-pass	needs-llvm	needs-sanitizer-thread
+sanitizer/cfi/canonical-jump-tables-requires-cfi	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/diag-requires-cfi	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/fn-ptr-type-mismatch#cfi	check-fail	needs-another-target	only-linux
+sanitizer/cfi/fn-ptr-type-mismatch#kcfi	check-fail	needs-another-target	only-linux
+sanitizer/cfi/generalize-pointers-attr-cfg	check-pass	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/generalize-pointers-requires-cfi	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/is-incompatible-with-kcfi#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+sanitizer/cfi/is-incompatible-with-kcfi#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+sanitizer/cfi/normalize-integers-attr-cfg	check-pass	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/normalize-integers-requires-cfi	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/recover-requires-cfi	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/requires-lto	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/cfi/with-rustc-lto-requires-single-codegen-unit	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/crt-static	check-fail	needs-llvm	needs-llvm-components x86
+sanitizer/incompatible-khwasan	check-fail	needs-llvm	needs-llvm-components aarch64
+sanitizer/incompatible	check-fail	needs-llvm	needs-llvm-components x86
+sanitizer/kcfi-arity-requires-kcfi	check-fail	needs-llvm	needs-sanitizer-kcfi
+sanitizer/new-llvm-pass-manager-thin-lto#opt0	check-fail	needs-llvm	needs-sanitizer-support
+sanitizer/new-llvm-pass-manager-thin-lto#opt1	check-fail	needs-llvm	needs-sanitizer-support
+sanitizer/split-lto-unit-requires-lto	check-fail	needs-llvm	needs-sanitizer-cfi
+sanitizer/thread	check-fail	needs-llvm	needs-sanitizer-support
+sanitizer/unsupported-target-khwasan	check-fail	needs-llvm	needs-llvm-components x86
+sanitizer/unsupported-target	check-fail	needs-llvm	needs-llvm-components x86
+sanitizer/use-after-scope	check-fail	needs-llvm	needs-sanitizer-support
+scalable-vectors/async	check-fail	needs-another-target	only-aarch64
+scalable-vectors/cast-intrinsic	check-pass	needs-another-target	only-aarch64
+scalable-vectors/closure-capture	check-fail	needs-another-target	only-aarch64
+scalable-vectors/dead-code	check-pass	needs-another-target	only-aarch64
+scalable-vectors/fn-trait	check-fail	needs-another-target	only-aarch64
+scalable-vectors/illegal-init	check-fail	needs-another-target	only-aarch64
+scalable-vectors/illformed-element-type	check-fail	needs-another-target	only-aarch64
+scalable-vectors/illformed-tuples-of-scalable-vectors	check-fail	needs-another-target	only-aarch64
+scalable-vectors/illformed-within-types	check-fail	needs-another-target	only-aarch64
+scalable-vectors/illformed	check-fail	needs-another-target	only-aarch64
+scalable-vectors/invalid	check-fail	needs-another-target	only-aarch64
+scalable-vectors/layout	check-fail	needs-another-target	only-aarch64
+scalable-vectors/project-into-field-extern	check-fail	needs-another-target	only-aarch64
+scalable-vectors/select-intrinsic	check-pass	needs-another-target	only-aarch64
+scalable-vectors/wellformed-arrays	check-pass	needs-another-target	only-aarch64
+scalable-vectors/wellformed	check-pass	needs-another-target	only-aarch64
+shell-argfiles/shell-argfiles-badquotes-windows	check-fail	needs-another-target	only-windows
+shell-argfiles/shell-argfiles-badquotes	check-fail	names-a-host-path	@shell:{{src-base}}/shell-argfiles/shell-argfiles-badquotes.args
+simd/empty-simd-vector-in-operand	check-fail	needs-another-target	only-x86_64
+simd/monomorphize-shuffle-index#old	run-pass	not-front-end	run-pass
+simd/monomorphize-shuffle-index#generic_with_fn	run-pass	not-front-end	run-pass
+span/issue-71363	check-fail	flag-not-carried	--diagnostic-width
+static/static-initializer-acyclic-issue-146787	check-fail	needs-llvm	needs-llvm-components nvptx
+statics/crt-static-pauthtest	check-fail	needs-llvm	needs-llvm-components aarch64
+stats/input-stats	check-pass	needs-another-target	only-64bit
+std/open-options-ext-compat	check-pass	needs-another-target	only-windows
+stdlib-unit-tests/atomic-from-mut-not-available#alignment_mismatch	check-fail	needs-another-target	only-x86
+stdlib-unit-tests/atomic-from-mut-not-available#alignment_matches	check-pass	needs-another-target	only-x86_64
+suggestions/import-visible-path-39175	check-fail	needs-another-target	only-unix
+suggestions/incompatible-types-in-try-expression-59756	check-fail	not-a-test	ignore-test
+suggestions/incorrect-variant-literal	check-fail	needs-another-target	only-linux
+suggestions/issue-71394-no-from-impl	check-fail	needs-another-target	ignore-wasm
+suggestions/issue-72766	check-fail	needs-incremental-state	incremental
+suggestions/issue-84973-blacklist	check-fail	flag-not-carried	--diagnostic-width
+suggestions/missing-lifetime-specifier	check-fail	needs-another-target	ignore-wasm
+suggestions/multi-suggestion#unicode	check-fail	flag-not-carried	--error-format
+suggestions/use-placement-resolve	check-fail	flag-not-carried	--test
+suggestions/use-placement-typeck	check-fail	flag-not-carried	--test
+supertrait-shadowing/unstable#off_normal	run-pass	not-front-end	run-pass
+supertrait-shadowing/unstable#off_shadowing	run-pass	not-front-end	run-pass
+supertrait-shadowing/unstable#on_shadowing	run-pass	not-front-end	run-pass
+target-feature/abi-incompatible-target-feature-attribute-fcw#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/abi-incompatible-target-feature-attribute-fcw#x86_64	check-fail	needs-llvm	needs-llvm-components x86
+target-feature/abi-incompatible-target-feature-attribute#x86	check-fail	needs-llvm	needs-llvm-components x86
+target-feature/abi-incompatible-target-feature-attribute#riscv	check-fail	needs-llvm	needs-llvm-components riscv
+target-feature/abi-incompatible-target-feature-flag-enable#x86	check-pass	needs-llvm	needs-llvm-components x86
+target-feature/abi-incompatible-target-feature-flag-enable#riscv	check-pass	needs-llvm	needs-llvm-components riscv
+target-feature/abi-required-target-feature-missing-in-target-cpu#x86	check-fail	needs-llvm	needs-llvm-components x86
+target-feature/abi-required-target-feature-missing-in-target-cpu#arm	check-fail	needs-llvm	needs-llvm-components arm
+target-feature/const-target-feature-fn-ptr-coercion	check-pass	needs-another-target	only-x86_64
+target-feature/cross-arch-feature-note	check-fail	needs-llvm	needs-llvm-components systemz
+target-feature/forbidden-hardfloat-target-feature-attribute-e-d	check-fail	needs-llvm	needs-llvm-components riscv
+target-feature/forbidden-hardfloat-target-feature-attribute-f-zfinx	check-fail	needs-llvm	needs-llvm-components riscv
+target-feature/forbidden-hardfloat-target-feature-cfg	check-pass	needs-llvm	needs-llvm-components x86
+target-feature/forbidden-target-feature-attribute	check-fail	needs-llvm	needs-llvm-components riscv
+target-feature/forbidden-target-feature-cfg	check-pass	needs-llvm	needs-llvm-components riscv
+target-feature/gate	check-fail	needs-another-target	only-x86_64
+target-feature/invalid-attribute	check-fail	needs-llvm	needs-llvm-components x86
+target-feature/packedstack-combinations#wrong_arch	check-fail	not-a-test	should-fail
+target-feature/packedstack-combinations#only_packedstack	build-pass	not-front-end	build-pass
+target-feature/packedstack-combinations#backchain_attr	build-fail	not-front-end	build-fail
+target-feature/packedstack-combinations#backchain_cli	check-fail	not-a-test	should-fail
+target-feature/packedstack-combinations#with_softfloat	build-pass	not-front-end	build-pass
+target-feature/tied-features-cli#one	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-cli#two	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-cli#three	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-cli#four	build-pass	not-front-end	build-pass
+target-feature/tied-features-no-implication-1#paca	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-no-implication-1#pacg	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-no-implication#paca	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features-no-implication#pacg	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/tied-features	check-fail	needs-llvm	needs-llvm-components aarch64
+target-feature/x86-soft-float-cfg#soft	check-pass	needs-llvm	needs-llvm-components x86
+target-feature/x86-soft-float-cfg#hard	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/defaults_check#ok	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/defaults_check#ok_explicit	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/defaults_check#error	check-fail	needs-llvm	needs-llvm-components x86
+target_modifiers/incompatible_fixedx18#allow_match	check-pass	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_fixedx18#allow_mismatch	check-pass	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_fixedx18#error_generated	check-fail	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_pauth#ok	check-pass	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_pauth#ok_reverse_order	check-pass	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_pauth#ok_last_one_wins	check-pass	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_pauth#error_generated	check-fail	needs-llvm	needs-llvm-components aarch64
+target_modifiers/incompatible_regparm#allow_regparm_mismatch	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/incompatible_regparm#allow_no_value	check-fail	needs-llvm	needs-llvm-components x86
+target_modifiers/incompatible_regparm#error_generated	check-fail	needs-llvm	needs-llvm-components x86
+target_modifiers/incompatible_softfloat_targets#disable-softfloat	check-fail	needs-llvm	needs-llvm-components systemz
+target_modifiers/incompatible_softfloat_targets#enable-softfloat	check-fail	needs-llvm	needs-llvm-components systemz
+target_modifiers/no_value_bool#ok	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/no_value_bool#ok_explicit	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/no_value_bool#error	check-fail	needs-llvm	needs-llvm-components x86
+target_modifiers/no_value_bool#error_explicit	check-fail	needs-llvm	needs-llvm-components x86
+target_modifiers/sanitizer-kcfi-normalize-ints#ok	check-pass	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizer-kcfi-normalize-ints#wrong_flag	check-fail	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizer-kcfi-normalize-ints#wrong_sanitizer	check-fail	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizer_default#implicit_default	check-pass	needs-llvm	needs-llvm-components riscv
+target_modifiers/sanitizer_default#explicit_default	check-pass	needs-llvm	needs-llvm-components riscv
+target_modifiers/sanitizer_default#implicit_mismatch	check-fail	needs-llvm	needs-llvm-components riscv
+target_modifiers/sanitizer_default#explicit_mismatch	check-fail	needs-llvm	needs-llvm-components riscv
+target_modifiers/sanitizers-good-for-inconsistency#wrong_address_san	check-pass	needs-llvm	needs-sanitizer-address
+target_modifiers/sanitizers-good-for-inconsistency#wrong_leak_san	check-pass	needs-llvm	needs-sanitizer-leak
+target_modifiers/sanitizers-safestack-and-kcfi#good	check-pass	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizers-safestack-and-kcfi#good_reverted	check-pass	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizers-safestack-and-kcfi#good_multiple	check-pass	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizers-safestack-and-kcfi#missed_safestack	check-fail	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizers-safestack-and-kcfi#missed_kcfi	check-fail	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/sanitizers-safestack-and-kcfi#missed_both	check-fail	needs-llvm	needs-sanitizer-kcfi
+target_modifiers/target_cpu_default#implicit_default	check-pass	needs-llvm	needs-llvm-components nvptx
+target_modifiers/target_cpu_default#explicit_default	check-pass	needs-llvm	needs-llvm-components nvptx
+target_modifiers/target_cpu_default#implicit_mismatch	check-fail	needs-llvm	needs-llvm-components nvptx
+target_modifiers/target_cpu_default#explicit_mismatch	check-fail	needs-llvm	needs-llvm-components nvptx
+target_modifiers/two_flags#two_allowed	check-pass	needs-llvm	needs-llvm-components x86
+target_modifiers/two_flags#unknown_allowed	check-fail	needs-llvm	needs-llvm-components x86
+test-attrs/custom-test-frameworks/issue-107454	check-fail	flag-not-carried	--test
+test-attrs/decl-macro-test	check-pass	flag-not-carried	--test
+test-attrs/inaccessible-test-modules	check-fail	flag-not-carried	--test
+test-attrs/issue-109816	check-fail	flag-not-carried	--test
+test-attrs/issue-12997-1	check-fail	flag-not-carried	--test
+test-attrs/issue-12997-2	check-fail	flag-not-carried	--test
+test-attrs/issue-53675-a-test-called-panic	check-pass	flag-not-carried	--test
+test-attrs/test-attr-non-associated-functions	check-fail	flag-not-carried	--test
+test-attrs/test-function-signature	check-fail	flag-not-carried	--test
+test-attrs/test-on-not-fn	check-fail	flag-not-carried	--test
+test-attrs/test-panic-abort-disabled	check-fail	needs-unwinding	needs-unwind
+test-attrs/test-should-panic-attr	check-fail	flag-not-carried	--test
+test-attrs/test-warns-dead-code	check-fail	flag-not-carried	--test
+traits/const-traits/std-impl-gate#gated	run-pass	not-front-end	run-pass
+traits/error-reporting/conditionally-implemented-trait-long-type	check-fail	flag-not-carried	--diagnostic-width
+traits/fn-pointer/bare-fn-no-impl-fn-ptr-99875	check-fail	flag-not-carried	--diagnostic-width
+traits/next-solver/coroutine#pass	check-pass	flag-not-carried	--diagnostic-width
+traits/next-solver/coroutine#fail	check-fail	flag-not-carried	--diagnostic-width
+traits/next-solver/object-soundness-requires-generalization	check-fail	not-a-test	ignore-test
+traits/next-solver/stalled-coroutine-obligations	check-fail	flag-not-carried	--diagnostic-width
+traits/on_unimplemented_long_types	check-fail	flag-not-carried	--diagnostic-width
+traits/vtable/empty-supertrait-with-nonempty-supersupertrait#run	run-pass	not-front-end	run-pass
+traits/vtable/issue-91807	check-pass	needs-incremental-state	incremental
+transmute/unnecessary-transmute-path-remap-ice-140277	check-pass	flag-not-carried	--remap-path-prefix
+type/pattern_types/non_null	check-fail	needs-another-target	only-64bit
+type/type-unsatisfiable#lib	build-pass	not-front-end	build-pass
+typeck/issue-104510-ice	check-fail	needs-another-target	needs-asm-support
+unpretty/avoid-crash	check-fail	flag-not-carried	-o.
+unpretty/exhaustive-asm#expanded	check-pass	needs-another-target	only-x86_64
+unpretty/exhaustive-asm#hir	check-pass	needs-another-target	only-x86_64
+unsafe/inline_asm	check-fail	needs-another-target	needs-asm-support
+unused-crate-deps/deny-cmdline-json-silent	check-pass	flag-not-carried	--json
+unused-crate-deps/deny-cmdline-json	check-fail	flag-not-carried	--json
+unused-crate-deps/ignore-pathless-extern	check-pass	flag-not-carried	--extern proc_macro
+unused-crate-deps/test-use-ok	check-pass	flag-not-carried	--test
+unused-crate-deps/unused-aliases	check-pass	flag-not-carried	wasm-rustc-pipe: --extern barbar=bar: the crate `bar` is already given as `bar`
+unused-crate-deps/warn-cmdline-json	check-pass	flag-not-carried	--json
+wf/hir-wf-canonicalized	check-fail	needs-incremental-state	incremental
+wf/hir-wf-check-erase-regions#nll	check-fail	needs-incremental-state	incremental
+wf/hir-wf-check-erase-regions#polonius	check-fail	needs-incremental-state	incremental

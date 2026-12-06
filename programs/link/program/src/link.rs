@@ -32,7 +32,8 @@ pub fn link(files: &ArtifactFiles, arguments: &[String]) -> Result<Linked, Refus
     }
     let mut outputs = files.take_finished_outputs();
     match (outputs.pop(), outputs.is_empty()) {
-        (Some(module), true) => Ok(Linked { module, warnings }),
+        // What the linker wrote, with identical functions folded and its numbers at their shortest.
+        (Some(module), true) => Ok(Linked { module: wasm_rustc_link_fold::folded(module), warnings }),
         _ => Err(Refused { message: format!("the linker did not write exactly one `{OUTPUT_NAME}`"), warnings }),
     }
 }

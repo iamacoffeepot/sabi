@@ -12,8 +12,14 @@ wasm-rustc-digest = { path = "../../../crates/wasm-rustc-digest" }
 wasm-rustc-macro-abi = { path = "../abi" }
 wasm-rustc-macro-relay = { path = "../relay" }
 wasm-rustc-wasi = { path = "../../../crates/wasm-rustc-wasi" }
-wasmi = { version = "=2.0.5", default-features = false, features = ["std", "validate", "portable-dispatch", "prefer-btree-collections"] }
-wasmparser = { version = "=0.228.0", default-features = false, features = ["std"] }
+# `simd`: a macro program links the unwinding sysroot, which is compiled with simd128 (PROGRAM_TARGET_FEATURES of
+# xtask/src/build.rs), and a user's proc macro may use `core::arch::wasm32` itself. The lowering reads every
+# function body with this wasmparser, so it must read the SIMD opcodes too.
+# `deterministic`: wasmi_core's profile of the same name, in which every float instruction that gives a NaN gives the
+# canonical one, scalar or SIMD lane. A macro's NaN bits are then the same under any engine analyse runs in, not only
+# under one that canonicalises NaNs itself (the runner does; a browser does not).
+wasmi = { version = "=2.0.5", default-features = false, features = ["std", "validate", "portable-dispatch", "prefer-btree-collections", "simd", "deterministic"] }
+wasmparser = { version = "=0.228.0", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-rustc-program = { path = "../../../crates/wasm-rustc-program" }

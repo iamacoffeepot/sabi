@@ -2,6 +2,8 @@
 
 `rustc` compiled into three pure, deterministic WebAssembly (`wasm32-wasip1`) programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real Rust crates (including `core`, `alloc`, `std`, and procedural macros) directly inside Wasmtime or a web browser.
 
+**Live Browser Playground (Bad Apple!! + Rust REPL):** https://iamacoffeepot.github.io/wasm-rustc/
+
 > **Disclaimer:** `wasm-rustc` is an independent, unofficial project and is not affiliated with or endorsed by the Rust Foundation.
 
 ## Architecture
@@ -17,7 +19,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the contract, patch set, 
 ## Quickstart
 
 ```sh
-# 1. Fast workspace checks (fmt, clippy, cargo-deny, patch provenance, unit tests)
+# 1. Fast workspace checks (fmt, clippy, cargo-deny, patch provenance, upstream locks, unit tests)
 cargo xtask check
 
 # 2. Fetch pinned upstream sources (rust 1.100.1, clif-to-wasm, wild)
@@ -27,12 +29,16 @@ cargo xtask fetch
 # 3. Build all three pure WASI compiler programs into build/programs/
 cargo xtask build all
 
+# 3b. Build the pure-browser Repl.it-style playground into build/web/
+cargo xtask build web
+python3 -m http.server 8765 --directory build/web
+
 # 4. Run read-only verification gates (zero external wasmtime CLI required)
 cargo xtask verify browser-surface   # WASI-only import audit + raw/compressed sizes
 cargo xtask verify corpus            # 63 differential programs vs native rustc 1.100.1
 cargo xtask verify tree              # 17-crate / 209k-line tree (regex, serde + serde_derive, serde_json, hashbrown)
 cargo xtask verify speed             # Output size + runtime benchmark on rp_tree_large.wasm
-cargo xtask verify repro             # Second-checkout byte-identical digest check (--full adds analyse.wasm)
+cargo xtask verify repro             # Two-checkout byte-identical check, one with a fresh CARGO_HOME (--full adds analyse.wasm)
 ```
 
 ## Releases

@@ -8,12 +8,15 @@ use wasm_rustc_contracts::{LinkerLint, NamedNativeLibrary, UnitIr};
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
+use rustc_metadata::creader::MetadataLoaderDyn;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OutputFilenames, OutputType};
 use rustc_session::{IncrCompSession, Session};
 
 use wasm_rustc_analyse_lower::backend::BackendSession;
+
+use crate::metadata_loader::StoreLibraries;
 
 /// What the link program needs to know about the crate, beyond its objects.
 #[derive(Clone, Debug, Default)]
@@ -41,19 +44,27 @@ pub struct Collected {
     pub crate_types: Vec<String>,
     /// The file of each Rust crate rustc would hand the linker, in its order (`crate::linked_crates`).
     pub linked_crate_files: Vec<PathBuf>,
-    /// Whether the backend's `link` ran: the compiler went all the way and a crate was produced.
+    /// Whether the backend heard the end of the crate (its `link`, or the join of its code when upstream calls no
+    /// `link`): the compiler went all the way and the crate compiled.
     pub linked: bool,
     /// Where rustc writes the crate's metadata under `--emit metadata`, set when analysis passed.
     pub metadata_file: Option<PathBuf>,
 }
 
 /// Shared between the driver and the backend it creates. The backend fills it during `link`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Sink {
     collected: Arc<Mutex<Collected>>,
+    /// Where the backend's metadata loader reads the libraries' metadata.
+    libraries: StoreLibraries,
 }
 
 impl Sink {
+    #[must_use]
+    pub fn new(libraries: StoreLibraries) -> Self {
+        Self { collected: Arc::default(), libraries }
+    }
+
     pub fn set_metadata(&self, metadata: &EncodedMetadata) {
         let bytes = metadata.full();
         if !bytes.is_empty() {
@@ -65,7 +76,8 @@ impl Sink {
         self.collected.lock().unwrap().units.push(unit);
     }
 
-    /// Records what the session and the crate say about linking, and that the backend's `link` was reached.
+    /// Records what the session and the crate say about linking, and that the backend's `link`, or the join of
+    /// its code, was reached. Both may come for one crate; the second records the same.
     ///
     /// Upstream turns each exported symbol into an `--export` argument for the linker process
     /// (`WasmLd::export_symbols`); here the names leave as data for the link program.
@@ -97,7 +109,7 @@ impl Sink {
         collected.link.link_args = link_args;
         collected.link.native_libraries = named.libraries;
         collected.crate_types = crate_info.crate_types.iter().map(ToString::to_string).collect();
-        collected.linked_crate_files = crate::linked_crates::files(crate_info);
+        collected.linked_crate_files = crate::linked_crates::files(sess, crate_info);
         collected.linked = true;
     }
 
@@ -143,9 +155,17 @@ impl wasm_rustc_analyse_lower::Deliver for Sink {
         self.push_unit(unit);
     }
 
+    fn joined(&self, sess: &Session, crate_info: &CrateInfo) {
+        self.set_link(sess, crate_info);
+    }
+
     fn finish(&self, sess: &Session, crate_info: &CrateInfo, metadata: &EncodedMetadata) {
         self.set_metadata(metadata);
         self.set_link(sess, crate_info);
+    }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.libraries.loader()
     }
 }
 
@@ -168,6 +188,10 @@ impl CodegenBackend for FrontOnly {
 
     fn target_cpu(&self, sess: &Session) -> String {
         sess.target.cpu.as_ref().to_owned()
+    }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.sink.libraries.loader()
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {

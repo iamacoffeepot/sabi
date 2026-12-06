@@ -204,15 +204,16 @@ impl Store {
         Ok(reached)
     }
 
-    /// The closure by reading and checking every member.
-    pub(crate) fn walk(&self, root: Digest) -> Result<BTreeSet<Digest>, StoreError> {
+    /// The closure by checking every member: a member whose checked record still stands (`kept.rs`) is not read,
+    /// and every other member is read, hashed and decoded, and its record written.
+    pub(crate) fn walk(&self, root: Digest, walk_started_secs: i64) -> Result<BTreeSet<Digest>, StoreError> {
         let mut reached = BTreeSet::new();
         let mut waiting = vec![root];
         while let Some(digest) = waiting.pop() {
             if !reached.insert(digest) {
                 continue;
             }
-            waiting.extend(self.citations(digest)?.into_iter().map(|reference| reference.digest));
+            waiting.extend(self.checked_citations(digest, walk_started_secs)?);
         }
         Ok(reached)
     }

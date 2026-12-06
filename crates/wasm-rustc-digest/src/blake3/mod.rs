@@ -3,6 +3,9 @@
 
 use crate::{DIGEST_BYTES, Digest};
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod simd;
+
 const BLOCK_BYTES: usize = 64;
 const CHUNK_BYTES: usize = 1024;
 
@@ -230,6 +233,17 @@ impl Hasher {
                 self.chunk = Chunk::new(chunks_so_far);
             }
 
+            // Four whole chunks at once, when more input follows them (the last chunk is finished only by `finish`).
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if self.chunk.filled() == 0 && input.len() > 4 * CHUNK_BYTES {
+                let counter = self.chunk.counter;
+                for (offset, value) in (0_u64..).zip(simd::four_chunks(input, counter)) {
+                    self.add_chunk(value, counter + offset + 1);
+                }
+                self.chunk = Chunk::new(counter + 4);
+                input = &input[4 * CHUNK_BYTES..];
+                continue;
+            }
             let take = (CHUNK_BYTES - self.chunk.filled()).min(input.len());
             self.chunk.update(&input[..take]);
             input = &input[take..];

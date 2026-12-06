@@ -1,0 +1,74 @@
+name: Deploy Playground to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - "crates/wasm-rustc-web/**"
+      - ".github/workflows/pages.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag holding prebuilt .wasm.gz assets"
+        required: false
+        default: "rustc-1.100.1"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build browser codec.wasm
+        run: |
+          rustup toolchain install
+          cargo build --release --target wasm32-unknown-unknown -p wasm-rustc-web
+
+      - name: Assemble static site with prebuilt release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || 'rustc-1.100.1' }}
+        run: |
+          mkdir -p _site/assets
+          cp -r web/* _site/
+          cp target/wasm32-unknown-unknown/release/wasm_rustc_web.wasm _site/assets/codec.wasm
+          touch _site/.nojekyll
+          gh release download "$RELEASE_TAG" \
+            --repo "${{ github.repository }}" \
+            --dir _site/assets \
+            --clobber \
+            --pattern "analyse.wasm.gz" \
+            --pattern "emit.wasm.gz" \
+            --pattern "link.wasm.gz" \
+            --pattern "sysroot.bundle.gz" \
+            --pattern "manifest.json"
+          ls -lh _site/ _site/assets/
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

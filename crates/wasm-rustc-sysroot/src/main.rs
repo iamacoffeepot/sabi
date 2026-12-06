@@ -173,7 +173,7 @@ fn rlibs_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
 fn object_count(library: &Library) -> usize {
     match &library.code {
         LibraryCode::Objects { objects } => objects.len(),
-        LibraryCode::ProcMacro { .. } => 0,
+        LibraryCode::ProcMacro { .. } | LibraryCode::Metadata {} => 0,
     }
 }
 

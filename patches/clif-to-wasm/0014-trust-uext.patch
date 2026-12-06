@@ -1,0 +1,44 @@
+diff --git a/src/emit.rs b/src/emit.rs
+index e3e4f37..b019c18 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -238,7 +238,10 @@ impl<'ctx> Emitter<'ctx> {
+             self.global_set(sp);
+         }
+ 
+-        // Callers may pass arbitrary bits in the upper bits of narrow parameters.
++        // Callers may pass arbitrary bits in the upper bits of narrow
++        // parameters, except a `uext` one: every caller zero-extends it (LLVM
++        // for `zeroext`, and this crate's own calls keep narrow values
++        // zero-extended).
+         let entry = self.info.rpo[0];
+         for (i, &p) in func.dfg.block_params(entry).iter().enumerate() {
+             let bits = match func.dfg.value_type(p) {
+@@ -246,6 +249,10 @@ impl<'ctx> Emitter<'ctx> {
+                 types::I16 => 0xffff,
+                 _ => continue,
+             };
++            let extended = func.signature.params.get(i).is_some_and(|a| a.extension == ArgumentExtension::Uext);
++            if extended {
++                continue;
++            }
+             if self.info.is_live(p) {
+                 let l = Local(i as u32);
+                 self.local_get(l);
+@@ -862,8 +869,15 @@ impl<'ctx> Emitter<'ctx> {
+     pub(crate) fn call_result(&mut self, inst: Inst) -> Result<()> {
+         let dfg = &self.func.dfg;
+         let results = dfg.inst_results(inst);
++        // A `uext` result is already zero-extended by the callee.
++        let zero_extended = |j: usize| {
++            let returns = dfg.call_signature(inst).map(|sig| &dfg.signatures[sig].returns);
++            returns.and_then(|r| r.get(j)).is_some_and(|a| a.extension == ArgumentExtension::Uext)
++        };
+         if let &[r] = results {
+-            self.mask(dfg.value_type(r));
++            if !zero_extended(0) {
++                self.mask(dfg.value_type(r));
++            }
+             return Ok(());
+         }
+         if !results

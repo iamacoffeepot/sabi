@@ -19,6 +19,7 @@ use rustc_session::config::{Jobs, LinkerJobs, OutputType};
 use rustc_span::source_map::FileLoader;
 
 use wasm_rustc_contracts::UnitIr;
+use wasm_rustc_program::ProgramError;
 
 use crate::backend::{LinkDirectives, MakeBackend, Sink};
 use crate::diagnostics::{self, DiagnosticsBuffer};
@@ -26,6 +27,7 @@ use crate::ice_file::{self, IceFileOff};
 use crate::linked_crates;
 use crate::linker_lints;
 use crate::logger;
+use crate::metadata_loader::StoreFault;
 use crate::request::Request;
 use crate::source::TreeLoader;
 
@@ -84,9 +86,14 @@ const SINGLE_THREADED: Jobs = Jobs { frontend: None, backend: None, linker: Link
 /// A panic that is not the compiler's own "fatal error" marker is an internal compiler error. Native rustc
 /// reports it on standard error and exits with status 101; here it is a status like the others, and the report is
 /// whatever upstream's panic hook wrote to standard error, which the caller holds.
-pub fn compile(request: Request, make_backend: MakeBackend) -> Outcome {
+///
+/// # Errors
+///
+/// The store read that failed when the compiler loaded a library's metadata (`crate::metadata_loader`): a broken
+/// input, which ends the run as a fault and never as a result.
+pub fn compile(request: Request, make_backend: MakeBackend) -> Result<Outcome, ProgramError> {
     let buffer = DiagnosticsBuffer::default();
-    let sink = Sink::default();
+    let sink = Sink::new(request.libraries.clone());
     let library_file_names = request.library_file_names.clone();
 
     diagnostics::collect_into(buffer.clone());
@@ -100,15 +107,19 @@ pub fn compile(request: Request, make_backend: MakeBackend) -> Outcome {
     // the program's own after this point is reported by the standard hook.
     drop(panic::take_hook());
 
-    // Whether a crate was produced is what the backend says: its `link` is the last thing upstream's driver does
-    // for a crate, and none of the branches that stop before it reach the backend at all. So no condition of
-    // upstream's driver is repeated here to tell "stopped" from "compiled".
+    // Whether the crate compiled is what the backend says: its `link` is the last thing upstream's driver does for
+    // a crate, or, when `--emit` asks for neither `link` nor `metadata` (`--emit=obj`), the join of its code, after
+    // which upstream calls no `link`. None of the branches that stop before codegen reach the backend at all. So
+    // no condition of upstream's driver is repeated here to tell "stopped" from "compiled".
     let collected = sink.take();
     let status = match ended {
         Ok(()) if collected.linked => Status::Compiled,
         Ok(()) => Status::Stopped,
         Err(payload) if payload.is::<FatalErrorMarker>() => Status::Errors,
-        Err(_) => Status::InternalError,
+        Err(payload) => match payload.downcast::<StoreFault>() {
+            Ok(fault) => return Err(fault.0),
+            Err(_) => Status::InternalError,
+        },
     };
 
     let compiled = status == Status::Compiled;
@@ -117,7 +128,7 @@ pub fn compile(request: Request, make_backend: MakeBackend) -> Outcome {
     } else {
         Vec::new()
     };
-    Outcome {
+    let outcome = Outcome {
         status,
         diagnostics: buffer.take(),
         metadata: collected.metadata.filter(|_| compiled),
@@ -126,7 +137,8 @@ pub fn compile(request: Request, make_backend: MakeBackend) -> Outcome {
         crate_types: if compiled { collected.crate_types } else { Vec::new() },
         linked_libraries,
         metadata_file: collected.metadata_file,
-    }
+    };
+    Ok(outcome)
 }
 
 /// Makes `directory` the working directory. It was made by the caller and stays for the run, so a failure is the

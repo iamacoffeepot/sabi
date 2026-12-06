@@ -8,6 +8,7 @@ use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_metadata::EncodedMetadata;
+use rustc_metadata::creader::MetadataLoaderDyn;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::{CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
@@ -36,8 +37,16 @@ pub trait Deliver {
     /// One lowered unit. Units arrive in ascending name order, the allocator shim's unit among them.
     fn unit(&self, unit: UnitIr);
 
+    /// What the linker needs to know, once every unit has arrived. Upstream calls the backend's `link` only when
+    /// `--emit` asks for `link` or `metadata` (`rustc_interface/src/queries.rs`, `Linker::link`), so for
+    /// `--emit=obj` alone this is the last the backend hears of a crate that compiled.
+    fn joined(&self, sess: &Session, crate_info: &CrateInfo);
+
     /// The crate's metadata and what the linker needs to know, once every unit has arrived.
     fn finish(&self, sess: &Session, crate_info: &CrateInfo, metadata: &EncodedMetadata);
+
+    /// The loader rustc reads the libraries' metadata through (`CodegenBackend::metadata_loader`).
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn>;
 }
 
 /// Lowers a crate to `UnitIr` artifacts.
@@ -69,6 +78,10 @@ fn unit(tcx: TyCtxt<'_>, name: &str, module: &RecordingModule, facts: &CrateFact
 impl<D: Deliver> CodegenBackend for LowerBackend<D> {
     fn name(&self) -> &'static str {
         "analyse-lower"
+    }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.deliver.metadata_loader()
     }
 
     #[cfg(not(rp_rust_before_1_100))]
@@ -154,10 +167,10 @@ impl<D: Deliver> CodegenBackend for LowerBackend<D> {
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
-        _sess: &Session,
+        sess: &Session,
         _incr_comp_session: Option<&IncrCompSession>,
         _outputs: &OutputFilenames,
-        _crate_info: &CrateInfo,
+        crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
         let lowered = ongoing_codegen
             .downcast::<LoweredCrate>()
@@ -165,6 +178,7 @@ impl<D: Deliver> CodegenBackend for LowerBackend<D> {
         for unit in lowered.units {
             self.deliver.unit(unit);
         }
+        self.deliver.joined(sess, crate_info);
 
         // The units have left through `deliver`; there are no object files for the session.
         (CompiledModules { modules: vec![], allocator_module: None }, WorkProductMap::default())

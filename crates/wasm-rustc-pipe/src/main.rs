@@ -25,8 +25,18 @@
 //! native command run outside the runner (`native.rs`), its `ran` line says `how=native-outside-runner`,
 //! and `--scratch` names the directory its run directories are made in.
 //!
-//! What a crate's types make of it (`request.rs`, `crate_end`, over the types analyse resolved, so a
-//! `#![crate_type]` attribute counts and `--crate-type` may be left out): a `bin` or a `cdylib` is linked; a `lib` or
+//! What `--emit` and a crate's types make of it (`request.rs`, `crate_end`, the rule of native rustc, over the
+//! `--emit` kinds and the types analyse resolved, so a `#![crate_type]` attribute counts and `--crate-type` may be
+//! left out). `--emit` first: with no kind that needs code (only `metadata`, `dep-info`, `mir`) the crate ends
+//! after analyse, `analysed units=0 ...`, except a `lib` or `rlib` asked for `metadata` (a check, what `cargo check`
+//! passes for a dependency): native rustc writes its `.rmeta`, so its metadata alone joins the libraries it was
+//! compiled against, `packed library-set=<digest> objects=0 code=metadata ...`. A crate checked against that set
+//! may use it; one that would link it is refused by rustc itself, as natively ("required to be available in rlib
+//! format"), because analyse shows rustc such a library as an `.rmeta` file. With code and no `link` (`obj`, beside `metadata` or not) every unit is
+//! emitted and nothing is linked or packed, whatever the types, as native rustc writes the objects and calls no
+//! linker: the line is `emitted objects=<count> ...`. `asm`, `llvm-ir`, `llvm-bc` and `thin-link-bitcode` are
+//! refused on the command line, naming the kind: no program writes them. With `link` (or no `--emit`, rustc's
+//! default) the types decide: a `bin` or a `cdylib` is linked; a `lib` or
 //! `rlib` that is neither is packed and never linked, as native rustc writes an `.rlib` and calls no linker;
 //! a crate of only other types (`proc-macro`, `dylib`, `staticlib`) ends when its units are emitted, with the
 //! line `emitted objects=<count> ...`, because the pipeline has no rule that links it.
@@ -69,7 +79,6 @@
 //! the `rp.module` artifact of digest `PROGRAM` already in the store. As for any library, `--extern NAME`
 //! makes it a direct dependency.
 //!
-//! `--emit` with no kind that needs code (only `metadata`, `dep-info`, `mir`) ends the crate the same way.
 //! `--stop-after analyse` runs analyse and nothing after it: the crate's line is `analysed units=<count> ...`
 //! when it compiled (what `rustc --emit=metadata` answers: does it compile, and what does it say), and
 //! `analyse-failed ...` as always when it did not. The programs file still names emit and link.
@@ -77,7 +86,9 @@
 //! Prints `input kind=... source=... options=... libraries=... digest=<the analyse input>` before anything
 //! runs (a run that is stopped from outside has left that much: the program's kept output is found by the
 //! input's digest), then one `ran` line per program run (`wall_millis=`, and `memory_bytes=`: the linear memory
-//! the module had grown to when it ended, 0 for a run that ran no module), then one line for the crate, status first:
+//! the module had grown to when it ended, 0 for a run that ran no module), then `emit-elapsed millis=<n>` (the wall time
+//! emit took, from the first emit run of each batch to the last: the runs' own `wall_millis` add up to more when
+//! they ran in parallel), then one line for the crate, status first:
 //! `linked module=<digest> ...`, `packed ...`, `emitted ...`, `analysed ...`, `analyse-failed ...`,
 //! `stopped ...` (rustc printed and stopped: `--version`, `--print`), `pack-failed ...`,
 //! `emit-refused ...` or `link-failed ...`. Each is a result: exit status 0 for all of them. `emit-refused` follows one `refused` line per thing emit could
@@ -87,7 +98,7 @@
 //! (a comparison with native rustc cannot compare a linker's wording, so it must know which they are).
 //! `--out-standard-output` receives what the crate printed on standard output (analyse's text, then
 //! link's: what `rustc --version` or `--print` answers) and `--out-standard-error` analyse's other text.
-//! `--out-objects DIR`, for a crate that ends `emitted` (a `proc-macro` crate), writes each unit's object as
+//! `--out-objects DIR`, for a crate that ends `emitted` (a `proc-macro` crate, or `--emit=obj`), writes each unit's object as
 //! `DIR/<unit name>.o` and the file `DIR/units`, those file names one per line in the order analyse listed
 //! the units. The unit names are rustc's codegen unit names, so the allocator shim is the one whose name has
 //! no `-cgu.<n>` (`<crate>.<hash>-cgu.<n>` are the crate's code). For any other end `DIR` is left empty.
@@ -305,6 +316,7 @@ fn print_report(report: &Report) {
             run.memory_bytes
         );
     }
+    println!("emit-elapsed millis={}", report.emit_elapsed_millis);
     let ran = report.runs.iter().filter(|run| run.how != How::Memoized).count();
     let counts = format!(
         "runs={} ran={ran} memoized={} analyse-diagnostics={} link-diagnostics={}",
@@ -321,6 +333,9 @@ fn print_report(report: &Report) {
         Finished::Analysed { units } => println!("analysed units={units} {counts}"),
         Finished::Packed { library_set, objects } => {
             println!("packed library-set={} objects={objects} {counts}", library_set.digest());
+        }
+        Finished::PackedMetadata { library_set } => {
+            println!("packed library-set={} objects=0 code=metadata {counts}", library_set.digest());
         }
         Finished::Emitted { objects } => println!("emitted objects={} {counts}", objects.len()),
         Finished::EmitRefused { refusals } => {
@@ -530,12 +545,11 @@ fn compile(arguments: &Arguments) -> Result<Result<(), PipeError>, String> {
         None => store.put_kind(&LibrarySet::default()).map_err(|error| error.to_string())?,
     };
     let libraries = with_proc_macros(&store, given, &arguments.proc_macros)?;
-    // Under `--emit` with no kind that needs code analyse writes no units, so nothing follows it.
-    let code_wanted = request::emit_needs_code(&options.emit);
-    let ends = if arguments.analyse_alone || !code_wanted {
+    let ends = if arguments.analyse_alone {
         Ends::Analysis
     } else {
-        Ends::ByCrateTypes(Packing { libraries, crate_name: options.crate_name.clone() })
+        let packing = Packing { libraries, crate_name: options.crate_name.clone() };
+        Ends::AsRustc { packing, emit: options.emit.clone() }
     };
     let libraries = with_direct_dependencies(&store, libraries, &arguments.externs)?;
     let options = store.put_kind(&options).map_err(|error| error.to_string())?;

@@ -1,0 +1,18 @@
+diff --git a/src/lower.rs b/src/lower.rs
+index f2ffc87..f1141e1 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -897,7 +897,12 @@ impl Emitter<'_> {
+         };
+         let m = self.memarg(off, flags, size);
+         self.ins(i(m));
+-        self.mask(ty);
++        // `load8_u` and `load16_u` already clear the bits above the narrow
++        // type; only a sign-extending load leaves bits to clear.
++        let zero_extended = matches!(op, Opcode::Load | Opcode::Uload8 | Opcode::Uload16);
++        if !zero_extended {
++            self.mask(ty);
++        }
+         Ok(())
+     }
+ 

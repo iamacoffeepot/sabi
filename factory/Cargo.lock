@@ -3436,6 +3436,8 @@ dependencies = [
  "rustc_session",
  "rustc_span",
  "rustc_structures",
+ "rustc_target",
+ "simd-adler32",
  "wasm-rustc-analyse-lower",
  "wasm-rustc-contracts",
  "wasm-rustc-macro-bridge",
@@ -3556,8 +3558,6 @@ dependencies = [
 [[package]]
 name = "wasmi_core"
 version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dff91fd40890cd8320b85e33c8fcb0568da7c50faef718d193aa4415c68e4e91"
 dependencies = [
  "libm",
 ]

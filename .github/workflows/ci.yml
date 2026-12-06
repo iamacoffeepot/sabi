@@ -35,6 +35,14 @@ jobs:
       - run: rustup toolchain install
       - run: cargo xtask check provenance
 
+  locks:
+    name: Upstream locks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - run: cargo xtask check locks
+
   deny:
     name: Deny
     runs-on: ubuntu-latest
@@ -70,7 +78,7 @@ jobs:
   ci-pass:
     name: CI pass
     if: always()
-    needs: [fmt, provenance, deny, clippy, test]
+    needs: [fmt, provenance, locks, deny, clippy, test]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs

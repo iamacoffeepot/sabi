@@ -23,7 +23,7 @@ const MAX_WASM_STACK_BYTES: usize = 64 << 20;
 const HOST_STACK_MARGIN_BYTES: usize = 16 << 20;
 
 /// Named in every cached compilation. Raise it when a setting below changes what compiled code is valid.
-const SETTINGS_REVISION: u32 = 1;
+pub const SETTINGS_REVISION: u32 = 1;
 
 /// The Wasmtime release the runner embeds, read from this crate's manifest, which pins it: the version is written
 /// in one place.
@@ -42,12 +42,21 @@ struct Switch {
     turn_on: fn(&mut Config),
 }
 
-const SWITCHES: [Switch; 3] = [
+const SWITCHES: [Switch; 4] = [
     Switch {
         method: "cranelift_nan_canonicalization",
         command_word: "nan-canonicalization",
         turn_on: |config| {
             config.cranelift_nan_canonicalization(true);
+        },
+    },
+    // Relaxed SIMD is on by Wasmtime's default already; it is named here so that a module using it is accepted by
+    // choice and the command is told so too. Its instructions give the proposal's deterministic results, below.
+    Switch {
+        method: "wasm_relaxed_simd",
+        command_word: "relaxed-simd",
+        turn_on: |config| {
+            config.wasm_relaxed_simd(true);
         },
     },
     Switch {
@@ -246,12 +255,15 @@ pub struct State {
     memory_limit_bytes: Option<u64>,
     /// The largest size the engine let the program's memory reach. A WASM memory never shrinks, so this is its size
     /// when the program stopped, and the run's peak.
-    memory_bytes: u64,
+    pub memory_bytes: u64,
+    /// Whether a growth of the program's memory was refused: past the runner's bound, past the memory type's
+    /// maximum, past what the engine's allocator holds for a memory (a pooling allocator's slot), or by the host.
+    pub memory_refused: bool,
 }
 
 impl State {
     pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
-        Self { wasi, memory_limit_bytes, memory_bytes: 0 }
+        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false }
     }
 }
 
@@ -265,6 +277,7 @@ impl ResourceLimiter for State {
     fn memory_growing(&mut self, _current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
         match self.memory_limit_bytes {
             Some(limit_bytes) if desired as u64 > limit_bytes => {
+                self.memory_refused = true;
                 Err(wasmtime::Error::new(MemoryBoundReached { wanted_bytes: desired, limit_bytes }))
             }
             _ => {
@@ -276,6 +289,13 @@ impl ResourceLimiter for State {
                 Ok(true)
             }
         }
+    }
+
+    /// The engine refused a growth this limiter let through: past the memory type's maximum or the allocator's
+    /// room, or the host had no memory to give. The program sees `memory.grow` fail and goes on as it chooses.
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.memory_refused = true;
+        Ok(())
     }
 
     fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
@@ -291,7 +311,7 @@ pub fn run(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> Resu
 }
 
 /// A thread with the stack a program needs, running `body`.
-fn on_thread<T: Send + 'static>(
+pub fn on_thread<T: Send + 'static>(
     engine: &Engine,
     module: &Module,
     body: impl FnOnce(&Engine, &Module) -> T + Send + 'static,
@@ -307,13 +327,18 @@ fn on_thread<T: Send + 'static>(
 
 /// One instance of the program, from instantiation to its stop.
 fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (Stop, Wasi, u64) {
-    let state = State { wasi, memory_limit_bytes: limits.memory_limit_bytes, memory_bytes: 0 };
-    let mut store = wasmtime::Store::new(engine, state);
+    let mut store = wasmtime::Store::new(engine, State::new(wasi, limits.memory_limit_bytes));
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let started = start(engine, module, &mut store, limits);
     let State { mut wasi, memory_bytes, .. } = store.into_data();
-    let stop = match started {
+    let stop = stopped(started, &mut wasi);
+    (stop, wasi, memory_bytes)
+}
+
+/// How an entry's call ended, as the run's stop.
+pub fn stopped(started: Result<(), Ended>, wasi: &mut Wasi) -> Stop {
+    match started {
         Ok(()) => Stop::Exited,
         Err(Ended::NeverRan(error)) => {
             Stop::Fault(Fault::new(reason(&error, FaultReason::ProgramInvalid), detail(&error)))
@@ -328,12 +353,11 @@ fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (St
                 Stop::Fault(Fault::new(reason(&error, FaultReason::Trapped), detail(&error)))
             }
         },
-    };
-    (stop, wasi, memory_bytes)
+    }
 }
 
 /// Why `start` did not return normally.
-enum Ended {
+pub enum Ended {
     /// The module did not instantiate or has no `_start`.
     NeverRan(wasmtime::Error),
     /// `_start` ran and stopped by an exit, a trap or a bound.
@@ -377,7 +401,7 @@ fn detail(error: &wasmtime::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ABSENT_COMMAND_WORDS, command_flags, settings, wasmtime_version};
+    use super::{ABSENT_COMMAND_WORDS, Limits, command_flags, engine, settings, wasmtime_version};
 
     #[test]
     fn the_settings_printed_are_the_ones_the_engine_was_built_and_configured_with() {
@@ -407,5 +431,43 @@ mod tests {
         }
         assert!(flags.contains(&"exceptions=y".to_string()), "{flags:?}");
         assert_eq!(flags.iter().filter(|word| *word == "-W").count() * 2, flags.len());
+    }
+
+    #[test]
+    fn a_relaxed_simd_instruction_gives_the_deterministic_result_on_any_host() {
+        // The bug this catches: the engine left to the host's fastest lowering of relaxed SIMD, so that a program
+        // compiled with it gives other bytes on another processor. `i32x4.relaxed_dot_i8x16_i7x16_add_s` of
+        // sixteen lanes of -128 by sixteen lanes of -128 plus zero is four products of 16384 a lane, 65536, in the
+        // deterministic profile; x86's `pmaddubsw` lowering gives -65536, and a 16-bit intermediate sum gives
+        // -65536 too.
+        let operand = |byte: u8| [[0xfd, 0x0c].as_slice(), &[byte; 16]].concat();
+        let body = [
+            [0x00].as_slice(),
+            &operand(0x80),
+            &operand(0x80),
+            &operand(0x00),
+            &[0xfd, 0x93, 0x02, 0x0b], // i32x4.relaxed_dot_i8x16_i7x16_add_s, end
+        ]
+        .concat();
+        let body_bytes = u8::try_from(body.len()).expect("the body is a few dozen bytes");
+        let module_bytes = [
+            [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00].as_slice(), // the header
+            &[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b],                 // one type: no parameter, one v128 result
+            &[0x03, 0x02, 0x01, 0x00],                                   // one function of that type
+            &[0x07, 0x07, 0x01, 0x03, b'd', b'o', b't', 0x00, 0x00],     // exported as `dot`
+            &[0x0a, body_bytes + 2, 0x01, body_bytes],                   // one body of that length
+            &body,
+        ]
+        .concat();
+
+        let engine = engine(Limits { fuel: None, memory_limit_bytes: None }).expect("the engine builds");
+        let module = wasmtime::Module::new(&engine, &module_bytes).expect("a relaxed-simd module is accepted");
+        let mut store = wasmtime::Store::new(&engine, ());
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).expect("it instantiates");
+        let dot = instance.get_typed_func::<(), wasmtime::V128>(&mut store, "dot").expect("it exports `dot`");
+        let lanes = dot.call(&mut store, ()).expect("it runs").as_u128().to_le_bytes();
+
+        // Tripwire: 65536 in each of the four 32-bit lanes, computed from the profile's definition above.
+        assert_eq!(lanes, [0, 0, 1, 0].repeat(4).as_slice(), "{lanes:02x?}");
     }
 }

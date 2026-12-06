@@ -1,0 +1,13 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/env.rs:61-80"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:140-150",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:560-575",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:85-160",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:400-415",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:960-990",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lower.rs:760-775",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole; it extends patch 0008; output size only (OS-2, round 1 seat os-emit, its 0003; the run-time gain the card expected was refuted in round 1). Calls of `memcpy`, `memmove` and `memset` (by name or as Cranelift libcalls) are written as `memory.copy` and `memory.fill` on the configured memory, as LLVM writes them; the objects already declare `bulk-memory`. `memory.copy` handles overlap, which covers `memmove`. When the returned destination is dead nothing is pushed and no `drop` is written; otherwise it is kept in a scratch local and pushed after the instruction. A call with another signature is refused. Like LLVM's lowering, the instruction traps on an out-of-bounds range even when the length is 0."
+filled_by = "patches/clif-to-wasm/0016-bulk-memory-calls-as-instructions.patch"
+guarded_by = "every corpus case and the 17-crate tree (verify corpus, verify tree), whose moves of large values are these calls"
+upstream_candidate = true

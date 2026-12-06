@@ -1,0 +1,223 @@
+# 0120-wasm-relaxed-simd-deterministic: the LLVM names of core::arch::wasm32 relaxed_simd.rs, lowered lane by lane to the deterministic profile's results.
+# Applies on top of 0115. Its commits, oldest first:
+#   rustc_codegen_cranelift: lane-by-lane lowering of the 20 stable relaxed WASM SIMD LLVM names, deterministic profile
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs
+@@ -3,9 +3,16 @@
+ //! LLVM writes each as the one WebAssembly instruction of the same name. This backend keeps a
+ //! vector in memory and works on its lanes, as `llvm_x86.rs` does for the x86 names, so each arm
+ //! computes per lane what the instruction computes (WebAssembly 2.0, section 4.3.2, "Vector
+-//! Numerics"). The `llvm.wasm.relaxed.*` names of `relaxed_simd.rs` are not here: their results
+-//! are implementation-defined, and matching native rustc means matching the engine that runs the
+-//! module.
++//! Numerics").
++//!
++//! The `llvm.wasm.relaxed.*` names of `relaxed_simd.rs` are the relaxed-simd proposal's
++//! instructions. For some inputs the proposal lets an engine pick one of several results; its
++//! deterministic profile fixes one, and that is the one computed here, so that a module gives the
++//! same bytes on every host. It is the result Wasmtime gives under `relaxed_simd_deterministic`
++//! (`wasmtime-internal-cranelift` 48, `translate/code_translator.rs`, the `Relaxed` operators),
++//! which is how the runner runs native rustc's modules. Most are the plain instruction they relax:
++//! `swizzle`, `trunc_sat`, `min`, `max`, `q15mulr_sat_s` and `bitselect`; `madd` and `nmadd` are
++//! fused, one rounding; the dot products take both operands as signed.
+ 
+ use crate::intrinsics::*;
+ use crate::prelude::*;
+@@ -31,6 +38,27 @@
+     "llvm.wasm.extadd.pairwise.unsigned.v4i32",
+     "llvm.wasm.q15mulr.sat.signed",
+     "llvm.wasm.dot",
++    // `relaxed_simd.rs`, each lowered to the deterministic profile's result.
++    "llvm.wasm.relaxed.swizzle",
++    "llvm.wasm.relaxed.trunc.signed",
++    "llvm.wasm.relaxed.trunc.unsigned",
++    "llvm.wasm.relaxed.trunc.signed.zero",
++    "llvm.wasm.relaxed.trunc.unsigned.zero",
++    "llvm.wasm.relaxed.madd.v4f32",
++    "llvm.wasm.relaxed.nmadd.v4f32",
++    "llvm.wasm.relaxed.madd.v2f64",
++    "llvm.wasm.relaxed.nmadd.v2f64",
++    "llvm.wasm.relaxed.laneselect.v16i8",
++    "llvm.wasm.relaxed.laneselect.v8i16",
++    "llvm.wasm.relaxed.laneselect.v4i32",
++    "llvm.wasm.relaxed.laneselect.v2i64",
++    "llvm.wasm.relaxed.min.v4f32",
++    "llvm.wasm.relaxed.min.v2f64",
++    "llvm.wasm.relaxed.max.v4f32",
++    "llvm.wasm.relaxed.max.v2f64",
++    "llvm.wasm.relaxed.q15mulr.signed",
++    "llvm.wasm.relaxed.dot.i8x16.i7x16.signed",
++    "llvm.wasm.relaxed.dot.i8x16.i7x16.add.signed",
+ ];
+ 
+ pub(super) fn is_wasm_simd_intrinsic(intrinsic: &str) -> bool {
+@@ -44,8 +72,9 @@
+     ret: CPlace<'tcx>,
+ ) {
+     match intrinsic {
+-        // `i8x16.swizzle`: lane i is `a[s[i]]`, or 0 where `s[i]` is 16 or more.
+-        "llvm.wasm.swizzle" => {
++        // `i8x16.swizzle`: lane i is `a[s[i]]`, or 0 where `s[i]` is 16 or more. The relaxed
++        // swizzle's deterministic result is the same: 0 for every index from 16 up.
++        "llvm.wasm.swizzle" | "llvm.wasm.relaxed.swizzle" => {
+             intrinsic_args!(fx, args => (a, s); intrinsic);
+ 
+             let zero = fx.bcx.ins().iconst(types::I8, 0);
+@@ -61,7 +90,11 @@
+         }
+ 
+         // `v128.bitselect`: each bit from `a` where `c` has a one, from `b` where it has a zero.
+-        "llvm.wasm.bitselect.v16i8" => {
++        // `<shape>.relaxed_laneselect` may instead pick whole lanes by the top bit of each lane
++        // of `c`; its deterministic result is the bitwise select.
++        _ if intrinsic == "llvm.wasm.bitselect.v16i8"
++            || intrinsic.starts_with("llvm.wasm.relaxed.laneselect.") =>
++        {
+             intrinsic_args!(fx, args => (a, b, c); intrinsic);
+ 
+             simd_trio_for_each_lane(fx, a, b, c, ret, &|fx, _lane_ty, _res_lane_ty, a, b, c| {
+@@ -148,8 +181,9 @@
+         }
+ 
+         // `i16x8.q15mulr_sat_s`: `(a * b + 0x4000) >> 15`, saturated to 16 bits. Only
+-        // `-32768 * -32768` leaves the range, and only upwards, so one `smin` saturates.
+-        "llvm.wasm.q15mulr.sat.signed" => {
++        // `-32768 * -32768` leaves the range, and only upwards, so one `smin` saturates. The
++        // relaxed form may give -32768 there instead; its deterministic result saturates.
++        "llvm.wasm.q15mulr.sat.signed" | "llvm.wasm.relaxed.q15mulr.signed" => {
+             intrinsic_args!(fx, args => (a, b); intrinsic);
+ 
+             simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a, b| {
+@@ -187,6 +221,131 @@
+             }
+         }
+ 
++        // `i32x4.relaxed_trunc_f32x4_<sign>`: out of range and NaN lanes may give the
++        // implementation's value; the deterministic result is `i32x4.trunc_sat_f32x4_<sign>`,
++        // saturated, with 0 for NaN.
++        "llvm.wasm.relaxed.trunc.signed" | "llvm.wasm.relaxed.trunc.unsigned" => {
++            intrinsic_args!(fx, args => (v); intrinsic);
++
++            let signed = intrinsic == "llvm.wasm.relaxed.trunc.signed";
++            simd_for_each_lane(fx, v, ret, &|fx, _lane_ty, _res_lane_ty, lane| {
++                if signed {
++                    fx.bcx.ins().fcvt_to_sint_sat(types::I32, lane)
++                } else {
++                    fx.bcx.ins().fcvt_to_uint_sat(types::I32, lane)
++                }
++            });
++        }
++
++        // `i32x4.relaxed_trunc_f64x2_<sign>_zero`: the two `f64` lanes converted as
++        // `i32x4.trunc_sat_f64x2_<sign>_zero` does, the deterministic result, and two zero lanes.
++        "llvm.wasm.relaxed.trunc.signed.zero" | "llvm.wasm.relaxed.trunc.unsigned.zero" => {
++            intrinsic_args!(fx, args => (v); intrinsic);
++
++            let signed = intrinsic == "llvm.wasm.relaxed.trunc.signed.zero";
++            let (lane_count, _lane_ty) = v.layout().ty.simd_size_and_type(fx.tcx);
++            let (ret_lane_count, ret_lane_ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
++            assert_eq!(lane_count * 2, ret_lane_count);
++            let ret_lane_layout = fx.layout_of(ret_lane_ty);
++            for lane in 0..ret_lane_count {
++                let res = if lane < lane_count {
++                    let value = v.value_lane(fx, lane).load_scalar(fx);
++                    if signed {
++                        fx.bcx.ins().fcvt_to_sint_sat(types::I32, value)
++                    } else {
++                        fx.bcx.ins().fcvt_to_uint_sat(types::I32, value)
++                    }
++                } else {
++                    fx.bcx.ins().iconst(types::I32, 0)
++                };
++                ret.place_lane(fx, lane).write_cvalue(fx, CValue::by_val(res, ret_lane_layout));
++            }
++        }
++
++        // `<shape>.relaxed_madd` is `a * b + c` and `<shape>.relaxed_nmadd` is `-(a * b) + c`,
++        // with one rounding or two; the deterministic result is fused, one rounding.
++        _ if intrinsic.starts_with("llvm.wasm.relaxed.madd.")
++            || intrinsic.starts_with("llvm.wasm.relaxed.nmadd.") =>
++        {
++            intrinsic_args!(fx, args => (a, b, c); intrinsic);
++
++            let negated = intrinsic.starts_with("llvm.wasm.relaxed.nmadd.");
++            simd_trio_for_each_lane(fx, a, b, c, ret, &|fx, _lane_ty, _res_lane_ty, a, b, c| {
++                let a = if negated { fx.bcx.ins().fneg(a) } else { a };
++                fx.bcx.ins().fma(a, b, c)
++            });
++        }
++
++        // `<shape>.relaxed_min` and `<shape>.relaxed_max` may differ from `min` and `max` on NaN
++        // and on zeros of both signs; the deterministic result is `min` and `max`, Cranelift's
++        // `fmin` and `fmax` as for `llvm.minimum` and `llvm.maximum`.
++        _ if intrinsic.starts_with("llvm.wasm.relaxed.min.")
++            || intrinsic.starts_with("llvm.wasm.relaxed.max.") =>
++        {
++            intrinsic_args!(fx, args => (a, b); intrinsic);
++
++            let minimum = intrinsic.starts_with("llvm.wasm.relaxed.min.");
++            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a, b| {
++                if minimum { fx.bcx.ins().fmin(a, b) } else { fx.bcx.ins().fmax(a, b) }
++            });
++        }
++
++        // `i16x8.relaxed_dot_i8x16_i7x16_s`: lane i is `a[2i] * b[2i] + a[2i + 1] * b[2i + 1]`.
++        // `b` may be taken as unsigned where its lanes leave 0..=127; the deterministic result
++        // takes both as signed, each product in 16 bits and the sum wrapping in 16 bits.
++        "llvm.wasm.relaxed.dot.i8x16.i7x16.signed" => {
++            intrinsic_args!(fx, args => (a, b); intrinsic);
++
++            let (lane_count, _lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
++            let (ret_lane_count, ret_lane_ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
++            assert_eq!(lane_count, ret_lane_count * 2);
++            let ret_lane_layout = fx.layout_of(ret_lane_ty);
++            for lane in 0..ret_lane_count {
++                let mut sum = fx.bcx.ins().iconst(types::I16, 0);
++                for half in [lane * 2, lane * 2 + 1] {
++                    let product = signed_product(fx, a, b, half, types::I16);
++                    sum = fx.bcx.ins().iadd(sum, product);
++                }
++                ret.place_lane(fx, lane).write_cvalue(fx, CValue::by_val(sum, ret_lane_layout));
++            }
++        }
++
++        // `i32x4.relaxed_dot_i8x16_i7x16_add_s`: lane i is the sum of the four products
++        // `a[j] * b[j]` for j in 4i..4i + 4, plus `c[i]`. As above both are signed in the
++        // deterministic result, and the four products are summed exactly in 32 bits, with no
++        // 16-bit intermediate; the addition of `c` wraps.
++        "llvm.wasm.relaxed.dot.i8x16.i7x16.add.signed" => {
++            intrinsic_args!(fx, args => (a, b, c); intrinsic);
++
++            let (lane_count, _lane_ty) = a.layout().ty.simd_size_and_type(fx.tcx);
++            let (ret_lane_count, ret_lane_ty) = ret.layout().ty.simd_size_and_type(fx.tcx);
++            assert_eq!(lane_count, ret_lane_count * 4);
++            let ret_lane_layout = fx.layout_of(ret_lane_ty);
++            for lane in 0..ret_lane_count {
++                let mut sum = c.value_lane(fx, lane).load_scalar(fx);
++                for quarter in lane * 4..lane * 4 + 4 {
++                    let product = signed_product(fx, a, b, quarter, types::I32);
++                    sum = fx.bcx.ins().iadd(sum, product);
++                }
++                ret.place_lane(fx, lane).write_cvalue(fx, CValue::by_val(sum, ret_lane_layout));
++            }
++        }
++
+         _ => unreachable!("{intrinsic} is not in WASM_SIMD_INTRINSICS"),
+     }
+ }
++
++/// Lane `lane` of `a` times lane `lane` of `b`, each sign-extended to `wide_ty` first.
++fn signed_product<'tcx>(
++    fx: &mut FunctionCx<'_, '_, 'tcx>,
++    a: CValue<'tcx>,
++    b: CValue<'tcx>,
++    lane: u64,
++    wide_ty: Type,
++) -> Value {
++    let a_lane = a.value_lane(fx, lane).load_scalar(fx);
++    let b_lane = b.value_lane(fx, lane).load_scalar(fx);
++    let a_lane = fx.bcx.ins().sextend(wide_ty, a_lane);
++    let b_lane = fx.bcx.ins().sextend(wide_ty, b_lane);
++    fx.bcx.ins().imul(a_lane, b_lane)
++}

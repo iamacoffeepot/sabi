@@ -12,6 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use wasm_rustc_contracts::{
     AnalyseInput, AnalyseOutcome, AnalyseResult, CrateMetadata, Diagnostics, EmitOutcome, EmitResult, ErasedRef,
@@ -94,7 +95,8 @@ pub enum Finished {
     /// rustc stopped early with no error (`--version`, `--print`, `--explain`, `--help`): what it had to
     /// say is the result's printed output, nothing was lowered, and natively no output file is written.
     Stopped,
-    /// The crate compiled and the caller asked for analysis alone: no unit was announced.
+    /// The crate compiled and the caller asked for analysis alone, or `--emit` asked for no code: no unit was
+    /// announced.
     Analysed {
         units: usize,
     },
@@ -103,10 +105,16 @@ pub enum Finished {
         library_set: Ref<LibrarySet>,
         objects: usize,
     },
+    /// A library crate checked (`--emit=metadata`): its metadata alone joined the libraries it was compiled
+    /// against, as native rustc's `.rmeta` (`LibraryCode::Metadata`). No unit was announced.
+    PackedMetadata {
+        library_set: Ref<LibrarySet>,
+    },
     /// A library crate that names a `static` library the build was not given: nothing is packed, and the
     /// crate's diagnostics end with rustc's own error for it (`Report::pack_diagnostics`).
     PackFailed,
-    /// A crate of no type the pipeline links or packs: every unit has its object and nothing follows.
+    /// A crate whose `--emit` asks for no `link`, or of no type the pipeline links or packs: every unit has its
+    /// object and nothing follows.
     Emitted {
         /// Each unit with its object, in the order analyse listed the units.
         objects: Vec<UnitObject>,
@@ -129,6 +137,9 @@ pub struct UnitObject {
 
 pub struct Report {
     pub runs: Vec<RunRecord>,
+    /// Wall time from the start of the first emit run of each batch to the end of its last, summed over batches:
+    /// the time emit took, where the runs' own `wall_millis` add up to more when they ran in parallel.
+    pub emit_elapsed_millis: u64,
     pub finished: Finished,
     pub analyse_diagnostics: Vec<String>,
     /// What the pipeline itself wrote when it could not pack the crate, in rustc's words (`natives.rs`).
@@ -145,9 +156,9 @@ pub struct Report {
 
 /// How far the crate goes.
 pub enum Ends {
-    /// As far as the crate types analyse resolved take it (`request::crate_end`); a library is packed as
-    /// `packing` says.
-    ByCrateTypes(Packing),
+    /// As far as native rustc takes it (`request::crate_end`): by the `--emit` kinds, then by the crate types
+    /// analyse resolved; a library is packed as `packing` says.
+    AsRustc { packing: Packing, emit: Vec<String> },
     /// Nothing after analyse (`wasm-rustc-pipe --stop-after analyse`).
     Analysis,
 }
@@ -166,7 +177,7 @@ enum End {
     Link(LinkOutput),
     /// A library for other crates to be compiled and linked against.
     Library(Packing),
-    /// Nothing after emit: a crate of no type that is linked or packed.
+    /// Nothing after emit: `--emit` asks for no `link`, or the crate has no type that is linked or packed.
     Objects,
 }
 
@@ -205,6 +216,7 @@ pub struct Reactor<'a> {
     waiting: VecDeque<ErasedRef>,
     stage: Stage,
     runs: Vec<RunRecord>,
+    emit_elapsed_millis: u64,
     analyse_diagnostics: Vec<String>,
     pack_diagnostics: Vec<String>,
     link_diagnostics: Vec<String>,
@@ -257,6 +269,7 @@ impl<'a> Reactor<'a> {
             waiting: VecDeque::new(),
             stage: Stage::Analysing,
             runs: Vec::new(),
+            emit_elapsed_millis: 0,
             analyse_diagnostics: Vec::new(),
             pack_diagnostics: Vec::new(),
             link_diagnostics: Vec::new(),
@@ -303,6 +316,7 @@ impl<'a> Reactor<'a> {
         match self.stage {
             Stage::Done(finished) => Ok(Report {
                 runs: self.runs,
+                emit_elapsed_millis: self.emit_elapsed_millis,
                 finished,
                 analyse_diagnostics: self.analyse_diagnostics,
                 pack_diagnostics: self.pack_diagnostics,
@@ -317,6 +331,13 @@ impl<'a> Reactor<'a> {
 
     /// Runs a batch of independent `emit` units in parallel, recording results in input order.
     fn run_emit_batch(&mut self, rule: &Rule, units: &[Digest]) -> Result<Vec<(Digest, Digest)>, PipeError> {
+        let started = Instant::now();
+        let results = self.run_emit_units(rule, units);
+        self.emit_elapsed_millis += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        results
+    }
+
+    fn run_emit_units(&mut self, rule: &Rule, units: &[Digest]) -> Result<Vec<(Digest, Digest)>, PipeError> {
         if units.len() <= 1 {
             let mut out = Vec::with_capacity(units.len());
             for &unit in units {
@@ -404,8 +425,8 @@ impl<'a> Reactor<'a> {
         self.standard_output = self.store.get_kind(result.standard_output).map_err(store_error)?.0;
         self.standard_error = self.store.get_kind(result.standard_error).map_err(store_error)?.0;
         self.outputs.clone_from(&result.outputs);
-        let packing = match &self.ends {
-            Ends::ByCrateTypes(packing) => packing.clone(),
+        let (packing, emit) = match &self.ends {
+            Ends::AsRustc { packing, emit } => (packing.clone(), emit.clone()),
             Ends::Analysis => {
                 self.stage = match result.outcome {
                     AnalyseOutcome::Failed {} => Stage::Done(Finished::AnalyseFailed),
@@ -419,14 +440,23 @@ impl<'a> Reactor<'a> {
             AnalyseOutcome::Failed {} => self.stage = Stage::Done(Finished::AnalyseFailed),
             AnalyseOutcome::Stopped {} => self.stage = Stage::Done(Finished::Stopped),
             AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries } => {
-                for unit in &units {
-                    self.waiting.push_back(unit.erase());
-                }
-                let end = match request::crate_end(&crate_types) {
+                let end = match request::crate_end(&crate_types, &emit) {
+                    CrateEnd::Analysis => {
+                        self.stage = Stage::Done(Finished::Analysed { units: units.len() });
+                        return Ok(());
+                    }
+                    CrateEnd::Metadata => {
+                        let library_set = self.pack(&packing, metadata, LibraryCode::Metadata {})?;
+                        self.stage = Stage::Done(Finished::PackedMetadata { library_set });
+                        return Ok(());
+                    }
                     CrateEnd::Module(output) => End::Link(output),
                     CrateEnd::Library => End::Library(packing),
                     CrateEnd::Objects => End::Objects,
                 };
+                for unit in &units {
+                    self.waiting.push_back(unit.erase());
+                }
                 self.stage = Stage::Emitting(Box::new(Compiled {
                     end,
                     metadata,
@@ -498,19 +528,9 @@ impl<'a> Reactor<'a> {
                     }
                 }
                 let packed = objects.len();
-                let library = Library {
-                    crate_name: crate_name.clone(),
-                    extern_name: None,
-                    metadata: compiled.metadata,
-                    code: LibraryCode::Objects { objects },
-                    // A diagnostic of a crate that uses this one may quote this crate's text.
-                    source: Some(self.input.source),
-                };
-                let mut set = self.store.get_kind(*libraries).map_err(store_error)?;
-                set.libraries.push(library);
-                set.libraries
-                    .sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
-                let library_set = self.store.put_kind(&set).map_err(store_error)?;
+                let packing = Packing { libraries: *libraries, crate_name: crate_name.clone() };
+                let metadata = compiled.metadata;
+                let library_set = self.pack(&packing, metadata, LibraryCode::Objects { objects })?;
                 self.stage = Stage::Done(Finished::Packed { library_set, objects: packed });
                 return Ok(());
             }
@@ -531,9 +551,8 @@ impl<'a> Reactor<'a> {
         // A link reads only each library's name and objects, so its input cites that much of the set and no more:
         // the crates analyse says rustc links, in rustc's order.
         let library_set = self.store.get_kind(self.input.libraries).map_err(store_error)?;
-        let linked = LinkLibraries::of(&library_set, &compiled.linked_libraries).map_err(|index| {
-            store_error(format!("analyse links library {index}, which the library set does not hold"))
-        })?;
+        let linked = LinkLibraries::of(&library_set, &compiled.linked_libraries)
+            .map_err(|unlinkable| store_error(format!("analyse links {unlinkable}")))?;
         let libraries = self.store.put_kind(&linked).map_err(store_error)?;
 
         let named = self.natives.for_link(&compiled.directives.native_libraries);
@@ -551,6 +570,27 @@ impl<'a> Reactor<'a> {
         self.waiting.push_back(reference.erase());
         self.stage = Stage::Linking;
         Ok(())
+    }
+
+    /// The set `packing` names with this crate added under its name: its metadata, `code`, and its source, so that a
+    /// diagnostic of a crate that uses this one may quote this crate's text.
+    fn pack(
+        &self,
+        packing: &Packing,
+        metadata: Ref<CrateMetadata>,
+        code: LibraryCode,
+    ) -> Result<Ref<LibrarySet>, PipeError> {
+        let library = Library {
+            crate_name: packing.crate_name.clone(),
+            extern_name: None,
+            metadata,
+            code,
+            source: Some(self.input.source),
+        };
+        let mut set = self.store.get_kind(packing.libraries).map_err(store_error)?;
+        set.libraries.push(library);
+        set.libraries.sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
+        self.store.put_kind(&set).map_err(store_error)
     }
 
     /// Join: a link result ends the crate.

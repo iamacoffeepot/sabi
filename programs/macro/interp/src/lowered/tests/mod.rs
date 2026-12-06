@@ -298,6 +298,26 @@ fn an_exception_out_of_the_start_function_fails_the_start() {
     assert!(started(&module).is_err());
 }
 
+/// Would catch: a function body with SIMD operators or a `v128` local that the rewriting cannot read (the unwinding
+/// sysroot is compiled with simd128, so every macro program links such bodies), or one whose SIMD bytes it does
+/// not copy as they are.
+#[test]
+fn simd_operators_and_a_v128_local_are_kept_through_the_rewriting() {
+    let run = body(&[1, 1, V128], &[
+        &[BLOCK, I32],
+        &[TRY_TABLE, EMPTY, 1, CATCH, 0, 0],
+        &[I32_CONST, 5, SIMD, 0x0f, LOCAL_SET, 0],
+        &[LOCAL_GET, 0, LOCAL_GET, 0, SIMD, 0x6e, SIMD, 0x15, 3],
+        &[THROW, 0],
+        &[END],
+        &[I32_CONST, 0, END],
+    ]);
+
+    let ran = call(&fixture(vec![(RETURNS, run)]), "run");
+
+    assert_eq!(ran.result, Ok(10));
+}
+
 /// Would catch: a module with no exception handling rewritten anyway (the cost of the rewriting paid by every
 /// program built to abort, and its bytes changed).
 #[test]

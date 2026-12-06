@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::command::{self, workspace_root};
 use crate::provenance;
+use crate::upstream_locks;
 
 /// Individual verification gates run by `cargo xtask check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,11 +14,12 @@ pub enum CheckStep {
     Clippy,
     Deny,
     Provenance,
+    Locks,
     Test,
 }
 
 impl CheckStep {
-    const ALL: [Self; 5] = [Self::Fmt, Self::Clippy, Self::Deny, Self::Provenance, Self::Test];
+    const ALL: [Self; 6] = [Self::Fmt, Self::Clippy, Self::Deny, Self::Provenance, Self::Locks, Self::Test];
 
     fn parse(name: &str) -> Result<Self, String> {
         match name {
@@ -25,6 +27,7 @@ impl CheckStep {
             "clippy" => Ok(Self::Clippy),
             "deny" => Ok(Self::Deny),
             "provenance" => Ok(Self::Provenance),
+            "locks" => Ok(Self::Locks),
             "test" => Ok(Self::Test),
             other => Err(format!("unknown check step `{other}`")),
         }
@@ -36,6 +39,7 @@ impl CheckStep {
             Self::Clippy => "clippy",
             Self::Deny => "deny",
             Self::Provenance => "provenance",
+            Self::Locks => "locks",
             Self::Test => "test",
         }
     }
@@ -67,6 +71,7 @@ fn run_step(root: &Path, step: CheckStep) -> Result<(), String> {
         ),
         CheckStep::Deny => command::run_cargo(root, &["deny", "check"]),
         CheckStep::Provenance => provenance::check(root),
+        CheckStep::Locks => upstream_locks::check(root),
         CheckStep::Test => run_tests(root),
     }
 }

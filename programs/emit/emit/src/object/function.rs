@@ -1,13 +1,18 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
+use super::bounds_fold;
+use super::inline::Inlinable;
+use super::loop_idiom;
+use super::promote;
 use super::symbols::{Declared, Symbols};
-use crate::unit_ir::{Function, FunctionEncoding, UnitIr};
+use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
 use clif_to_wasm::object_module::WasmObjectModule;
 use cranelift_codegen::Context;
-use cranelift_codegen::ir::{self, ExternalName, UserExternalName, UserFuncName};
-use cranelift_module::Module;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::{self, ExternalName, LibCall, Type, UserExternalName, UserFuncName};
+use cranelift_module::{FuncId, Module};
 use std::collections::BTreeMap;
 
 /// The namespaces `cranelift_module` gives a function body's names: functions in 0, data objects in 1.
@@ -17,13 +22,21 @@ const DATA_NAMESPACE: u32 = 1;
 /// A namespace no unit and no module uses, to hold names while they are being renumbered.
 const PARKED_NAMESPACE: u32 = u32::MAX;
 
-/// Defines one function: reads its body, points its names at the module's ids and compiles it.
-pub(super) fn define(
-    module: &mut WasmObjectModule,
-    _unit: &UnitIr,
-    symbols: &Symbols<'_>,
-    function: &Function,
-) -> Result<(), EmitError> {
+/// One function of the unit, read and renamed, not yet compiled.
+pub(super) struct Prepared {
+    /// The function's symbol name, for errors.
+    pub(super) name: String,
+    pub(super) id: FuncId,
+    /// Whether the linker may put another definition in this one's place (`Linkage::Preemptible`, a weak symbol):
+    /// such a body is never inlined, since the call may reach another.
+    pub(super) overridable: bool,
+    /// Whether the symbol is local to this unit (`Linkage::Local`), so no other unit can call it.
+    pub(super) local: bool,
+    pub(super) body: ir::Function,
+}
+
+/// Reads one function's body and points its names at the module's ids.
+pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function) -> Result<Prepared, EmitError> {
     let (name, declared) = symbols.defined(function.symbol, "a function")?;
     let Declared::Function { id, signature } = declared else {
         return Err(EmitError::WrongKind { symbol: name.to_owned(), wanted: "a function symbol" });
@@ -44,9 +57,80 @@ pub(super) fn define(
     renumber_names(name, symbols, &mut body)?;
     body.name = UserFuncName::user(FUNCTION_NAMESPACE, id.as_u32());
 
-    module
-        .define_function(*id, &mut Context::for_function(body))
-        .map_err(|error| EmitError::Function { symbol: name.to_owned(), reason: describe(&error) })
+    let linkage = unit.symbols[function.symbol as usize].linkage;
+    let overridable = linkage == Linkage::Preemptible;
+    let local = linkage == Linkage::Local;
+    Ok(Prepared { name: name.to_owned(), id: *id, overridable, local, body })
+}
+
+/// Whether the unit's functions are rewritten before the lowering.
+pub(super) enum Optimisation {
+    /// The unit is compiled without optimisation: every body is compiled as read.
+    Off,
+    /// The unit is optimised: each body takes in its small callees (`inline.rs`), promotes confined frame slots
+    /// (`promote.rs`), runs Cranelift's mid-end, then recognises loop idioms (`loop_idiom.rs`).
+    On { inlinable: Inlinable, pointer_type: Type, memset_id: Option<FuncId> },
+}
+
+/// Compiles one prepared function, rewritten first as `optimisation` says.
+///
+/// A body this program rewrote is checked by Cranelift's verifier before it is compiled, whatever the unit's flags say,
+/// so that a fault in the rewriting is a refusal and never a wrong module.
+pub(super) fn define(
+    module: &mut WasmObjectModule,
+    prepared: Prepared,
+    optimisation: &Optimisation,
+) -> Result<(), EmitError> {
+    let Prepared { name, id, body, .. } = prepared;
+    let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
+    let mut context = Context::for_function(body);
+    if let Optimisation::On { inlinable, pointer_type, memset_id } = optimisation {
+        let inlined =
+            inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
+        let promoted = promote::promote(&mut context.func);
+        let pre_folded = bounds_fold::fold(&mut context.func);
+        if pre_folded.branches > 0 {
+            context.compute_cfg();
+            context.compute_domtree();
+            context
+                .eliminate_unreachable_code(module.isa().flags())
+                .map_err(|error| failed(format!("dead-block cleanup after bounds fold: {error}")))?;
+        }
+        if inlined || promoted.slots > 0 || pre_folded.any() {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("pre-mid-end rewrites left an invalid function: {errors}")))?;
+        }
+        context
+            .optimize(module.isa(), &mut ControlPlane::default())
+            .map_err(|error| failed(format!("mid-end before loop idioms: {error}")))?;
+        let post_folded = bounds_fold::fold(&mut context.func);
+        if post_folded.branches > 0 {
+            context.compute_cfg();
+            context.compute_domtree();
+            context
+                .eliminate_unreachable_code(module.isa().flags())
+                .map_err(|error| failed(format!("dead-block cleanup after post-mid-end bounds fold: {error}")))?;
+        }
+        if post_folded.any() {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("post-mid-end bounds fold left an invalid function: {errors}")))?;
+        }
+        let memset_name = match memset_id {
+            Some(func_id) => {
+                let reference = context
+                    .func
+                    .declare_imported_user_function(UserExternalName::new(FUNCTION_NAMESPACE, func_id.as_u32()));
+                ExternalName::user(reference)
+            }
+            None => ExternalName::LibCall(LibCall::Memset),
+        };
+        let loops = loop_idiom::rewrite(&mut context.func, *pointer_type, &memset_name);
+        if loops.any() {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("loop idiom rewrite left an invalid function: {errors}")))?;
+        }
+    }
+    module.define_function(id, &mut context).map_err(|error| failed(describe(&error)))
 }
 
 /// A run of one function's code, and the unit's source location of the instruction it was lowered from.
@@ -62,7 +146,8 @@ pub(super) struct Run {
 /// For each function of the unit, in the unit's order, where the code of each of its instructions landed. The
 /// lowering reports this (patch 0003 to it); a function it did not define has no runs.
 pub(super) fn runs(module: &WasmObjectModule, unit: &UnitIr, symbols: &Symbols<'_>) -> Vec<Vec<Run>> {
-    let reported: BTreeMap<u32, &[BodySrcLoc]> = module.function_srclocs().iter().map(|(id, runs)| (id.as_u32(), runs.as_slice())).collect();
+    let reported: BTreeMap<u32, &[BodySrcLoc]> =
+        module.function_srclocs().iter().map(|(id, runs)| (id.as_u32(), runs.as_slice())).collect();
 
     let mut all = Vec::with_capacity(unit.functions.len());
     for function in &unit.functions {
@@ -72,7 +157,11 @@ pub(super) fn runs(module: &WasmObjectModule, unit: &UnitIr, symbols: &Symbols<'
         };
         let of_function = id.and_then(|id| reported.get(&id)).copied().unwrap_or_default();
         let runs = of_function.iter().map(|run| {
-            let location = if run.srcloc.is_default() { None } else { Some(run.srcloc.bits()) };
+            let location = if run.srcloc.is_default() {
+                None
+            } else {
+                Some(run.srcloc.bits())
+            };
             Run { offset_bytes: run.offset, location }
         });
         all.push(runs.collect());
@@ -106,9 +195,13 @@ fn bind_library_calls(symbol: &str, symbols: &Symbols<'_>, body: &mut ir::Functi
 
     let mut bound = Vec::new();
     for (reference, external) in body.dfg.ext_funcs.iter() {
-        let ExternalName::LibCall(libcall) = external.name else { continue };
+        let ExternalName::LibCall(libcall) = external.name else {
+            continue;
+        };
         let callee = library_names(libcall);
-        let Some((index, declared)) = symbols.global_function(&callee) else { continue };
+        let Some((index, declared)) = symbols.global_function(&callee) else {
+            continue;
+        };
         let called_as = &body.dfg.signatures[external.signature];
         let same_types = same_value_types(called_as, declared);
         if !same_types {
@@ -142,7 +235,8 @@ fn same_value_types(one: &ir::Signature, other: &ir::Signature) -> bool {
 /// The names move through a parked namespace first: a unit index and a module id are different numberings of the
 /// same namespace, so rewriting in place could give two names the same value halfway through.
 fn renumber_names(symbol: &str, symbols: &Symbols<'_>, body: &mut ir::Function) -> Result<(), EmitError> {
-    let references: Vec<_> = body.params.user_named_funcs().iter().map(|(reference, name)| (reference, name.clone())).collect();
+    let references: Vec<_> =
+        body.params.user_named_funcs().iter().map(|(reference, name)| (reference, name.clone())).collect();
 
     let mut renumbered = Vec::with_capacity(references.len());
     for (reference, name) in &references {

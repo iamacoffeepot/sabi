@@ -1,0 +1,7 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:1089-1095"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/base.rs:17-19",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). `codegen_panic_nounwind` passed `UnwindAction::Terminate` whatever the crate's panic strategy. With the backend's `unwinding` feature on (programs/analyse/lower/Cargo.toml), a `Terminate` action is a `try_call` whose catch names the exception tag `__cpp_exception`, which only an object that throws defines (clif-to-wasm 0004). No object of a `panic=abort` build throws, so a program holding such a call failed to link with `undefined symbol: __cpp_exception` and no diagnostic from analyse: every unsupported LLVM intrinsic, every monomorphised `assert_zero_valid` or `assert_inhabited` on a type that rejects the value (`mem::zeroed::<&T>()` on a dead path), `size_of_val` of an extern type, and 128-bit atomics. MIR built for a crate that does not unwind has no terminate edge there, and LLVM's path writes a plain call. The handler is now written only under `panic=unwind`; under `abort` and `immediate-abort` the call is plain, and the module no longer uses the exception-handling proposal for it. Taken from ft-open's version of round 1's two, which also covers `immediate-abort`."
+filled_by = "patches/rust/0114-panic-nounwind-plain-call-without-unwind.patch"
+upstream_candidate = true
