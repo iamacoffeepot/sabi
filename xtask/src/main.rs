@@ -1,10 +1,13 @@
 //! Workspace automation CLI (`cargo xtask ...`).
 
 mod build;
+mod build_analyse;
+mod build_sysroot;
 mod check;
 mod command;
 mod fetch;
 mod prepare;
+mod prepare_rust;
 mod provenance;
 mod toml_lite;
 mod upstreams;
@@ -67,7 +70,9 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         "-h" | "--help" | "help" => Ok(Action::Help),
         "build" => {
             if rest.len() > 1 {
-                return Err("`build` takes at most one target (`emit`, `link`, or `all`)".to_owned());
+                return Err(
+                    "`build` takes at most one target (`sysroot`, `emit`, `link`, `analyse`, or `all`)".to_owned()
+                );
             }
             let target = BuildTarget::parse(rest.first().map(String::as_str))?;
             Ok(Action::Build(target))
@@ -84,7 +89,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         }
         "prepare" => {
             if rest.len() > 1 {
-                return Err("`prepare` takes at most one target (`emit`, `link`, or `all`)".to_owned());
+                return Err("`prepare` takes at most one target (`emit`, `link`, `rust`, or `all`)".to_owned());
             }
             let target = PrepareTarget::parse(rest.first().map(String::as_str))?;
             Ok(Action::Prepare(target))
@@ -99,8 +104,8 @@ fn write_usage() {
         "Usage:\n  \
          cargo xtask check [fmt | clippy | deny | provenance | test]...\n  \
          cargo xtask fetch [rust | clif-to-wasm | wild]\n  \
-         cargo xtask prepare [emit | link | all]\n  \
-         cargo xtask build [emit | link | all]"
+         cargo xtask prepare [emit | link | rust | all]\n  \
+         cargo xtask build [sysroot | emit | link | analyse | all]"
     );
 }
 
@@ -135,9 +140,9 @@ mod tests {
         );
         assert_eq!(parse_args(&strings(&["fetch"])), Ok(Action::Fetch(None)));
         assert_eq!(parse_args(&strings(&["fetch", "wild"])), Ok(Action::Fetch(Some("wild".to_owned()))));
-        assert_eq!(parse_args(&strings(&["prepare", "emit"])), Ok(Action::Prepare(PrepareTarget::Emit)));
-        assert_eq!(parse_args(&strings(&["build", "link"])), Ok(Action::Build(BuildTarget::Link)));
-        assert_eq!(parse_args(&strings(&["build"])), Ok(Action::Build(BuildTarget::All)));
+        assert_eq!(parse_args(&strings(&["prepare", "rust"])), Ok(Action::Prepare(PrepareTarget::Rust)));
+        assert_eq!(parse_args(&strings(&["build", "analyse"])), Ok(Action::Build(BuildTarget::Analyse)));
+        assert_eq!(parse_args(&strings(&["build", "sysroot"])), Ok(Action::Build(BuildTarget::Sysroot)));
     }
 
     #[test]

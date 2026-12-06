@@ -1,4 +1,4 @@
 upstream = "rust@1.100.1:compiler/rustc_span/src/lib.rs:320-328"
 hole = "The derived Hash of InnerRealFileName, which hashes paths with the standard library's Hash for Path (library/std/src/path.rs:3799-3851); that feeds the hasher a rotated usize whose value differs between 32-bit and 64-bit hosts, so StableSourceFileId, crate metadata and the crate hash depended on the host the compiler ran on."
-filled_by = "programs/analyse/host/fills/rustc_span/path_hash.rs"
+filled_by = "programs/analyse/fills/rustc_span/path_hash.rs"
 upstream_candidate = true

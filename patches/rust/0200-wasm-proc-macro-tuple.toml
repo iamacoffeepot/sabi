@@ -1,4 +1,4 @@
 upstream = "rust@1.100.1:compiler/rustc_session/src/session.rs:1389-1389"
 hole = "The one target a proc macro crate may be built for and loaded from under -Z wasm-proc-macros, a string literal (wasm32-wasip2). Our macro programs are wasm32-wasip1 modules, and a compiler that is itself a wasm32-wasip1 module looks for proc macro crates of its own host tuple first."
-filled_by = "programs/analyse/host/fills/rustc_session/wasm_proc_macro_tuple.rs"
+filled_by = "programs/analyse/fills/rustc_session/wasm_proc_macro_tuple.rs"
 upstream_candidate = true

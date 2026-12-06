@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::command::workspace_root;
+use crate::prepare_rust;
 use crate::upstreams::{self, GitUpstream, Upstream};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrepareTarget {
     Emit,
     Link,
+    Rust,
     All,
 }
 
@@ -22,7 +24,8 @@ impl PrepareTarget {
             None | Some("all") => Ok(Self::All),
             Some("emit") => Ok(Self::Emit),
             Some("link") => Ok(Self::Link),
-            Some(other) => Err(format!("unknown prepare target `{other}` (expected emit, link, or all)")),
+            Some("rust") => Ok(Self::Rust),
+            Some(other) => Err(format!("unknown prepare target `{other}` (expected emit, link, rust, or all)")),
         }
     }
 }
@@ -35,12 +38,16 @@ pub fn run(target: PrepareTarget) -> Result<(), String> {
     match target {
         PrepareTarget::Emit => prepare_emit(&root, &upstream_base, &pinned),
         PrepareTarget::Link => prepare_link(&root, &upstream_base, &pinned),
+        PrepareTarget::Rust => prepare_rust::ensure(&root, &upstream_base, &pinned),
         PrepareTarget::All => {
             if root.join("programs/emit").is_dir() {
                 prepare_emit(&root, &upstream_base, &pinned)?;
             }
             if root.join("programs/link").is_dir() {
                 prepare_link(&root, &upstream_base, &pinned)?;
+            }
+            if root.join("factory").is_dir() {
+                prepare_rust::ensure(&root, &upstream_base, &pinned)?;
             }
             Ok(())
         }

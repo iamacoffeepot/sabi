@@ -5,5 +5,5 @@ also = [
     "rust@1.100.1:compiler/rustc_metadata/src/rmeta/decoder.rs:977-977",
 ]
 hole = "Loading native code by path: proc macro crates and codegen backends, through libloading in host_dylib.rs. The crate loader hands the fill the crate root in place of the stable crate id alone, and the root gains an accessor for the length of its macro list, which the linked program needs before it can return one client per macro."
-filled_by = "programs/analyse/host/fills/rustc_metadata/host_dylib.rs"
+filled_by = "programs/analyse/fills/rustc_metadata/host_dylib.rs"
 upstream_candidate = false

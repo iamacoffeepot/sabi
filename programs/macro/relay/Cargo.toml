@@ -1,0 +1,10 @@
+[package]
+name = "wasm-rustc-macro-relay"
+description = "Proc macro bridge server and slot allocator shared between analyse and the wasmi host."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+wasm-rustc-macro-abi = { path = "../abi" }

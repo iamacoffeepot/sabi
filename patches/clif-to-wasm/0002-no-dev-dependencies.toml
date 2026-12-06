@@ -1,4 +1,4 @@
 upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:Cargo.toml:29-47"
 hole = "The manifest's test-only dependencies (wasmtime 51, proptest, Cranelift 0.138 test crates) and its test and bench targets. We do not build upstream's tests, and leaving the section in puts those crates in our lockfile."
-filled_by = "programs/emit/check"
+filled_by = "patches/clif-to-wasm/0002-no-dev-dependencies.patch"
 upstream_candidate = false

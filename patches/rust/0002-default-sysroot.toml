@@ -1,4 +1,4 @@
 upstream = "rust@1.100.1:compiler/rustc_session/src/filesearch.rs:277-346"
 hole = "Finding the default sysroot from the path of the running library or executable; on WASI upstream's own branch returns an error that default_sysroot then unwraps."
-filled_by = "programs/analyse/host/fills/rustc_session/default_sysroot.rs"
+filled_by = "programs/analyse/fills/rustc_session/default_sysroot.rs"
 upstream_candidate = true

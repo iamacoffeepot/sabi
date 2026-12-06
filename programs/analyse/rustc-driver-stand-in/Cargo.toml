@@ -1,0 +1,13 @@
+[package]
+name = "rustc_driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "An empty crate with the name of upstream's rustc_driver, for crates written against rustc_private."
+
+[lib]
+path = "src/lib.rs"
+
+# Not a member of any workspace here: factory/bin/prepare-source copies this directory into the
+# patched tree as compiler/rustc_driver_stand_in, and it is depended on there.
+[workspace]
