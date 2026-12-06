@@ -38,6 +38,9 @@ pub(super) struct Promoted {
     pub(super) accesses: usize,
 }
 
+/// The pieces of each slot: the type accessed at each offset.
+type Pieces = BTreeMap<StackSlot, BTreeMap<i64, Type>>;
+
 /// One plain load or store through a slot address.
 #[derive(Clone, Copy)]
 struct Access {
@@ -208,7 +211,7 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
 }
 
 /// Every plain access through a slot address, the pieces of each slot by offset, and the slots that cannot be promoted.
-fn survey(func: &Function) -> (BTreeMap<Inst, Access>, BTreeMap<StackSlot, BTreeMap<i64, Type>>, BTreeSet<StackSlot>) {
+fn survey(func: &Function) -> (BTreeMap<Inst, Access>, Pieces, BTreeSet<StackSlot>) {
     let mut address_of: BTreeMap<Value, (StackSlot, i64)> = BTreeMap::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
@@ -219,7 +222,7 @@ fn survey(func: &Function) -> (BTreeMap<Inst, Access>, BTreeMap<StackSlot, BTree
     }
 
     let mut accesses = BTreeMap::new();
-    let mut pieces: BTreeMap<StackSlot, BTreeMap<i64, Type>> = BTreeMap::new();
+    let mut pieces: Pieces = BTreeMap::new();
     let mut escaped = BTreeSet::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
