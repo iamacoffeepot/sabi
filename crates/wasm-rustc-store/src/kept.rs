@@ -89,8 +89,8 @@ impl Store {
     }
 
     /// The digests one member cites. From its checked record when the member stands as it did when it was last
-    /// hashed: the record's first line is that standing, each further line a cited digest. Otherwise the member is
-    /// read, hashed and decoded, and a record is written when its change time is settled before the walk began.
+    /// hashed (`recorded_citations`). Otherwise the member is read, hashed and decoded, and a record is written when
+    /// its change time is settled before the walk began.
     ///
     /// Why: a closure's kept list is keyed by its root, and a driver that packs one more library into the set for
     /// every crate cites a new set each time, so every crate's first run walked, read and hashed the whole standard
@@ -98,14 +98,9 @@ impl Store {
     pub(crate) fn checked_citations(&self, digest: Digest, walk_started_secs: i64) -> Result<Vec<Digest>, StoreError> {
         let standing = self.standing(digest);
         if let Some(standing) = &standing
-            && let Ok(text) = fs::read_to_string(self.checked_path(digest))
-            && let Some((recorded, cited)) = text.split_once('\n')
-            && recorded == standing.text
+            && let Some(cited) = self.recorded_citations(digest, standing)
         {
-            let parsed: Option<Vec<Digest>> = cited.lines().map(Digest::from_hex).collect();
-            if let Some(cited) = parsed {
-                return Ok(cited);
-            }
+            return Ok(cited);
         }
 
         let cited: Vec<Digest> = self.citations(digest)?.into_iter().map(|reference| reference.digest).collect();
@@ -119,10 +114,23 @@ impl Store {
         Ok(cited)
     }
 
+    /// The citations a member's checked record holds, when the record was written for the member's present standing:
+    /// none when there is no record, it is for another standing, or it does not parse. Every line of a record ends in
+    /// a newline: the first is the standing, each further one a cited digest, so a member that cites nothing (most of
+    /// a library set: its source files) has a record of one line.
+    fn recorded_citations(&self, digest: Digest, standing: &Standing) -> Option<Vec<Digest>> {
+        let text = fs::read_to_string(self.checked_path(digest)).ok()?;
+        let (recorded, cited) = text.split_once('\n')?;
+        if recorded != standing.text {
+            return None;
+        }
+        cited.lines().map(Digest::from_hex).collect()
+    }
+
     fn keep_checked(&self, digest: Digest, standing: &Standing, cited: &[Digest]) -> Option<()> {
-        let mut text = standing.text.clone();
+        let mut text = format!("{}\n", standing.text);
         for reference in cited {
-            let _ = write!(text, "\n{reference}");
+            let _ = writeln!(text, "{reference}");
         }
         let path = self.checked_path(digest);
         fs::create_dir_all(path.parent()?).ok()?;
@@ -245,6 +253,36 @@ mod tests {
 
         assert!(store.kept_closure(source.digest()).is_none());
         assert!(matches!(store.closure(root.digest()), Err(StoreError::Corrupt(_))));
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    #[test]
+    fn a_settled_walk_records_every_member_and_a_changed_one_is_read_again() {
+        // The bugs this catches: a member that cites nothing (a source file) whose record never answers, so every
+        // walk reads, hashes and rewrites it (a library set's walk cost more with records than without), and a record
+        // still trusted after the member's bytes changed.
+        let store = scratch_store("checked");
+        let file = store.put_kind(&Blob(b"fn main() {}".to_vec())).unwrap();
+        let mut tree = SourceTree::default();
+        tree.files.insert("src/main.rs".to_string(), file);
+        let source = store.put_kind(&tree).unwrap();
+
+        // Every change time is settled before a walk said to start at the end of time.
+        let walked = store.walk(source.digest(), i64::MAX).unwrap();
+        assert_eq!(walked.len(), 2);
+        let leaf = store.standing(file.digest()).unwrap();
+        assert_eq!(store.recorded_citations(file.digest(), &leaf), Some(Vec::new()));
+        let parent = store.standing(source.digest()).unwrap();
+        assert_eq!(store.recorded_citations(source.digest(), &parent), Some(vec![file.digest()]));
+
+        let changed = store.path_of(file.digest());
+        let length = fs::metadata(&changed).unwrap().len();
+        fs::set_permissions(&changed, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&changed, vec![b'x'; usize::try_from(length).unwrap()]).unwrap();
+
+        let moved = store.standing(file.digest()).unwrap();
+        assert!(store.recorded_citations(file.digest(), &moved).is_none());
+        assert!(matches!(store.walk(source.digest(), i64::MAX), Err(StoreError::Corrupt(_))));
         let _ = fs::remove_dir_all(store.root());
     }
 }
