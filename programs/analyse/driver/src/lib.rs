@@ -24,6 +24,7 @@ extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
+extern crate rustc_target;
 
 // "The library the compiler lives in". In the factory workspace the name is given to the crate that completes the
 // compiler crates at the proc macro hole (see Cargo.toml); no item of it is named here.
@@ -37,6 +38,7 @@ mod ice_file;
 mod linked_crates;
 mod linker_lints;
 mod logger;
+pub mod metadata_loader;
 mod native_libraries;
 pub mod program;
 pub mod request;

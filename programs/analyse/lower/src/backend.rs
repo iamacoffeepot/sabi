@@ -8,6 +8,7 @@ use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_metadata::EncodedMetadata;
+use rustc_metadata::creader::MetadataLoaderDyn;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::mono::{CodegenUnitNameBuilder, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
@@ -38,6 +39,9 @@ pub trait Deliver {
 
     /// The crate's metadata and what the linker needs to know, once every unit has arrived.
     fn finish(&self, sess: &Session, crate_info: &CrateInfo, metadata: &EncodedMetadata);
+
+    /// The loader rustc reads the libraries' metadata through (`CodegenBackend::metadata_loader`).
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn>;
 }
 
 /// Lowers a crate to `UnitIr` artifacts.
@@ -69,6 +73,10 @@ fn unit(tcx: TyCtxt<'_>, name: &str, module: &RecordingModule, facts: &CrateFact
 impl<D: Deliver> CodegenBackend for LowerBackend<D> {
     fn name(&self) -> &'static str {
         "analyse-lower"
+    }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.deliver.metadata_loader()
     }
 
     #[cfg(not(rp_rust_before_1_100))]

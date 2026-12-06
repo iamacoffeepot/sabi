@@ -51,3 +51,4 @@ rustc_middle = { path = "../../../factory/rust/compiler/rustc_middle" }
 rustc_session = { path = "../../../factory/rust/compiler/rustc_session" }
 rustc_span = { path = "../../../factory/rust/compiler/rustc_span" }
 rustc_structures = { path = "../../../factory/rust/compiler/rustc_structures" }
+rustc_target = { path = "../../../factory/rust/compiler/rustc_target" }

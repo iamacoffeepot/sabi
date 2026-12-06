@@ -52,6 +52,7 @@ pub fn prepare(
         root: input.root.clone(),
         arguments,
         library_file_names: shown.file_names,
+        libraries: shown.libraries,
         output_directory: scratch.join(outputs::DIRECTORY),
     };
     Ok(Prepared::Request(request))
