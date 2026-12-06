@@ -40,3 +40,10 @@ package = "hashbrown"
 version = "0.16.1"
 commit = "1876e4f02708b93903d55ef598f68e82a826518f"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+
+[wasmi_core]
+kind = "crate"
+package = "wasmi_core"
+version = "2.0.5"
+commit = "b3e24c1ceb635df8248406784ff6970a550b8013"
+checksum = "dff91fd40890cd8320b85e33c8fcb0568da7c50faef718d193aa4415c68e4e91"

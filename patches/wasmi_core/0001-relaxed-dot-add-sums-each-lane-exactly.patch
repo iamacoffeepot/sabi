@@ -1,0 +1,28 @@
+# 0001-relaxed-dot-add-sums-each-lane-exactly: i32x4.relaxed_dot_i8x16_i7x16_add_s sums the four i8 * i8 products of each lane exactly in 32 bits,
+# as the relaxed SIMD proposal's deterministic profile does, instead of summing each pair in 16 bits with wrap first.
+diff -ruN a/src/simd.rs b/src/simd.rs
+--- a/src/simd.rs
++++ b/src/simd.rs
+@@ -1359,11 +1359,19 @@
+ /// # Note
+ ///
+ /// This is part of the `relaxed-simd` Wasm proposal.
++///
++/// Each `i32` lane is the exact sum of the four signed `i8 * i8` products covering it, as the
++/// proposal's deterministic profile computes it, then `c` is added with wrapping.
+ #[inline]
+ pub fn i32x4_relaxed_dot_i8x16_i7x16_add_s(lhs: V128, rhs: V128, c: V128) -> V128 {
+-    let dot = i16x8_relaxed_dot_i8x16_i7x16_s(lhs, rhs);
+-    let ext = i32x4_extadd_pairwise_i16x8_s(dot);
+-    i32x4_add(ext, c)
++    let lhs = I8x16::from_v128(lhs).0;
++    let rhs = I8x16::from_v128(rhs).0;
++    let dot = I32x4(array::from_fn(|i| {
++        (4 * i..4 * i + 4)
++            .map(|j| i32::from(lhs[j]) * i32::from(rhs[j]))
++            .sum()
++    }));
++    i32x4_add(dot.into_v128(), c)
+ }
+ 
+ /// Executes a Wasm `v128.bitselect` instruction.
