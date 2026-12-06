@@ -1,0 +1,151 @@
+diff --git a/src/emit.rs b/src/emit.rs
+index 1eb34f6..f3a3592 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -91,6 +91,9 @@ pub(crate) struct Emitter<'ctx> {
+     /// Operands of the instructions being lowered, outermost first, and a
+     /// `(next, end)` cursor into it for each active instruction.
+     operand_stack: Vec<Value>,
++    /// Set by [`Self::bulk_memory`] when it pushed no value for a dead
++    /// result, and cleared by [`Self::root`], which then writes no `drop`.
++    result_left_off: bool,
+     cursors: Vec<(usize, usize)>,
+     ops_tmp: Vec<Operand>,
+     /// Source location of the instruction whose own code is being emitted:
+@@ -150,6 +153,7 @@ impl<'ctx> Emitter<'ctx> {
+             body: Body::new(config.opts.use_tee),
+             extra: ExtraLocals::new(base),
+             operand_stack: Vec::new(),
++            result_left_off: false,
+             cursors: Vec::new(),
+             ops_tmp: Vec::new(),
+             srcloc: SourceLoc::default(),
+@@ -406,6 +410,49 @@ impl<'ctx> Emitter<'ctx> {
+         })
+     }
+ 
++    /// A call of `memcpy`, `memmove` or `memset` written as `memory.copy` or
++    /// `memory.fill`, its three arguments already on the stack. When the
++    /// returned destination is dead, nothing is pushed for it and `root`
++    /// writes no `drop`; otherwise the destination is kept in a scratch local
++    /// and pushed after the instruction.
++    pub(crate) fn bulk_memory(
++        &mut self,
++        which: crate::MemoryInstruction,
++        sig: &Signature,
++        inst: Inst,
++    ) -> Result<()> {
++        let (params, results) = wasm_types::wasm_signature(sig, &self.config.module)?;
++        let address = self.config.module.ptr_ty();
++        let value = if which == crate::MemoryInstruction::Fill { ValType::I32 } else { address };
++        let shaped = params == [address, value, address] && results == [address];
++        if !shaped {
++            return error::unsupported("bulk memory call with another signature");
++        }
++        let mem = self.config.module.memory_index.0;
++        let instruction = match which {
++            crate::MemoryInstruction::Copy => I::MemoryCopy {
++                src_mem: mem,
++                dst_mem: mem,
++            },
++            _ => I::MemoryFill(mem),
++        };
++        let destination = self.func.dfg.first_result(inst);
++        if !self.info.is_live(destination) {
++            self.ins(instruction);
++            self.result_left_off = true;
++            return Ok(());
++        }
++        let [d, s, n] = [self.scratch(address), self.scratch(value), self.scratch(address)];
++        self.local_set(n);
++        self.local_set(s);
++        self.local_tee(d);
++        self.local_get(s);
++        self.local_get(n);
++        self.ins(instruction);
++        self.local_get(d);
++        Ok(())
++    }
++
+     /// A call that is a memory instruction on memory 0: of the callee's
+     /// arguments, already on the stack, the first is the memory index and is
+     /// dropped.
+@@ -984,6 +1031,11 @@ impl<'ctx> Emitter<'ctx> {
+     pub fn root(&mut self, inst: Inst) -> Result<()> {
+         self.at(inst);
+         self.inst(inst)?;
++        // A bulk memory instruction whose dead result was never pushed.
++        let left_off = core::mem::replace(&mut self.result_left_off, false);
++        if left_off {
++            return Ok(());
++        }
+         for &r in self.func.dfg.inst_results(inst).iter().rev() {
+             let l = self.locals.local_of[r];
+             if l == Local::NONE {
+diff --git a/src/env.rs b/src/env.rs
+index f27db28..e4a6a76 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -71,6 +71,15 @@ pub enum MemoryInstruction {
+     /// `memory.grow`: the callee takes the memory index and a number of
+     /// pages, and returns the old size in pages or -1.
+     Grow,
++    /// `memory.copy` within memory 0: the callee (`memcpy`, `memmove`) takes
++    /// the destination, the source and the length in bytes, and returns the
++    /// destination. Unlike `Size` and `Grow` there is no memory index
++    /// argument.
++    Copy,
++    /// `memory.fill` of memory 0: the callee (`memset`) takes the
++    /// destination, the byte value (as `i32`) and the length in bytes, and
++    /// returns the destination.
++    Fill,
+ }
+ 
+ /// Resolves external references from a function to entities in the surrounding
+diff --git a/src/lower.rs b/src/lower.rs
+index f1141e1..57d8086 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -767,6 +767,10 @@ impl Emitter<'_> {
+                     if tail {
+                         return error::unsupported("tail call of a memory instruction");
+                     }
++                    let bulk = matches!(which, crate::MemoryInstruction::Copy | crate::MemoryInstruction::Fill);
++                    if bulk {
++                        return self.bulk_memory(which, sig, inst);
++                    }
+                     self.memory_instruction(which, sig, args.first().copied())?;
+                     return self.call_result(inst);
+                 }
+diff --git a/src/object_module.rs b/src/object_module.rs
+index 6734a38..7307d41 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -145,6 +145,11 @@ impl Default for ObjectOptions {
+                     "llvm.wasm.memory.grow.i32".to_string(),
+                     MemoryInstruction::Grow,
+                 ),
++                // The objects declare `bulk-memory`, as LLVM's do, and LLVM
++                // writes these calls as the instructions too.
++                ("memcpy".to_string(), MemoryInstruction::Copy),
++                ("memmove".to_string(), MemoryInstruction::Copy),
++                ("memset".to_string(), MemoryInstruction::Fill),
+             ],
+         }
+     }
+@@ -564,8 +569,13 @@ impl Env for ObjEnv<'_> {
+     }
+ 
+     fn memory_instruction(&mut self, name: Name<'_>) -> Result<Option<MemoryInstruction>> {
+-        let Name::User(u) = name else {
+-            return Ok(None);
++        let u = match name {
++            Name::User(u) => u,
++            Name::LibCall(lc) => {
++                let named = self.m.memory_instruction_of(&(self.m.libcall_names)(lc));
++                return Ok(named);
++            }
++            _ => return Ok(None),
+         };
+         if u.namespace != 0 {
+             return Ok(None);
