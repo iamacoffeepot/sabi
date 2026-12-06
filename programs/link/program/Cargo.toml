@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 wasm-rustc-contracts.workspace = true
 wasm-rustc-link-arguments.workspace = true
+wasm-rustc-link-fold.workspace = true
 wasm-rustc-link-module-check.workspace = true
 wasm-rustc-program.workspace = true
 # The pinned Wild linker, used as a library through its `FileSystem` socket. `bin/prepare-source`
