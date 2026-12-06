@@ -205,7 +205,7 @@ pub enum CrateEnd {
 /// that is both `rlib` and `cdylib` is linked and not packed; no program of ours needs both yet.
 ///
 /// A library asked for `metadata` and no code is packed with its metadata alone: native rustc writes its `.rmeta`
-/// (`rustc_interface/src/passes.rs`, `encode_and_write_metadata`, under `OutputType::Metadata`), which a later crate
+/// (`rustc_metadata/src/fs.rs`, `encode_and_write_metadata`, under `OutputType::Metadata`), which a later crate
 /// may be checked against. A library asked for `metadata` beside `obj` is not packed yet (see `CrateEnd::Objects`).
 pub fn crate_end(crate_types: &[String], emit: &[String]) -> CrateEnd {
     let kinds: Vec<&str> =
