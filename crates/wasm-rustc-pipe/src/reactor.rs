@@ -95,7 +95,8 @@ pub enum Finished {
     /// rustc stopped early with no error (`--version`, `--print`, `--explain`, `--help`): what it had to
     /// say is the result's printed output, nothing was lowered, and natively no output file is written.
     Stopped,
-    /// The crate compiled and the caller asked for analysis alone: no unit was announced.
+    /// The crate compiled and the caller asked for analysis alone, or `--emit` asked for no code: no unit was
+    /// announced.
     Analysed {
         units: usize,
     },
@@ -107,7 +108,8 @@ pub enum Finished {
     /// A library crate that names a `static` library the build was not given: nothing is packed, and the
     /// crate's diagnostics end with rustc's own error for it (`Report::pack_diagnostics`).
     PackFailed,
-    /// A crate of no type the pipeline links or packs: every unit has its object and nothing follows.
+    /// A crate whose `--emit` asks for no `link`, or of no type the pipeline links or packs: every unit has its
+    /// object and nothing follows.
     Emitted {
         /// Each unit with its object, in the order analyse listed the units.
         objects: Vec<UnitObject>,
@@ -149,9 +151,9 @@ pub struct Report {
 
 /// How far the crate goes.
 pub enum Ends {
-    /// As far as the crate types analyse resolved take it (`request::crate_end`); a library is packed as
-    /// `packing` says.
-    ByCrateTypes(Packing),
+    /// As far as native rustc takes it (`request::crate_end`): by the `--emit` kinds, then by the crate types
+    /// analyse resolved; a library is packed as `packing` says.
+    AsRustc { packing: Packing, emit: Vec<String> },
     /// Nothing after analyse (`wasm-rustc-pipe --stop-after analyse`).
     Analysis,
 }
@@ -170,7 +172,7 @@ enum End {
     Link(LinkOutput),
     /// A library for other crates to be compiled and linked against.
     Library(Packing),
-    /// Nothing after emit: a crate of no type that is linked or packed.
+    /// Nothing after emit: `--emit` asks for no `link`, or the crate has no type that is linked or packed.
     Objects,
 }
 
@@ -418,8 +420,8 @@ impl<'a> Reactor<'a> {
         self.standard_output = self.store.get_kind(result.standard_output).map_err(store_error)?.0;
         self.standard_error = self.store.get_kind(result.standard_error).map_err(store_error)?.0;
         self.outputs.clone_from(&result.outputs);
-        let packing = match &self.ends {
-            Ends::ByCrateTypes(packing) => packing.clone(),
+        let (packing, emit) = match &self.ends {
+            Ends::AsRustc { packing, emit } => (packing.clone(), emit.clone()),
             Ends::Analysis => {
                 self.stage = match result.outcome {
                     AnalyseOutcome::Failed {} => Stage::Done(Finished::AnalyseFailed),
@@ -433,14 +435,18 @@ impl<'a> Reactor<'a> {
             AnalyseOutcome::Failed {} => self.stage = Stage::Done(Finished::AnalyseFailed),
             AnalyseOutcome::Stopped {} => self.stage = Stage::Done(Finished::Stopped),
             AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries } => {
-                for unit in &units {
-                    self.waiting.push_back(unit.erase());
-                }
-                let end = match request::crate_end(&crate_types) {
+                let end = match request::crate_end(&crate_types, &emit) {
+                    CrateEnd::Analysis => {
+                        self.stage = Stage::Done(Finished::Analysed { units: units.len() });
+                        return Ok(());
+                    }
                     CrateEnd::Module(output) => End::Link(output),
                     CrateEnd::Library => End::Library(packing),
                     CrateEnd::Objects => End::Objects,
                 };
+                for unit in &units {
+                    self.waiting.push_back(unit.erase());
+                }
                 self.stage = Stage::Emitting(Box::new(Compiled {
                     end,
                     metadata,

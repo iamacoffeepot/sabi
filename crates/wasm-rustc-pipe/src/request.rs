@@ -88,6 +88,9 @@ pub fn options_from_flags(flags: &[String], unstable_features: UnstableFeatures)
                             "`--emit {kind}` names a host file; a program writes `<kind>` or `<kind>=-`"
                         ));
                     }
+                    if let Some(refusal) = unwritten_kind(&kind) {
+                        return Err(refusal);
+                    }
                     options.emit.push(kind);
                 }
             }
@@ -115,20 +118,24 @@ pub fn options_from_flags(flags: &[String], unstable_features: UnstableFeatures)
     Ok(options)
 }
 
+/// The refusal of an `--emit` kind no program writes: the pipeline's code generator is Cranelift, and its objects
+/// are its only form of the code, so it has no assembly and no LLVM form to give. Native rustc writes a file for
+/// each of these; dropping the kind would end the crate without the file it asked for and without an error.
+fn unwritten_kind(kind: &str) -> Option<String> {
+    let bare = kind.split_once('=').map_or(kind, |(bare, _)| bare);
+    let form = match bare {
+        "asm" => "assembly",
+        "llvm-ir" => "LLVM IR",
+        "llvm-bc" => "LLVM bitcode",
+        "thin-link-bitcode" => "ThinLTO link bitcode",
+        _ => return None,
+    };
+    Some(format!("`--emit {kind}`: the pipeline writes no {form}; its code is Cranelift's objects (`--emit obj`)"))
+}
+
 /// The words of a flag that takes a comma-separated list (`--emit`, `--json`, `--remap-path-scope`), in order.
 fn words_of(value: &str) -> Vec<String> {
     value.split(',').map(str::to_string).collect()
-}
-
-/// Whether any kind `--emit` asked for needs code (`contracts/README.md`, "`emit` and where a crate ends"): with
-/// none of `link`, `obj`, `asm` and the LLVM kinds, analyse writes no units and the crate ends after it. An
-/// empty list is rustc's default, `link`.
-pub fn emit_needs_code(emit: &[String]) -> bool {
-    let needs_code = |kind: &String| {
-        let bare = kind.split_once('=').map_or(kind.as_str(), |(bare, _)| bare);
-        matches!(bare, "link" | "obj" | "asm" | "llvm-ir" | "llvm-bc" | "thin-link-bitcode")
-    };
-    emit.is_empty() || emit.iter().any(needs_code)
 }
 
 /// The compile-time environment from `NAME=VALUE` pairs (`wasm-rustc-pipe --env`), in the order `Options` wants:
@@ -158,35 +165,58 @@ pub fn environment_from(pairs: &[String]) -> Result<Vec<EnvironmentVariable>, St
     Ok(variables)
 }
 
-/// What becomes of a crate after its units are emitted. Native rustc decides it from the crate's types
-/// and links only a type that is a finished thing; the pipeline must decide the same, or a library crate
-/// ends in a link error native rustc never prints.
+/// What becomes of a crate once analyse has compiled it. Native rustc decides it from `--emit` and the crate's
+/// types; the pipeline must decide the same, or a crate ends in a link error native rustc never prints, or in a
+/// file native rustc never writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrateEnd {
+    /// No kind `--emit` asked for is made of code (`metadata`, `dep-info`, `mir`): analyse wrote no units, and
+    /// the crate ends with it.
+    Analysis,
     /// `bin` (a command) or `cdylib` (a module with exports and no entry point): link runs.
     Module(LinkOutput),
     /// `lib` or `rlib` and nothing that is linked: the crate is packed for other crates, and link never
     /// runs (native rustc writes an `.rlib` and calls no linker).
     Library,
-    /// No type the pipeline has a rule for (`proc-macro`, `dylib`, `staticlib`): the crate ends with its
-    /// objects. On the guest target native rustc drops such a type with a warning and writes nothing; a
-    /// macro crate becomes a macro program by team macro's build, not by this link.
+    /// Every unit is emitted and nothing follows. `--emit` asks for code and not for `link` (`obj`, beside
+    /// `metadata` or not): native rustc then writes the objects and no crate file, of any type. Or the crate has
+    /// no type the pipeline has a rule for (`proc-macro`, `dylib`, `staticlib`): on the guest target native rustc
+    /// drops such a type with a warning and writes nothing; a macro crate becomes a macro program by team macro's
+    /// build, not by this link.
     Objects,
 }
 
-/// The rule, from the crate types analyse resolved (`AnalyseOutcome::Compiled.crate_types`: `--crate-type`
-/// on the command line overrides every `#![crate_type]` attribute, and with neither the crate is a `bin`).
-/// The flags are not read: a crate whose type is only in its source must end as native rustc ends it.
+/// The rule, from the `--emit` kinds (`Options.emit`) and the crate types analyse resolved
+/// (`AnalyseOutcome::Compiled.crate_types`: `--crate-type` on the command line overrides every `#![crate_type]`
+/// attribute, and with neither the crate is a `bin`).
 ///
-/// A crate of several types is the first of these it has: a `bin`, a `cdylib`, a library. So a crate that
-/// is both `rlib` and `cdylib` is linked and not packed; no program of ours needs both yet.
-pub fn crate_end(crate_types: &[String]) -> CrateEnd {
+/// `--emit` first, as native rustc reads it (`rustc_session/src/config.rs`, `OutputTypes::should_codegen` and
+/// `should_link`): only `link` is linked, and an empty list is rustc's default, `link`. Code is made for `link`,
+/// `obj` and the kinds `options_from_flags` refuses; `mir` is written by analyse and needs no units here,
+/// though native rustc also generates code for it and drops it. Without `link` no crate type is linked or packed:
+/// native rustc writes an `.rlib`, an `.a` and a module only under `should_link` (`rustc_codegen_ssa/src/back/
+/// link.rs`, `link_binary`).
+///
+/// Then the types: a crate of several is the first of these it has: a `bin`, a `cdylib`, a library. So a crate
+/// that is both `rlib` and `cdylib` is linked and not packed; no program of ours needs both yet.
+pub fn crate_end(crate_types: &[String], emit: &[String]) -> CrateEnd {
+    let kinds: Vec<&str> =
+        emit.iter().map(|kind| kind.split_once('=').map_or(kind.as_str(), |(bare, _)| bare)).collect();
+    let made_of_code =
+        |kind: &&str| matches!(*kind, "link" | "obj" | "asm" | "llvm-ir" | "llvm-bc" | "thin-link-bitcode");
+    let links = kinds.is_empty() || kinds.contains(&"link");
+    let codes = links || kinds.iter().any(made_of_code);
     let has = |name: &str| crate_types.iter().any(|crate_type| crate_type == name);
-    if has("bin") {
+    let library = has("lib") || has("rlib");
+    if !codes {
+        CrateEnd::Analysis
+    } else if !links {
+        CrateEnd::Objects
+    } else if has("bin") {
         CrateEnd::Module(LinkOutput::Command)
     } else if has("cdylib") {
         CrateEnd::Module(LinkOutput::Component)
-    } else if has("lib") || has("rlib") {
+    } else if library {
         CrateEnd::Library
     } else {
         CrateEnd::Objects
@@ -233,7 +263,7 @@ mod tests {
         assert_eq!(options.emit, ["metadata", "dep-info=-", "mir"]);
         assert_eq!(options.remap_path_prefix, ["/src=/home"]);
         assert_eq!(options.remap_path_scope, ["diagnostics", "macro"]);
-        assert!(!emit_needs_code(&options.emit));
+        assert_eq!(crate_end(&["bin".to_string()], &options.emit), CrateEnd::Analysis);
 
         let host_file = "--crate-name demo --target wasm32-unknown-unknown --emit dep-info=/tmp/demo.d";
         assert!(options_from_flags(&flags(host_file), UnstableFeatures::Stable).is_err());
@@ -241,17 +271,18 @@ mod tests {
         assert!(options_from_flags(&flags(width), UnstableFeatures::Stable).is_err());
     }
 
-    /// Catches a crate under `--emit metadata` being emitted and linked (analyse writes it no units), and
-    /// one that asks for code beside it, or for nothing (rustc's default `link`), ending early.
+    /// Catches a kind no program writes being passed on: analyse would end the crate `stopped`, with no file and
+    /// no error, where native rustc writes the file. A kind the pipeline does write must still pass.
     #[test]
-    fn emit_ends_the_crate_only_without_code() {
-        let kinds = |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_string).collect() };
-        assert!(emit_needs_code(&[]));
-        assert!(emit_needs_code(&kinds("metadata link")));
-        assert!(emit_needs_code(&kinds("obj")));
-        assert!(emit_needs_code(&kinds("llvm-ir=-")));
-        assert!(!emit_needs_code(&kinds("metadata")));
-        assert!(!emit_needs_code(&kinds("dep-info mir=-")));
+    fn a_kind_no_program_writes_is_refused_by_name() {
+        for kind in ["asm", "llvm-ir", "llvm-bc", "thin-link-bitcode", "llvm-ir=-"] {
+            let text = format!("--crate-name demo --target wasm32-unknown-unknown --emit=metadata,{kind}");
+            let refusal = options_from_flags(&flags(&text), UnstableFeatures::Stable).unwrap_err();
+            assert!(refusal.contains(&format!("`--emit {kind}`")), "{refusal}");
+        }
+
+        let written = "--crate-name demo --target wasm32-unknown-unknown --emit=link,obj,metadata,dep-info,mir";
+        assert!(options_from_flags(&flags(written), UnstableFeatures::Stable).is_ok());
     }
 
     /// Catches a flag with no field in `Options` being dropped in silence, a crate with no target being
@@ -296,23 +327,52 @@ mod tests {
         assert!(environment_from(&flags("=value")).is_err());
     }
 
-    fn end_of(crate_types: &[&str]) -> CrateEnd {
-        crate_end(&crate_types.iter().map(ToString::to_string).collect::<Vec<_>>())
+    fn end_of(crate_types: &[&str], emit: &str) -> CrateEnd {
+        let crate_types: Vec<String> = crate_types.iter().map(ToString::to_string).collect();
+        let emit: Vec<String> = emit.split(',').filter(|kind| !kind.is_empty()).map(str::to_string).collect();
+        crate_end(&crate_types, &emit)
     }
 
-    /// Catches a library crate being sent to link as a final module (the link then fails with "the link
-    /// asks for a `cdylib` but the crate was compiled with the crate types `rlib`", an error native rustc
-    /// never prints), and a crate type with no rule being linked as if it were a `cdylib`.
+    /// The `--emit` lists that take a crate to its types' end: rustc's default (none) and every list with `link`.
+    const LINKING: [&str; 5] = ["", "link", "link,metadata", "dep-info,metadata,link", "obj,link"];
+
+    /// The lists that ask for code and not for `link`: what `cargo rustc -- --emit=obj` and a check that also
+    /// wants objects pass.
+    const OBJECTS: [&str; 4] = ["obj", "obj,metadata", "metadata,obj", "obj,dep-info"];
+
+    /// The lists with no kind made of code: a check (`metadata`, what `cargo check` passes) and the front's files.
+    const NO_CODE: [&str; 5] = ["metadata", "metadata,dep-info", "dep-info", "mir", "dep-info,mir=-"];
+
+    /// The end of every crate type the guest target meets, under each list: the type's own end where `--emit` links,
+    /// objects alone where it asks for code without `link`, analysis alone where it asks for no code. Catches the
+    /// decision falling back to the types alone (a `bin` under `--emit=obj,metadata` sent to link, which fails
+    /// `_start` undefined where native rustc writes an object and calls no linker; a `lib` packed where native
+    /// writes no `.rlib`), a library being sent to link as a final module (the link then fails with "the link asks
+    /// for a `cdylib` but the crate was compiled with the crate types `rlib`"), and a type with no rule being
+    /// linked as if it were a `cdylib`.
     #[test]
-    fn only_a_bin_or_a_cdylib_is_linked() {
-        assert_eq!(end_of(&["bin"]), CrateEnd::Module(LinkOutput::Command));
-        assert_eq!(end_of(&["cdylib"]), CrateEnd::Module(LinkOutput::Component));
-        assert_eq!(end_of(&["lib"]), CrateEnd::Library);
-        assert_eq!(end_of(&["rlib"]), CrateEnd::Library);
-        assert_eq!(end_of(&["lib", "rlib"]), CrateEnd::Library);
-        assert_eq!(end_of(&["rlib", "cdylib"]), CrateEnd::Module(LinkOutput::Component));
-        assert_eq!(end_of(&["proc-macro"]), CrateEnd::Objects);
-        assert_eq!(end_of(&["dylib"]), CrateEnd::Objects);
-        assert_eq!(end_of(&["staticlib"]), CrateEnd::Objects);
+    fn each_crate_type_ends_as_its_emit_kinds_say() {
+        let linked_ends = [
+            (&["bin"][..], CrateEnd::Module(LinkOutput::Command)),
+            (&["cdylib"], CrateEnd::Module(LinkOutput::Component)),
+            (&["lib"], CrateEnd::Library),
+            (&["rlib"], CrateEnd::Library),
+            (&["lib", "rlib"], CrateEnd::Library),
+            (&["rlib", "cdylib"], CrateEnd::Module(LinkOutput::Component)),
+            (&["staticlib"], CrateEnd::Objects),
+            (&["proc-macro"], CrateEnd::Objects),
+            (&["dylib"], CrateEnd::Objects),
+        ];
+        for (crate_types, linked_end) in linked_ends {
+            for emit in LINKING {
+                assert_eq!(end_of(crate_types, emit), linked_end, "{crate_types:?} --emit={emit}");
+            }
+            for emit in OBJECTS {
+                assert_eq!(end_of(crate_types, emit), CrateEnd::Objects, "{crate_types:?} --emit={emit}");
+            }
+            for emit in NO_CODE {
+                assert_eq!(end_of(crate_types, emit), CrateEnd::Analysis, "{crate_types:?} --emit={emit}");
+            }
+        }
     }
 }

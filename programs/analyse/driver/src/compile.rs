@@ -107,9 +107,10 @@ pub fn compile(request: Request, make_backend: MakeBackend) -> Result<Outcome, P
     // the program's own after this point is reported by the standard hook.
     drop(panic::take_hook());
 
-    // Whether a crate was produced is what the backend says: its `link` is the last thing upstream's driver does
-    // for a crate, and none of the branches that stop before it reach the backend at all. So no condition of
-    // upstream's driver is repeated here to tell "stopped" from "compiled".
+    // Whether the crate compiled is what the backend says: its `link` is the last thing upstream's driver does for
+    // a crate, or, when `--emit` asks for neither `link` nor `metadata` (`--emit=obj`), the join of its code, after
+    // which upstream calls no `link`. None of the branches that stop before codegen reach the backend at all. So
+    // no condition of upstream's driver is repeated here to tell "stopped" from "compiled".
     let collected = sink.take();
     let status = match ended {
         Ok(()) if collected.linked => Status::Compiled,

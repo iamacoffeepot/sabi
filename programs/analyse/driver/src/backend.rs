@@ -44,7 +44,8 @@ pub struct Collected {
     pub crate_types: Vec<String>,
     /// The file of each Rust crate rustc would hand the linker, in its order (`crate::linked_crates`).
     pub linked_crate_files: Vec<PathBuf>,
-    /// Whether the backend's `link` ran: the compiler went all the way and a crate was produced.
+    /// Whether the backend heard the end of the crate (its `link`, or the join of its code when upstream calls no
+    /// `link`): the compiler went all the way and the crate compiled.
     pub linked: bool,
     /// Where rustc writes the crate's metadata under `--emit metadata`, set when analysis passed.
     pub metadata_file: Option<PathBuf>,
@@ -75,7 +76,8 @@ impl Sink {
         self.collected.lock().unwrap().units.push(unit);
     }
 
-    /// Records what the session and the crate say about linking, and that the backend's `link` was reached.
+    /// Records what the session and the crate say about linking, and that the backend's `link`, or the join of
+    /// its code, was reached. Both may come for one crate; the second records the same.
     ///
     /// Upstream turns each exported symbol into an `--export` argument for the linker process
     /// (`WasmLd::export_symbols`); here the names leave as data for the link program.
@@ -151,6 +153,10 @@ pub fn lowering() -> MakeBackend {
 impl wasm_rustc_analyse_lower::Deliver for Sink {
     fn unit(&self, unit: UnitIr) {
         self.push_unit(unit);
+    }
+
+    fn joined(&self, sess: &Session, crate_info: &CrateInfo) {
+        self.set_link(sess, crate_info);
     }
 
     fn finish(&self, sess: &Session, crate_info: &CrateInfo, metadata: &EncodedMetadata) {
