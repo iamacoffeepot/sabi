@@ -1,0 +1,106 @@
+diff --git a/src/analysis.rs b/src/analysis.rs
+index 0d1c793..4424305 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -255,6 +255,13 @@ pub(crate) fn is_remat(func: &Function, inst: Inst) -> bool {
+             opcode: Opcode::F16const,
+             ..
+         } => true,
++        // A stack slot's address is the frame pointer plus a constant: written
++        // at each use, where a load or store folds it into its memarg offset,
++        // instead of being held in a local of its own.
++        InstructionData::StackAddr {
++            opcode: Opcode::StackAddr,
++            ..
++        } => true,
+         // Vectors up to 128 bits fit in `v128.const`.
+         InstructionData::UnaryConst {
+             opcode: Opcode::Vconst,
+diff --git a/src/emit.rs b/src/emit.rs
+index b019c18..1eb34f6 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -582,7 +582,12 @@ impl<'ctx> Emitter<'ctx> {
+     /// Push the value `v` onto the wasm operand stack.
+     pub fn value(&mut self, v: Value) -> Result<()> {
+         match self.func.dfg.value_def(v) {
+-            ValueDef::Result(d, _) if analysis::is_remat(self.func, d) => self.constant(d),
++            ValueDef::Result(d, _) if analysis::is_remat(self.func, d) => match self.func.dfg.insts[d] {
++                D::StackAddr {
++                    stack_slot, offset, ..
++                } => self.stack_addr(stack_slot, offset.into(), self.ty(v)),
++                _ => self.constant(d),
++            },
+             ValueDef::Result(d, _) if self.trees.is_inlined(d) => self.inst(d),
+             _ => {
+                 self.local_get(self.local(v));
+@@ -734,6 +739,9 @@ impl<'ctx> Emitter<'ctx> {
+     /// Push the next operand, an address, and return the static offset to
+     /// use in the memarg.
+     pub(crate) fn mem_address(&mut self, offset: i32) -> Result<u64> {
++        if let Some(folded) = self.frame_address(offset) {
++            return Ok(folded);
++        }
+         self.address()?;
+         if offset >= 0 {
+             Ok(offset as u64)
+@@ -744,6 +752,45 @@ impl<'ctx> Emitter<'ctx> {
+         }
+     }
+ 
++    /// If the next operand is a `stack_addr` of the address type, take it
++    /// without writing it: push the frame pointer and return the slot's
++    /// offset plus `offset` for the memarg. The frame lies inside memory, so
++    /// the memarg's unwrapped add gives the address CLIF's wrapping add does.
++    /// `None` (nothing taken) when the operand is anything else or the sum is
++    /// negative.
++    fn frame_address(&mut self, offset: i32) -> Option<u64> {
++        let &(next, end) = self.cursors.last().expect("operand() outside inst()");
++        assert!(next < end, "too many operands requested");
++        let v = self.operand_stack[next];
++        let ValueDef::Result(d, _) = self.func.dfg.value_def(v) else {
++            return None;
++        };
++        let D::StackAddr {
++            opcode: Opcode::StackAddr,
++            stack_slot,
++            offset: slot_offset,
++        } = self.func.dfg.insts[d]
++        else {
++            return None;
++        };
++        let pointer = match self.config.module.address_type {
++            AddressType::I32 => types::I32,
++            AddressType::I64 => types::I64,
++        };
++        if self.ty(v) != pointer {
++            return None;
++        }
++        let total = i64::from(self.slot_offset[stack_slot])
++            + i64::from(i32::from(slot_offset))
++            + i64::from(offset);
++        if total < 0 {
++            return None;
++        }
++        self.cursors.last_mut().expect("checked above").0 += 1;
++        self.local_get(self.fp());
++        Some(total as u64)
++    }
++
+     /// Emit `stack_addr` for `stack_slot` + `offset` with result type `ty`.
+     pub(crate) fn stack_addr(
+         &mut self,
+@@ -753,8 +800,11 @@ impl<'ctx> Emitter<'ctx> {
+     ) -> Result<()> {
+         self.local_get(self.fp());
+         let off = self.slot_offset[stack_slot] as i64 + i64::from(offset);
+-        self.ptr_const(off);
+-        self.ptr_add();
++        // The first slot is at the frame pointer itself.
++        if off != 0 {
++            self.ptr_const(off);
++            self.ptr_add();
++        }
+         self.ptr_to(ty)
+     }
+ 
