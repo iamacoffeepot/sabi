@@ -3,7 +3,12 @@
 
 import { WasiInstance, WasiExit } from './wasi.js';
 
-const CACHE_NAME = 'wasm-rustc-assets-v1';
+const CACHE_NAME = 'wasm-rustc-assets-v2';
+const LEGACY_CACHE_NAMES = ['wasm-rustc-assets-v1'];
+
+function assetCacheKey(asset) {
+  return asset.digest ? `${asset.path}?d=${asset.digest}` : asset.path;
+}
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -36,7 +41,7 @@ function bytesToHex(bytes) {
 
 async function fetchManifest() {
   if (manifest) return manifest;
-  const mRes = await fetch('assets/manifest.json');
+  const mRes = await fetch('assets/manifest.json', { cache: 'no-cache' });
   if (!mRes.ok) throw new Error(`Failed to fetch manifest.json: HTTP ${mRes.status}`);
   manifest = await mRes.json();
   return manifest;
@@ -57,10 +62,10 @@ async function checkCacheStatus() {
   try {
     const cache = await caches.open(CACHE_NAME);
     const urls = [
-      m.assets.sysroot.path,
-      m.assets.emit.path,
-      m.assets.link.path,
-      m.assets.analyse.path,
+      assetCacheKey(m.assets.sysroot),
+      assetCacheKey(m.assets.emit),
+      assetCacheKey(m.assets.link),
+      assetCacheKey(m.assets.analyse),
     ];
     const matches = await Promise.all(urls.map((u) => cache.match(u)));
     allCached = matches.every(Boolean);
@@ -70,7 +75,21 @@ async function checkCacheStatus() {
   postMessage({ type: 'cache-status', cached: allCached });
 }
 
-async function fetchCachedBytes(url, expectedGzipBytes, label, onProgress) {
+async function pruneStaleAssetCaches(currentKeys) {
+  try {
+    await Promise.all(LEGACY_CACHE_NAMES.map((name) => caches.delete(name)));
+    const cache = await caches.open(CACHE_NAME);
+    const keep = new Set(currentKeys.map((k) => new URL(k, self.location.href).href));
+    const existing = await cache.keys();
+    await Promise.all(existing.filter((req) => !keep.has(req.url)).map((req) => cache.delete(req)));
+  } catch {
+    // Ignore cache API unavailability.
+  }
+}
+
+async function fetchCachedBytes(asset, label, onProgress) {
+  const url = asset.path;
+  const cacheKey = assetCacheKey(asset);
   let cache = null;
   try {
     cache = await caches.open(CACHE_NAME);
@@ -78,15 +97,15 @@ async function fetchCachedBytes(url, expectedGzipBytes, label, onProgress) {
     cache = null;
   }
 
-  const response = cache ? await cache.match(url) : null;
+  const response = cache ? await cache.match(cacheKey) : null;
   const fromCache = Boolean(response);
 
   if (!response) {
-    const fetched = await fetch(url);
+    const fetched = await fetch(url, { cache: 'no-cache' });
     if (!fetched.ok) {
       throw new Error(`Failed to fetch ${url}: HTTP ${fetched.status}`);
     }
-    const total = Number(fetched.headers.get('content-length')) || expectedGzipBytes || 0;
+    const total = Number(fetched.headers.get('content-length')) || asset.gzip_bytes || 0;
     const reader = fetched.body.getReader();
     const chunks = [];
     let received = 0;
@@ -100,7 +119,7 @@ async function fetchCachedBytes(url, expectedGzipBytes, label, onProgress) {
     const blob = new Blob(chunks, { type: 'application/octet-stream' });
     if (cache) {
       try {
-        await cache.put(url, new Response(blob));
+        await cache.put(cacheKey, new Response(blob));
       } catch {
         // Ignore quota errors; keep running in memory.
       }
@@ -267,11 +286,18 @@ async function init() {
   const instantiatedCodec = await WebAssembly.instantiate(codecBytes);
   codec = instantiatedCodec.instance;
 
+  await pruneStaleAssetCaches([
+    assetCacheKey(m.assets.sysroot),
+    assetCacheKey(m.assets.emit),
+    assetCacheKey(m.assets.link),
+    assetCacheKey(m.assets.analyse),
+  ]);
+
   const [sysrootGz, emitGz, linkGz, analyseGz] = await Promise.all([
-    fetchCachedBytes(m.assets.sysroot.path, m.assets.sysroot.gzip_bytes, 'sysroot (std)', onProgress),
-    fetchCachedBytes(m.assets.emit.path, m.assets.emit.gzip_bytes, 'emit.wasm', onProgress),
-    fetchCachedBytes(m.assets.link.path, m.assets.link.gzip_bytes, 'link.wasm', onProgress),
-    fetchCachedBytes(m.assets.analyse.path, m.assets.analyse.gzip_bytes, 'analyse.wasm', onProgress),
+    fetchCachedBytes(m.assets.sysroot, 'sysroot (std)', onProgress),
+    fetchCachedBytes(m.assets.emit, 'emit.wasm', onProgress),
+    fetchCachedBytes(m.assets.link, 'link.wasm', onProgress),
+    fetchCachedBytes(m.assets.analyse, 'analyse.wasm', onProgress),
   ]);
 
   postMessage({ type: 'status', stage: 'compile', text: 'Decompressing & compiling WebAssembly modules…' });
