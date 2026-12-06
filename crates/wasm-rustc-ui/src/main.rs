@@ -152,7 +152,7 @@ fn compare_case(
     fs::write(case_directory.join("flags"), plan.flags.join(" ")).map_err(|error| error.to_string())?;
 
     let (native_asked, ours_asked) = match slice {
-        Slice::FrontEnd => (NativeMode::Check, PipelineMode::Analyse),
+        Slice::FrontEnd => (NativeMode::Check, PipelineMode::Check),
         Slice::RunPass => (NativeMode::Run, PipelineMode::Link),
     };
     let built = if plan.auxiliaries.is_empty() {
@@ -177,7 +177,7 @@ fn compare_case(
             Err(failed) => return Ok(auxiliary_failed(paths, case_name, plan, &failed)),
         }
     };
-    let mut native =
+    let native =
         sides::native(setup, native_asked, &tree, &root, &plan.flags, &plan.environment, &built, &case_directory)?;
     // A tree of a whole directory is imported into the store file by file before analyse starts: 920 files
     // (`parser/`) took more than 33 s at load 85 and 1.6 s alone. Such a case gets the most a case may take.
@@ -215,41 +215,13 @@ fn compare_case(
         "unmet"
     };
     let ours_decided = ours.outcome == "pass" || ours.outcome == "fail";
-    let agrees = |native: &sides::Native| {
-        let native_decided = native.outcome == "pass" || native.outcome == "fail";
-        native_decided && ours_decided && native.accepted() == ours.accepted()
-    };
-    let mut same_outcome = agrees(&native);
+    let native_decided = native.outcome == "pass" || native.outcome == "fail";
+    let same_outcome = native_decided && ours_decided && native.accepted() == ours.accepted();
     let mut difference = compare::diagnostics(&native.diagnostics, &ours.diagnostics);
-    let mut native_mode = match slice {
+    let native_mode = match slice {
         Slice::FrontEnd => "check",
         Slice::RunPass => "build",
     };
-
-    // The analyse program has no "check only": it always lowers, and so also reports what only code
-    // generation finds. When it says more than native rustc's check, native rustc is asked to build, and
-    // if the two then agree in full the case is equal, and its line says which native run it equals.
-    let ours_says_more =
-        difference.as_ref().is_some_and(|difference| difference.kind == "extra" || difference.kind == "both");
-    if slice == Slice::FrontEnd && ours_decided && ours_says_more {
-        let built = sides::native(
-            setup,
-            NativeMode::Build,
-            &tree,
-            &root,
-            &plan.flags,
-            &plan.environment,
-            &built,
-            &case_directory,
-        )?;
-        let equal_to_the_build = agrees(&built) && built.diagnostics == ours.diagnostics;
-        if equal_to_the_build {
-            native = built;
-            same_outcome = true;
-            difference = None;
-            native_mode = "build";
-        }
-    }
     // A diagnostic that analyse printed and did not put into its result is still a difference; it is
     // told apart from one that analyse never produced.
     let mut printed_then_result = ours.program_standard_error.clone();

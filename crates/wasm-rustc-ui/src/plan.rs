@@ -16,7 +16,8 @@ pub const RUN_TARGET: &str = "wasm32-wasip1";
 /// Which tests a run takes, and what both sides compile them for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slice {
-    /// Tests that are checked and never built: `TARGET`, decided by the analyse program alone.
+    /// Tests that are checked and never built: `TARGET`, both sides asked for a check (`--emit=metadata`), as
+    /// upstream's test tool asks for a `check-pass` or `check-fail` test. Decided by the analyse program alone.
     FrontEnd,
     /// `run-pass` tests: `RUN_TARGET`, built by the whole graph, and the module run in Wasmtime.
     RunPass,
@@ -105,7 +106,9 @@ impl Mode {
         }
     }
 
-    /// Whether the analyse program alone decides the case: it is checked, never built or run.
+    /// Whether upstream's test tool only checks the case (`--emit metadata`, `runtest/ui.rs`): a `check-pass` or
+    /// `check-fail` test, which the analyse program alone decides. Every other mode is built, and `build-fail`
+    /// is checked first and then built.
     pub fn is_front_end(self) -> bool {
         matches!(self, Self::CheckPass | Self::CheckFail)
     }
@@ -279,6 +282,9 @@ const LONG_FLAGS_WITH_A_FIELD: &[&str] = &[
     "--force-warn",
     "--print",
     "--explain",
+    // Not a field of `rp.options.v3`, but `wasm-rustc-pipe` carries it (`Options.emit`). A front-end case also gets
+    // `--emit=metadata` after its own flags, so a test that asks for code (`--emit=link`) is lowered as upstream builds it.
+    "--emit",
 ];
 
 /// Splits a directive's flags as upstream's test tool does (`split_flags` in `compiletest/src/directives.rs`): on
@@ -723,6 +729,22 @@ mod tests {
         assert_eq!(front.why, "not-front-end");
     }
 
+    /// Catches a test whose mode needs code generation being only checked (`--emit=metadata`) in the front end,
+    /// which would hide what only code generation finds: upstream builds `build-pass` and `build-fail` tests.
+    #[test]
+    fn the_front_end_checks_only_tests_upstream_checks() {
+        let plan_of = |header: &str| {
+            let text = format!("//@ {header}\nfn main() {{}}\n");
+            cases("t.rs", &text, Slice::FrontEnd, &|_| None).remove(0).plan
+        };
+        for header in ["check-pass", "check-fail"] {
+            assert!(plan_of(header).is_ok(), "{header}");
+        }
+        for header in ["build-pass", "build-fail"] {
+            assert_eq!(plan_of(header).unwrap_err().why, "not-front-end", "{header}");
+        }
+    }
+
     /// Catches a built test run without the arguments and variables it expects, a variable named with the
     /// spaces around `=` (` FOO ` is not `FOO`), or one a revision unsets still being given.
     #[test]
@@ -746,11 +768,27 @@ mod tests {
     /// separated ones and would refuse the test.
     #[test]
     fn attached_flags_are_separated() {
-        let flags =
-            normalise_flags(&["-Znext-solver", "-Dwarnings", "--cfg=a", "-O", "-C", "debuginfo=1"], TARGET).unwrap();
+        let flags = normalise_flags(
+            &["-Znext-solver", "-Dwarnings", "--cfg=a", "-O", "-C", "debuginfo=1", "--emit=mir,link"],
+            TARGET,
+        )
+        .unwrap();
         assert_eq!(
             flags,
-            ["-Z", "next-solver", "-D", "warnings", "--cfg", "a", "-C", "opt-level=3", "-C", "debuginfo=1"]
+            [
+                "-Z",
+                "next-solver",
+                "-D",
+                "warnings",
+                "--cfg",
+                "a",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "debuginfo=1",
+                "--emit",
+                "mir,link"
+            ]
         );
     }
 
@@ -758,8 +796,8 @@ mod tests {
     /// than native rustc was asked for.
     #[test]
     fn a_flag_without_a_field_is_a_skip_naming_it() {
-        let refused = normalise_flags(&["--emit=mir", "-Zx"], TARGET).unwrap_err();
-        assert_eq!((refused.why, refused.detail.as_str()), ("flag-not-carried", "--emit"));
+        let refused = normalise_flags(&["--error-format=human", "-Zx"], TARGET).unwrap_err();
+        assert_eq!((refused.why, refused.detail.as_str()), ("flag-not-carried", "--error-format"));
         let other_target = normalise_flags(&["--target", "x86_64-unknown-linux-gnu"], TARGET).unwrap_err();
         assert_eq!(other_target.why, "needs-another-target");
     }

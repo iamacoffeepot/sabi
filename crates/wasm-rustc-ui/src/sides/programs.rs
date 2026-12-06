@@ -42,7 +42,11 @@ impl Pipeline {
 /// How far the programs are asked to go.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PipelineMode {
-    /// `--stop-after analyse`: the front end alone.
+    /// A check: `--stop-after analyse`, and `--emit=metadata` after the case's flags, as native rustc is asked.
+    /// Analyse lowers nothing unless the case's own `--emit` asks for code.
+    Check,
+    /// `--stop-after analyse` with the case's flags alone: what the run slice reads analyse's diagnostics from
+    /// after a failed link, the same analyse run as the build's.
     Analyse,
     /// The whole graph, with the linked module written to `<case directory>/run-ours/module.wasm`.
     Link,
@@ -86,7 +90,7 @@ pub fn pipeline(
     }
     let module = case_directory.join("run-ours").join(MODULE_NAME);
     match mode {
-        PipelineMode::Analyse => {
+        PipelineMode::Check | PipelineMode::Analyse => {
             command.args(["--stop-after", "analyse"]);
         }
         PipelineMode::Link => {
@@ -95,7 +99,11 @@ pub fn pipeline(
             command.arg("--out-module").arg(&module);
         }
     }
-    let (ended, took) = run(command.arg("--").args(flags), &standard_output, &standard_error, limit)?;
+    command.arg("--").args(flags);
+    if mode == PipelineMode::Check {
+        command.arg("--emit=metadata");
+    }
+    let (ended, took) = run(&mut command, &standard_output, &standard_error, limit)?;
     let printed = lines_of(&standard_output);
     let last_line = printed.last().cloned().unwrap_or_default();
     let complaint = lines_of(&standard_error).last().cloned().unwrap_or_default();

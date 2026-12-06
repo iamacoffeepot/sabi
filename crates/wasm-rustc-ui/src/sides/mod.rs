@@ -2,10 +2,10 @@
 //!
 //! Both get the same source tree (the test file under its own name, or its whole directory when it reads
 //! other files) and the same flags. Native rustc runs with its own sysroot, library source included, as a
-//! user's does; the library set the programs get carries the same source. Native rustc is also told
-//! `--emit=metadata`, which is how upstream's test tool checks a test it does not build; the programs are told
-//! to stop after analyse (`--stop-after analyse`), which still lowers the crate and so also reports what only
-//! code generation finds.
+//! user's does; the library set the programs get carries the same source. In the front end both sides are
+//! also told `--emit=metadata` after the case's flags, which is how upstream's test tool checks a test it does not
+//! build, and the programs stop after analyse (`--stop-after analyse`): analyse lowers nothing unless the case's
+//! own `--emit` asks for code, as native rustc then builds it.
 //!
 //! - `native.rs`: native rustc on a case.
 //! - `programs.rs`: `wasm-rustc-pipe compile` on a case.
@@ -18,7 +18,7 @@ mod programs;
 mod run;
 
 pub use auxiliary::{AuxiliaryFailed, auxiliaries};
-pub use native::{Native, NativeMode, native};
+pub use native::{NativeMode, native};
 pub use programs::{PipelineMode, pipeline};
 pub use run::run_module;
 
