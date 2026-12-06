@@ -3,6 +3,9 @@
 //! The unit is replayed, in the order a Cranelift frontend would produce it, into `clif-to-wasm`'s implementation of
 //! `cranelift_module::Module`: every symbol is declared, then data objects and functions are defined. That module
 //! runs Cranelift's verifier and mid-end as the unit's flags ask, lowers each function to WASM and writes the object.
+//! When the flags ask for optimisation, each function first takes in the bodies of the small functions of the unit
+//! it calls directly (`inline.rs`), so that the mid-end works across those calls, and then its confined frame slots
+//! become SSA values (`promote.rs`), which the mid-end has no pass for.
 
 mod custom_section;
 mod data;
@@ -10,7 +13,9 @@ mod debug;
 mod error;
 mod function;
 mod initialisers;
+mod inline;
 mod leb;
+mod promote;
 mod sections;
 mod settings;
 mod symbols;
@@ -18,11 +23,15 @@ mod symbols;
 pub use error::EmitError;
 
 use crate::result::Refusal;
-use data::Placed;
 use crate::unit_ir::{SymbolKind, UnitIr};
 use clif_to_wasm::AddressType;
-use std::collections::BTreeMap;
 use clif_to_wasm::object_module::{ObjectOptions, WasmObjectModule, frontend_isa};
+use cranelift_codegen::settings::OptLevel;
+use cranelift_module::Module;
+use data::Placed;
+use function::Optimisation;
+use inline::Inlinable;
+use std::collections::BTreeMap;
 
 /// The WASM features the object declares in its `target_features` section: the ones the lowering may use, which
 /// are also the ones LLVM declares for the generic WASM processor.
@@ -50,6 +59,7 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
     }
     let address_type = address_type(&unit.target).map_err(whole_unit)?;
     let flags = settings::flags(&unit.flags).map_err(whole_unit)?;
+    let optimising = flags.opt_level() != OptLevel::None;
     let isa = frontend_isa(flags, address_type).map_err(|error| whole_unit(EmitError::Isa(error.to_string())))?;
     let mut module = WasmObjectModule::new(isa, options(address_type, unit));
     let symbols = symbols::declare(&mut module, unit).map_err(whole_unit)?;
@@ -61,9 +71,21 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
             refusals.push(refusal(Some(object.symbol), &error));
         }
     }
+    // Every body is read before any is compiled, so that a caller can take in a callee defined after it.
+    let mut prepared = Vec::with_capacity(unit.functions.len());
     for function in &unit.functions {
-        if let Err(error) = function::define(&mut module, unit, &symbols, function) {
-            refusals.push(refusal(Some(function.symbol), &error));
+        match function::prepare(unit, &symbols, function) {
+            Ok(one) => prepared.push((function.symbol, one)),
+            Err(error) => refusals.push(refusal(Some(function.symbol), &error)),
+        }
+    }
+    let optimisation = match optimising {
+        true => Optimisation::On(Inlinable::of(prepared.iter().map(|(_, one)| one), module.isa().flags())),
+        false => Optimisation::Off,
+    };
+    for (symbol, one) in prepared {
+        if let Err(error) = function::define(&mut module, one, &optimisation) {
+            refusals.push(refusal(Some(symbol), &error));
         }
     }
     if refusals.is_empty() {

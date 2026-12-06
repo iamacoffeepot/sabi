@@ -1,13 +1,15 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
+use super::inline::Inlinable;
+use super::promote;
 use super::symbols::{Declared, Symbols};
-use crate::unit_ir::{Function, FunctionEncoding, UnitIr};
+use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
 use clif_to_wasm::object_module::WasmObjectModule;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{self, ExternalName, UserExternalName, UserFuncName};
-use cranelift_module::Module;
+use cranelift_module::{FuncId, Module};
 use std::collections::BTreeMap;
 
 /// The namespaces `cranelift_module` gives a function body's names: functions in 0, data objects in 1.
@@ -17,13 +19,19 @@ const DATA_NAMESPACE: u32 = 1;
 /// A namespace no unit and no module uses, to hold names while they are being renumbered.
 const PARKED_NAMESPACE: u32 = u32::MAX;
 
-/// Defines one function: reads its body, points its names at the module's ids and compiles it.
-pub(super) fn define(
-    module: &mut WasmObjectModule,
-    _unit: &UnitIr,
-    symbols: &Symbols<'_>,
-    function: &Function,
-) -> Result<(), EmitError> {
+/// One function of the unit, read and renamed, not yet compiled.
+pub(super) struct Prepared {
+    /// The function's symbol name, for errors.
+    pub(super) name: String,
+    pub(super) id: FuncId,
+    /// Whether the linker may put another definition in this one's place (`Linkage::Preemptible`, a weak symbol):
+    /// such a body is never inlined, since the call may reach another.
+    pub(super) overridable: bool,
+    pub(super) body: ir::Function,
+}
+
+/// Reads one function's body and points its names at the module's ids.
+pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function) -> Result<Prepared, EmitError> {
     let (name, declared) = symbols.defined(function.symbol, "a function")?;
     let Declared::Function { id, signature } = declared else {
         return Err(EmitError::WrongKind { symbol: name.to_owned(), wanted: "a function symbol" });
@@ -44,9 +52,42 @@ pub(super) fn define(
     renumber_names(name, symbols, &mut body)?;
     body.name = UserFuncName::user(FUNCTION_NAMESPACE, id.as_u32());
 
-    module
-        .define_function(*id, &mut Context::for_function(body))
-        .map_err(|error| EmitError::Function { symbol: name.to_owned(), reason: describe(&error) })
+    let overridable = unit.symbols[function.symbol as usize].linkage == Linkage::Preemptible;
+    Ok(Prepared { name: name.to_owned(), id: *id, overridable, body })
+}
+
+/// Whether the unit's functions are rewritten before the lowering.
+pub(super) enum Optimisation {
+    /// The unit is compiled without optimisation: every body is compiled as read.
+    Off,
+    /// The unit is optimised: each body takes in its small callees among these (`inline.rs`), then its confined frame
+    /// slots become SSA values (`promote.rs`), and then the mid-end runs.
+    On(Inlinable),
+}
+
+/// Compiles one prepared function, rewritten first as `optimisation` says.
+///
+/// A body this program rewrote is checked by Cranelift's verifier before it is compiled, whatever the unit's flags say,
+/// so that a fault in the rewriting is a refusal and never a wrong module.
+pub(super) fn define(
+    module: &mut WasmObjectModule,
+    prepared: Prepared,
+    optimisation: &Optimisation,
+) -> Result<(), EmitError> {
+    let Prepared { name, id, body, .. } = prepared;
+    let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
+    let mut context = Context::for_function(body);
+    if let Optimisation::On(inlinable) = optimisation {
+        let inlined =
+            inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
+        let promoted = promote::promote(&mut context.func);
+        let rewritten = inlined || promoted.slots > 0;
+        if rewritten {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("inlining and slot promotion left an invalid function: {errors}")))?;
+        }
+    }
+    module.define_function(id, &mut context).map_err(|error| failed(describe(&error)))
 }
 
 /// A run of one function's code, and the unit's source location of the instruction it was lowered from.
