@@ -1,7 +1,7 @@
-# Frozen release record for wasm-rustc on Rust 1.100.1 (r2).
+# Frozen release record for wasm-rustc on Rust 1.100.1 (rc2).
 
 [release]
-tag = "rustc-1.100.1-r2"
+tag = "rustc-1.100.1-rc2"
 rust_version = "1.100.1"
 rust_commit = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 main_commit = "b36f89c"
