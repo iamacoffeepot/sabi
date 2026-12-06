@@ -79,7 +79,7 @@ pub(super) fn define(
     let mut context = Context::for_function(body);
     if let Optimisation::On(inlinable) = optimisation {
         let inlined =
-            context.inline(inlinable.for_caller(id.as_u32())).map_err(|error| failed(format!("inlining: {error}")))?;
+            inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
         let promoted = promote::promote(&mut context.func);
         let rewritten = inlined || promoted.slots > 0;
         if rewritten {

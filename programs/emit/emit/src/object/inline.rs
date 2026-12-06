@@ -22,6 +22,8 @@
 //! inliner moved. Only units whose flags ask for optimisation are inlined into, so `-C opt-level=0` is unchanged.
 
 use super::function::Prepared;
+use cranelift_codegen::CodegenResult;
+use cranelift_codegen::Context;
 use cranelift_codegen::inline::{Inline, InlineCommand};
 use cranelift_codegen::ir::{self, ExternalName, Opcode};
 use cranelift_codegen::traversals::Dfs;
@@ -58,18 +60,48 @@ impl Inlinable {
         Self { bodies }
     }
 
-    /// The inliner for one caller.
-    pub(super) fn for_caller(&self, caller: u32) -> UnitInliner<'_> {
-        UnitInliner { bodies: &self.bodies, caller, added: 0 }
+    /// Inlines into the body of the function with module id `caller` what the rules above allow. Returns whether
+    /// anything was inlined.
+    pub(super) fn inline_into(&self, caller: u32, context: &mut Context) -> CodegenResult<bool> {
+        let mut inliner = UnitInliner { bodies: &self.bodies, caller, added: 0, inlined: Vec::new() };
+        let inlined = context.inline(&mut inliner)?;
+        inliner.rename_symbols(&mut context.func);
+        Ok(inlined)
     }
 }
 
 /// Decides each direct call of one caller.
-pub(super) struct UnitInliner<'a> {
+struct UnitInliner<'a> {
     bodies: &'a BTreeMap<u32, (ir::Function, usize)>,
     caller: u32,
     /// Instructions inlined into this caller so far.
     added: usize,
+    /// Each callee inlined, by module id, and where its global values start among the caller's.
+    inlined: Vec<(u32, u32)>,
+}
+
+impl UnitInliner<'_> {
+    /// Points each symbol global value an inlined callee brought at the name it had in the callee.
+    ///
+    /// Cranelift's inliner (0.135) copies a callee's `symbol` global value as it is, so its name keeps the callee's
+    /// `UserExternalNameRef`, which in the caller is the index of another name or of none: a callee's reference to a
+    /// static would reach another symbol. Every name the callee holds is already declared in the caller (the inliner
+    /// declares them all, and a name is declared once), so each is looked up by value.
+    fn rename_symbols(&self, func: &mut ir::Function) {
+        for &(start, callee) in &self.inlined {
+            let (body, _) = &self.bodies[&callee];
+            for (value, data) in body.global_values.iter() {
+                let ir::GlobalValueData::Symbol { name: ExternalName::User(reference), .. } = data else {
+                    continue;
+                };
+                let renamed = func.declare_imported_user_function(body.params.user_named_funcs()[*reference].clone());
+                let inlined = ir::GlobalValue::from_u32(start + value.as_u32());
+                if let ir::GlobalValueData::Symbol { name, .. } = &mut func.global_values[inlined] {
+                    *name = ExternalName::User(renamed);
+                }
+            }
+        }
+    }
 }
 
 impl Inline for UnitInliner<'_> {
@@ -98,6 +130,8 @@ impl Inline for UnitInliner<'_> {
             return InlineCommand::KeepCall;
         }
         self.added += size;
+        let start = u32::try_from(caller.global_values.len()).expect("global values are numbered in 32 bits");
+        self.inlined.push((start, index));
         InlineCommand::Inline { callee: Cow::Borrowed(body), visit_callee: true }
     }
 }
@@ -132,7 +166,6 @@ fn plain_body(body: &ir::Function) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cranelift_codegen::Context;
     use cranelift_module::FuncId;
 
     /// A callee `u0:1` that adds one, and a caller `u0:0` that calls it as the text says.
@@ -160,7 +193,7 @@ mod tests {
     fn inline_into(caller: ir::Function, offered: &[Prepared]) -> ir::Function {
         let inlinable = Inlinable::of(offered.iter());
         let mut context = Context::for_function(caller);
-        context.inline(inlinable.for_caller(0)).unwrap();
+        inlinable.inline_into(0, &mut context).unwrap();
         context.func
     }
 
@@ -177,6 +210,41 @@ mod tests {
         let (callee, caller) = unit(PLAIN_CALLER);
         let inlined = inline_into(caller, &[prepared(1, &callee, false)]);
         assert_eq!(calls_left(&inlined), 0);
+    }
+
+    #[test]
+    fn an_inlined_reference_to_a_static_names_the_same_static() {
+        let mut functions = cranelift_reader::parse_functions(
+            "function u0:1(i32) -> i32 system_v {
+                gv0 = symbol colocated u1:5
+            block0(v0: i32):
+                v1 = symbol_value.i32 gv0
+                v2 = iadd v0, v1
+                return v2
+            }
+            function u0:0(i32) -> i32 system_v {
+                sig0 = (i32) -> i32 system_v
+                fn0 = colocated u0:1 sig0
+            block0(v0: i32):
+                v1 = call fn0(v0)
+                return v1
+            }",
+        )
+        .unwrap();
+        let caller = functions.pop().unwrap();
+        let callee = functions.pop().unwrap();
+        let inlined = inline_into(caller, &[prepared(1, &callee, false)]);
+        let named: Vec<ir::UserExternalName> = inlined
+            .global_values
+            .values()
+            .filter_map(|data| match data {
+                ir::GlobalValueData::Symbol { name: ExternalName::User(reference), .. } => {
+                    Some(inlined.params.user_named_funcs()[*reference].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!((calls_left(&inlined), named), (0, vec![ir::UserExternalName::new(1, 5)]));
     }
 
     #[test]
