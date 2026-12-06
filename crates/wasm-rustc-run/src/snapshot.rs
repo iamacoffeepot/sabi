@@ -46,7 +46,7 @@ const PAGE_BYTES: usize = 4096;
 const WASM_PAGE_BYTES: u64 = 65_536;
 
 /// Written first in every snapshot file; raise the number when the format or what it keeps changes.
-const MAGIC: &[u8] = b"wasm-rustc-snapshot-1\n";
+const MAGIC: &[u8] = b"wasm-rustc-snapshot-2\n";
 
 /// The value of a kept global.
 #[derive(Clone, Copy)]
@@ -98,14 +98,14 @@ fn kept_or_made(
     let directory = store.root().join(".snapshots");
     let name = format!("{program}-{set}-{fuelled}-r{}", engine::SETTINGS_REVISION);
     let path = directory.join(format!("{name}.snapshot"));
-    if let Ok(snapshot) = Snapshot::read(&path) {
+    if let Ok(snapshot) = Snapshot::read(&path, program, set) {
         return Ok(snapshot);
     }
 
     fs::create_dir_all(&directory).map_err(Fault::runner)?;
     let lock = fs::File::create(directory.join(format!("{name}.lock"))).map_err(Fault::runner)?;
     lock.lock().map_err(Fault::runner)?;
-    if let Ok(snapshot) = Snapshot::read(&path) {
+    if let Ok(snapshot) = Snapshot::read(&path, program, set) {
         return Ok(snapshot);
     }
 
@@ -127,7 +127,7 @@ fn kept_or_made(
         made.pages.len(),
         started.elapsed().as_millis()
     );
-    Snapshot::read(&path).map_err(|error| Fault::runner(format!("reading the snapshot just written: {error}")))
+    Snapshot::read(&path, program, set).map_err(|error| Fault::runner(format!("reading the snapshot just written: {error}")))
 }
 
 /// The state the first step left, before it is written.
@@ -277,10 +277,14 @@ fn write(path: &Path, program: Digest, set: Digest, made: &Made) -> io::Result<(
         file.write_all(&bits.to_le_bytes())?;
     }
     file.write_all(&(runs.len() as u32).to_le_bytes())?;
+    let mut written = MAGIC.len() + 128 + 8 + 8 + 4 + 4 + runs.len() * 8;
+    written += made.globals.iter().map(|(name, _)| 4 + name.len() + 1 + 8).sum::<usize>();
     for (first, count) in &runs {
         file.write_all(&first.to_le_bytes())?;
         file.write_all(&count.to_le_bytes())?;
     }
+    // The pages start on a page boundary of the file, so that a run of them can be mapped from it.
+    file.write_all(&vec![0; written.next_multiple_of(PAGE_BYTES) - written])?;
     for (_, page) in &made.pages {
         file.write_all(page)?;
     }
@@ -290,7 +294,7 @@ fn write(path: &Path, program: Digest, set: Digest, made: &Made) -> io::Result<(
 
 impl Snapshot {
     /// The header of a snapshot file; its pages are read straight into an instance's memory by [`Snapshot::give`].
-    fn read(path: &Path) -> io::Result<Self> {
+    fn read(path: &Path, program: Digest, set: Digest) -> io::Result<Self> {
         let mut file = io::BufReader::new(fs::File::open(path)?);
         let mut magic = vec![0; MAGIC.len()];
         file.read_exact(&mut magic)?;
@@ -299,6 +303,10 @@ impl Snapshot {
         }
         let mut digests = [0; 128];
         file.read_exact(&mut digests)?;
+        let named = [program.to_string(), set.to_string()].concat();
+        if digests.as_slice() != named.as_bytes() {
+            return Err(io::Error::other("the snapshot is of another program or set than its name states"));
+        }
         let memory_bytes = read_u64(&mut file)?;
         let fuel_burned = read_u64(&mut file)?;
         let mut globals = Vec::new();
@@ -320,7 +328,7 @@ impl Snapshot {
         for _ in 0..read_u32(&mut file)? {
             runs.push((read_u32(&mut file)?, read_u32(&mut file)?));
         }
-        let data_offset = file.stream_position()?;
+        let data_offset = file.stream_position()?.next_multiple_of(PAGE_BYTES as u64);
         let pages: u64 = runs.iter().map(|(_, count)| u64::from(*count)).sum();
         let expected = data_offset + pages * PAGE_BYTES as u64;
         if fs::metadata(path)?.len() != expected {
@@ -340,14 +348,22 @@ impl Snapshot {
         if self.memory_bytes > now {
             memory.grow(&mut *store, (self.memory_bytes - now) / WASM_PAGE_BYTES).map_err(Fault::runner)?;
         }
-        let mut file = fs::File::open(&self.path).map_err(Fault::runner)?;
-        file.seek(io::SeekFrom::Start(self.data_offset)).map_err(Fault::runner)?;
-        let bytes = memory.data_mut(&mut *store);
+        let file = fs::File::open(&self.path).map_err(Fault::runner)?;
+        let base = memory.data_ptr(&*store);
+        let size = memory.data_size(&*store);
+        let mut offset = self.data_offset;
         for (first, count) in &self.runs {
             let start = *first as usize * PAGE_BYTES;
-            let end = start + *count as usize * PAGE_BYTES;
-            let into = bytes.get_mut(start..end).ok_or_else(|| Fault::runner("a kept page outside the memory"))?;
-            file.read_exact(into).map_err(Fault::runner)?;
+            let length = *count as usize * PAGE_BYTES;
+            if start + length > size {
+                return Err(Fault::runner("a kept page outside the memory"));
+            }
+            // SAFETY: the range is inside the memory's accessible bytes (checked above), whose pages the engine
+            // maps readable and writable; it is replaced by a private mapping of the same protection, so the
+            // engine's view of the memory is unchanged and a write copies the page, never touching the file. No
+            // other reference to the memory's bytes is alive across this call.
+            unsafe { map_private(&file, base.add(start), length, offset) }.map_err(Fault::runner)?;
+            offset += length as u64;
         }
         for (name, value) in &self.globals {
             let global = instance
@@ -361,6 +377,33 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+/// Maps `length` bytes of `file` from `offset`, private and copy-on-write, at `address`, replacing what was there.
+///
+/// # Safety
+///
+/// `address..address + length` must be page-aligned memory this process owns, readable and writable, with no
+/// reference to it alive.
+#[cfg(unix)]
+unsafe fn map_private(file: &fs::File, address: *mut u8, length: usize, offset: u64) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    unsafe extern "C" {
+        fn mmap(address: *mut u8, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut u8;
+    }
+    let offset = i64::try_from(offset).map_err(io::Error::other)?;
+    // SAFETY: as the caller promises; `mmap` is the platform's own.
+    let mapped = unsafe {
+        mmap(address, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset)
+    };
+    if mapped != address {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn read_u32(file: &mut impl Read) -> io::Result<u32> {
