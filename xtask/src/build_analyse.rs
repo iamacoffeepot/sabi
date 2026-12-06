@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use crate::build::{rustc_stdout, stage_program};
+use crate::build::{registry_source_dirs, rustc_stdout, stage_program};
 use crate::build_sysroot;
 use crate::prepare_rust;
 use crate::upstreams::Upstream;
@@ -56,16 +55,8 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
         format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", unwind_sysroot.display()),
     ];
 
-    if let Some(cargo_home) = cargo_home_dir() {
-        let registry_src = cargo_home.join("registry/src");
-        if let Ok(entries) = fs::read_dir(&registry_src) {
-            let mut dirs: Vec<PathBuf> =
-                entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
-            dirs.sort();
-            for dir in dirs {
-                rustflags.push(format!("--remap-path-prefix={}/=", dir.display()));
-            }
-        }
+    for dir in registry_source_dirs(&factory_dir, &["--locked"])? {
+        rustflags.push(format!("--remap-path-prefix={}/=", dir.display()));
     }
 
     // Remap patched crates back to `<name>-<version>` after `rust/` so they match crates.io paths.
@@ -121,11 +112,4 @@ fn field<'a>(verbose: &'a str, key: &str) -> Result<&'a str, String> {
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))
         .ok_or_else(|| format!("rustc -vV missing `{key}:` line"))
-}
-
-fn cargo_home_dir() -> Option<PathBuf> {
-    if let Some(home) = env::var_os("CARGO_HOME") {
-        return Some(PathBuf::from(home));
-    }
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo"))
 }

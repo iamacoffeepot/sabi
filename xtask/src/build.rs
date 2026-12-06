@@ -69,7 +69,7 @@ fn build_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     prepare::prepare_emit(root, upstream_base, pinned)?;
     let emit_dir = root.join("programs/emit");
     let target_dir = emit_dir.join("target");
-    let rustflags = deterministic_rustflags(root, &target_dir)?;
+    let rustflags = deterministic_rustflags(root, &emit_dir, &target_dir)?;
 
     run_wasm_cargo(
         &emit_dir,
@@ -85,7 +85,7 @@ fn build_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     prepare::prepare_link(root, upstream_base, pinned)?;
     let link_dir = root.join("programs/link");
     let target_dir = link_dir.join("target");
-    let rustflags = deterministic_rustflags(root, &target_dir)?;
+    let rustflags = deterministic_rustflags(root, &link_dir, &target_dir)?;
 
     run_wasm_cargo(
         &link_dir,
@@ -125,7 +125,7 @@ fn run_wasm_cargo(cwd: &Path, rustflags: &str, args: &[&str]) -> Result<(), Stri
 }
 
 /// Computes `--remap-path-prefix` flags so compiled `.wasm` modules contain zero checkout or host paths.
-pub fn deterministic_rustflags(root: &Path, target_dir: &Path) -> Result<String, String> {
+pub fn deterministic_rustflags(root: &Path, workspace: &Path, target_dir: &Path) -> Result<String, String> {
     let sysroot = rustc_stdout(&["--print", "sysroot"])?;
     let verbose = rustc_stdout(&["-vV"])?;
     let commit = verbose
@@ -138,20 +138,39 @@ pub fn deterministic_rustflags(root: &Path, target_dir: &Path) -> Result<String,
         format!("--remap-path-prefix={}=/wasm-rustc-build", target_dir.display()),
         format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{commit}"),
     ];
-
-    if let Some(cargo_home) = cargo_home_dir() {
-        let registry_src = cargo_home.join("registry/src");
-        if let Ok(entries) = fs::read_dir(&registry_src) {
-            let mut dirs: Vec<PathBuf> =
-                entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
-            dirs.sort();
-            for dir in dirs {
-                flags.push(format!("--remap-path-prefix={}=/registry", dir.display()));
-            }
-        }
+    for dir in registry_source_dirs(workspace, &[])? {
+        flags.push(format!("--remap-path-prefix={}=/registry", dir.display()));
     }
 
     Ok(flags.join(" "))
+}
+
+/// Unpacks every registry package `workspace` builds, then lists the registry source directories to remap.
+///
+/// The directories must be listed after cargo has unpacked the packages: on a fresh `CARGO_HOME` they do not
+/// exist yet, no remap flag would name them, and the registry paths would reach the program's bytes.
+pub fn registry_source_dirs(workspace: &Path, fetch_args: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(workspace)
+        .arg("fetch")
+        .args(fetch_args)
+        .status()
+        .map_err(|error| format!("failed to run cargo fetch in {}: {error}", workspace.display()))?;
+    if !status.success() {
+        return Err(format!("cargo fetch in {} exited with status {status}", workspace.display()));
+    }
+
+    let Some(cargo_home) = cargo_home_dir() else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = fs::read_dir(cargo_home.join("registry/src")) else {
+        return Ok(Vec::new());
+    };
+    let mut dirs: Vec<PathBuf> =
+        entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
+    dirs.sort();
+    Ok(dirs)
 }
 
 pub fn rustc_stdout(args: &[&str]) -> Result<String, String> {
