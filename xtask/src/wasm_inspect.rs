@@ -4,6 +4,8 @@
 //! - raw byte size (plus brotli/gzip compressed sizes when available on `PATH`),
 //! - exact imported `(module, field)` surface (failing on any import outside `wasi_snapshot_preview1`),
 //! - presence of a WebAssembly exception-handling tag section (`id = 13`),
+//! - the WebAssembly features the linker recorded in the `target_features` custom section (the features the module's
+//!   code was compiled to use, each with its prefix: `+` used, `-` disallowed, `=` required),
 //! - exported function/memory names.
 
 use std::collections::BTreeMap;
@@ -17,6 +19,7 @@ use std::thread;
 use wasm_rustc_digest::Digest;
 
 const WASM_MAGIC: &[u8; 8] = b"\0asm\x01\x00\x00\x00";
+const SECTION_CUSTOM: u8 = 0;
 const SECTION_IMPORT: u8 = 2;
 const SECTION_EXPORT: u8 = 7;
 const SECTION_TAG: u8 = 13;
@@ -29,6 +32,8 @@ pub struct ModuleSurface {
     pub imports: BTreeMap<String, Vec<String>>,
     pub exports: Vec<String>,
     pub has_tag_section: bool,
+    /// The `target_features` section's entries, each as its prefix and name (`+simd128`), in the section's order.
+    pub features: Vec<String>,
 }
 
 /// Inspects `build/programs/{analyse,emit,link}.wasm`, printing sizes and verifying the WASI-only import surface.
@@ -72,9 +77,10 @@ pub fn check_all(root: &Path) -> Result<(), String> {
         let _ = writeln!(
             io::stdout(),
             "browser-surface program={name} bytes={} brotli_bytes={br_note} gzip_bytes={gz_note} \
-             imports={import_count} wasi_only={wasi_only} exceptions={} exports={} digest={}",
+             imports={import_count} wasi_only={wasi_only} exceptions={} features={} exports={} digest={}",
             surface.bytes,
             surface.has_tag_section,
+            surface.features.join(","),
             surface.exports.join(","),
             surface.digest
         );
@@ -115,6 +121,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ModuleSurface, String> {
     let mut imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut exports = Vec::new();
     let mut has_tag_section = false;
+    let mut features = Vec::new();
 
     while !cursor.is_empty() {
         let section_id = cursor.read_byte()?;
@@ -124,6 +131,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ModuleSurface, String> {
             SECTION_IMPORT => parse_imports(payload, &mut imports)?,
             SECTION_EXPORT => parse_exports(payload, &mut exports)?,
             SECTION_TAG => has_tag_section = true,
+            SECTION_CUSTOM => parse_custom(payload, &mut features)?,
             _ => {}
         }
     }
@@ -133,7 +141,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ModuleSurface, String> {
     }
     exports.sort();
 
-    Ok(ModuleSurface { bytes: bytes.len(), digest: Digest::of(bytes), imports, exports, has_tag_section })
+    Ok(ModuleSurface { bytes: bytes.len(), digest: Digest::of(bytes), imports, exports, has_tag_section, features })
 }
 
 fn parse_imports(payload: &[u8], out: &mut BTreeMap<String, Vec<String>>) -> Result<(), String> {
@@ -182,6 +190,21 @@ fn parse_exports(payload: &[u8], out: &mut Vec<String>) -> Result<(), String> {
         let _kind = cursor.read_byte()?;
         let _index = cursor.read_u32_leb()?;
         out.push(name);
+    }
+    Ok(())
+}
+
+/// A custom section's entries when it is `target_features`: a count, then for each a prefix byte and a name.
+fn parse_custom(payload: &[u8], out: &mut Vec<String>) -> Result<(), String> {
+    let mut cursor = Cursor::new(payload);
+    if cursor.read_name()? != "target_features" {
+        return Ok(());
+    }
+    let count = cursor.read_u32_leb()?;
+    for _ in 0..count {
+        let prefix = char::from(cursor.read_byte()?);
+        let name = cursor.read_name()?;
+        out.push(format!("{prefix}{name}"));
     }
     Ok(())
 }
@@ -275,7 +298,7 @@ mod tests {
     use super::inspect;
 
     #[test]
-    fn parses_imports_exports_and_tag_section() {
+    fn parses_imports_exports_tag_section_and_target_features() {
         // Minimal module with 1 WASI import, 1 export `_start`, and 1 tag section.
         let mut module = Vec::new();
         module.extend_from_slice(b"\0asm\x01\x00\x00\x00");
@@ -298,9 +321,20 @@ mod tests {
         module.extend_from_slice(&[7, 10, 1, 6]);
         module.extend_from_slice(b"_start");
         module.extend_from_slice(&[0x00, 0x00]);
+        // Custom section (id=0) "target_features": `+simd128`, `+bulk-memory`.
+        let mut features = vec![15];
+        features.extend_from_slice(b"target_features");
+        features.extend_from_slice(&[2, b'+', 7]);
+        features.extend_from_slice(b"simd128");
+        features.extend_from_slice(&[b'+', 11]);
+        features.extend_from_slice(b"bulk-memory");
+        module.push(0);
+        module.push(u8::try_from(features.len()).expect("short section"));
+        module.extend_from_slice(&features);
 
         let surface = inspect(&module).expect("valid module");
         assert!(surface.has_tag_section);
+        assert_eq!(surface.features, vec!["+simd128", "+bulk-memory"]);
         assert_eq!(surface.exports, vec!["_start"]);
         assert_eq!(
             surface.imports.get("wasi_snapshot_preview1").map(Vec::as_slice),
