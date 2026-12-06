@@ -1,0 +1,7 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs:73-86"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'; owner decision D-9). The 20 stable functions of `core::arch::wasm32`'s `relaxed_simd.rs` are LLVM intrinsics by name (`llvm.wasm.relaxed.swizzle`, `.trunc.{signed,unsigned}{,.zero}`, `.madd` and `.nmadd` on `v4f32` and `v2f64`, `.laneselect` on 4 shapes, `.min` and `.max` on 2, `.q15mulr.signed`, `.dot.i8x16.i7x16.signed`, `.dot.i8x16.i7x16.add.signed`). 0113 kept them as upstream's warning and a trap, because for some inputs the relaxed-simd proposal lets an engine pick among several results. D-9 fixes the choice: the proposal's deterministic profile, the same bytes on every host. Each name is now computed lane by lane in `intrinsics/llvm_wasm.rs` as that profile defines it, which is what Wasmtime computes with `relaxed_simd_deterministic` on (the runner's setting, under which native rustc's modules run): swizzle, the truncations, min, max, q15mulr and laneselect are the plain instructions they relax (`swizzle`, `trunc_sat`, `min`, `max`, `q15mulr_sat_s`, `bitselect`); madd and nmadd are fused (`fma`, with `a` negated for nmadd); both dot products take both operands as signed, the 16-bit one wrapping in 16 bits and the 32-bit one summing its four products exactly in 32 bits before adding `c`."
+filled_by = "patches/rust/0120-wasm-relaxed-simd-deterministic.patch"
+upstream_candidate = false
