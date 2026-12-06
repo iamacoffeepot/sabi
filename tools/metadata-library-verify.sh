@@ -23,6 +23,10 @@ mkdir -p "$work/native" "$work/pipeline"
 work=$(readlink -f "$work")
 cp -r "$case_dir" "$work/src"
 
+# Every crate is compiled from one directory, as cargo compiles a workspace, so a diagnostic that quotes the
+# library's source finds it on both sides: the pipeline serves the library's source tree, and native rustc reads
+# `library/lib.rs` from its working directory.
+#
 # One crate on both sides: `compile <directory> <crate name> <root> <crate type> <emit or ""> <libraries or "">`,
 # the last the digest of the set the pipeline compiles against (natively, the checked library's `.rmeta`). Writes
 # `<side>/<directory>.outcome` (compiled or refused) and `<side>/<directory>.diagnostics` (one JSON line each), and
@@ -38,13 +42,13 @@ compile() {
     pipeline_externs=(--libraries "$libraries" --extern rp_checked)
   fi
   local status=0
-  (cd "$work/src/$crate" && rustc "${flags[@]}" "${native_externs[@]}" "$root" --out-dir "$work/native/out-$crate" \
+  (cd "$work/src" && rustc "${flags[@]}" "${native_externs[@]}" "$crate/$root" --out-dir "$work/native/out-$crate" \
     2>"$work/native/$crate.stderr") || status=$?
   [ "$status" = 0 ] && echo compiled >"$work/native/$crate.outcome" || echo refused >"$work/native/$crate.outcome"
   grep '^{' "$work/native/$crate.stderr" >"$work/native/$crate.diagnostics" || true
   [ ! -f "$work/native/out-$crate/lib$crate_name.rmeta" ] || cp "$work/native/out-$crate/lib$crate_name.rmeta" "$work/native/"
 
-  "$pipe" compile --programs "$programs" --source "$work/src/$crate" --root "$root" --fresh "${pipeline_externs[@]}" \
+  "$pipe" compile --programs "$programs" --source "$work/src" --root "$crate/$root" --fresh "${pipeline_externs[@]}" \
     --start-object "$self_contained/crt1-command.o" --native-library "c=$self_contained/libc.a" \
     --out-diagnostics "$work/pipeline/$crate.diagnostics" -- "${flags[@]}" >"$work/pipeline/$crate.log" 2>&1 || true
   local line
