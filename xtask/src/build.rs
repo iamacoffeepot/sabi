@@ -114,6 +114,7 @@ fn run_wasm_cargo(cwd: &Path, rustflags: &str, args: &[&str]) -> Result<(), Stri
     let status = Command::new(cargo)
         .current_dir(cwd)
         .env("CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS", rustflags)
+        .env("GIT_CEILING_DIRECTORIES", registry_git_ceiling()?)
         .args(args)
         .status()
         .map_err(|error| format!("failed to run cargo {}: {error}", args.join(" ")))?;
@@ -171,6 +172,13 @@ pub fn registry_source_dirs(workspace: &Path, fetch_args: &[&str]) -> Result<Vec
         entries.filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     dirs.sort();
     Ok(dirs)
+}
+
+/// The `GIT_CEILING_DIRECTORIES` a program build runs under: the registry sources, so a build script that asks git for
+/// its commit (cranelift-codegen's does) never reads a repository that happens to enclose `CARGO_HOME`.
+pub fn registry_git_ceiling() -> Result<PathBuf, String> {
+    let home = cargo_home_dir().ok_or_else(|| "neither CARGO_HOME nor HOME is set".to_owned())?;
+    Ok(home.join("registry/src"))
 }
 
 pub fn rustc_stdout(args: &[&str]) -> Result<String, String> {

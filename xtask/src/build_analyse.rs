@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::build::{registry_source_dirs, rustc_stdout, stage_program};
+use crate::build::{registry_git_ceiling, registry_source_dirs, rustc_stdout, stage_program};
 use crate::build_sysroot;
 use crate::prepare_rust;
 use crate::upstreams::Upstream;
@@ -84,6 +84,7 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
         .env("CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS", rustflags.join(" "))
         .env("RUSTC_WRAPPER", factory_dir.join("rustc-any-directory"))
         .env("RP_FACTORY_REPOSITORY", root)
+        .env("GIT_CEILING_DIRECTORIES", registry_git_ceiling()?)
         .args([
             "build",
             "--locked",
