@@ -37,6 +37,11 @@ pub trait Deliver {
     /// One lowered unit. Units arrive in ascending name order, the allocator shim's unit among them.
     fn unit(&self, unit: UnitIr);
 
+    /// What the linker needs to know, once every unit has arrived. Upstream calls the backend's `link` only when
+    /// `--emit` asks for `link` or `metadata` (`rustc_interface/src/queries.rs`, `Linker::link`), so for
+    /// `--emit=obj` alone this is the last the backend hears of a crate that compiled.
+    fn joined(&self, sess: &Session, crate_info: &CrateInfo);
+
     /// The crate's metadata and what the linker needs to know, once every unit has arrived.
     fn finish(&self, sess: &Session, crate_info: &CrateInfo, metadata: &EncodedMetadata);
 
@@ -162,10 +167,10 @@ impl<D: Deliver> CodegenBackend for LowerBackend<D> {
     fn join_codegen(
         &self,
         ongoing_codegen: Box<dyn Any>,
-        _sess: &Session,
+        sess: &Session,
         _incr_comp_session: Option<&IncrCompSession>,
         _outputs: &OutputFilenames,
-        _crate_info: &CrateInfo,
+        crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
         let lowered = ongoing_codegen
             .downcast::<LoweredCrate>()
@@ -173,6 +178,7 @@ impl<D: Deliver> CodegenBackend for LowerBackend<D> {
         for unit in lowered.units {
             self.deliver.unit(unit);
         }
+        self.deliver.joined(sess, crate_info);
 
         // The units have left through `deliver`; there are no object files for the session.
         (CompiledModules { modules: vec![], allocator_module: None }, WorkProductMap::default())
