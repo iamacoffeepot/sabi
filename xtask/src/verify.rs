@@ -15,7 +15,7 @@ use crate::command::workspace_root;
 use crate::upstreams;
 use crate::wasm_inspect;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyTarget {
     BrowserSurface,
     Corpus,
@@ -23,6 +23,8 @@ pub enum VerifyTarget {
     Speed,
     Repro,
     ReproFull,
+    /// Every result digest this root's last `verify corpus` and `verify tree` wrote, against another root's.
+    DigestIdentity { old: PathBuf },
     All,
 }
 
@@ -37,8 +39,12 @@ impl VerifyTarget {
             [arg] if arg == "speed" => Ok(Self::Speed),
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
+            [arg, flag, old] if arg == "digest-identity" && flag == "--old" => {
+                Ok(Self::DigestIdentity { old: PathBuf::from(old) })
+            }
             _ => Err(format!(
-                "unknown verify target `{}` (expected browser-surface, corpus, tree, speed, repro [--full], or all)",
+                "unknown verify target `{}` (expected browser-surface, corpus, tree, speed, repro [--full], \
+                 digest-identity --old ROOT, or all)",
                 args.join(" ")
             )),
         }
@@ -54,6 +60,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Speed => verify_speed(&root),
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
+        VerifyTarget::DigestIdentity { old } => verify_digest_identity(&root, &old),
         VerifyTarget::All => {
             wasm_inspect::check_all(&root)?;
             verify_corpus(&root)?;
@@ -103,8 +110,10 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
         "wasm-rustc-diff reference vs native",
     )?;
 
-    let _ = writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm");
-    let right_side = format!("pipeline {}", programs_file.display());
+    // Every program run is made twice and compared (`wasm-rustc-pipe --twice`), so this comparison is also the
+    // purity check, and no result remembered in the store from an earlier run stands in for a run of this one.
+    let _ = writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm, each run twice");
+    let right_side = format!("pipeline-twice {}", programs_file.display());
     run_checked(
         Command::new(&diff)
             .current_dir(root)
@@ -113,6 +122,26 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
             .arg(&diff_work)
             .args(["--left", "native-with-library-source", "--right", &right_side]),
         "wasm-rustc-diff native vs pipeline",
+    )?;
+
+    // The comparison must be able to fail: with the pipeline side broken on purpose, exactly the canaries
+    // differ, each in the channel it was written to break, and the control program does not.
+    let _ = writeln!(io::stdout(), "==> verifying the comparison catches a pipeline broken on purpose (--cfg rp_break)");
+    let broken_side = format!("pipeline {} --cfg rp_break", programs_file.display());
+    let break_work = verify_dir.join("corpus-break");
+    fs::create_dir_all(&break_work).map_err(|error| format!("cannot create {}: {error}", break_work.display()))?;
+    run_checked(
+        Command::new(&diff)
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .args(["check", "--corpus", "corpus", "--work"])
+            .arg(&break_work)
+            .args(["--left", "native-with-library-source", "--right", &broken_side])
+            .args(["--expect", "canary_return=return", "--expect", "canary_buffer=buffer"])
+            .args(["--expect", "canary_trap=outcome", "--expect", "canary_compile=outcome,diagnostics"])
+            .args(["--expect", "canary_warning=diagnostics"])
+            .args(["canary_return", "canary_buffer", "canary_trap", "canary_compile", "canary_warning", "int_wrapping"]),
+        "wasm-rustc-diff break is caught",
     )
 }
 
@@ -144,6 +173,38 @@ fn verify_tree(root: &Path) -> Result<(), String> {
             .args(["--times", "rp-tree-large", "rp-tree-serde-user", "rp-tree-hashbrown-user"]),
         "tools/tree-verify.py",
     )
+}
+
+/// Compares every run this root's store recorded with the runs of the same inputs in `old`'s store, program by
+/// program (`tools/digest-identity.py`). Both roots must have run the same verify steps from an empty
+/// `build/store`; the old root is usually a checkout of the commit a change is measured against.
+fn verify_digest_identity(root: &Path, old: &Path) -> Result<(), String> {
+    let programs_files = |side: &Path| -> Result<Vec<PathBuf>, String> {
+        let verify_dir = side.join("build/verify");
+        let files: Vec<PathBuf> = ["wasm32-unknown-unknown", "wasm32-wasip1"]
+            .iter()
+            .map(|target| verify_dir.join(format!("programs-{target}.txt")))
+            .filter(|path| path.is_file())
+            .collect();
+        if files.is_empty() {
+            return Err(format!("{} holds no programs file (run `cargo xtask verify corpus` there)", verify_dir.display()));
+        }
+        Ok(files)
+    };
+
+    let script = root.join("tools/digest-identity.py");
+    let mut command = Command::new("python3");
+    command.current_dir(root).arg(&script).arg("--old-store").arg(old.join("build/store"));
+    for file in programs_files(old)? {
+        command.arg("--old-programs").arg(file);
+    }
+    command.arg("--new-store").arg(root.join("build/store"));
+    for file in programs_files(root)? {
+        command.arg("--new-programs").arg(file);
+    }
+
+    let _ = writeln!(io::stdout(), "==> comparing every result digest against {}", old.display());
+    run_checked(&mut command, "tools/digest-identity.py")
 }
 
 fn verify_speed(root: &Path) -> Result<(), String> {

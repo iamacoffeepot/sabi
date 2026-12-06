@@ -227,6 +227,7 @@ class Tree:
         self.metadata_digests = {}
         # Crates that did not compile on one side or both: a crate that uses one is not compiled.
         self.failed = set()
+        self.native_failed = set()
         self.rows = []
         self.spent = {key: 0 for key in ("target_pipeline_wall", "target_pipeline_cpu", "target_native_wall",
                                          "target_native_cpu", "macro_pipeline_wall", "macro_pipeline_cpu",
@@ -631,6 +632,7 @@ class Tree:
         self.spent["target_native_cpu"] += native["cpu_millis"]
         if not native["compiled"]:
             self.failed.add(index)
+            self.native_failed.add(crate)
         if not self.both:
             status = "compiled" if native["compiled"] else "native-failed"
             print(f"{status} crate={crate} kind={kind} lines={native['lines']} native_millis={native['millis']} "
@@ -750,7 +752,15 @@ class Tree:
               f"not-compiled={t['not-compiled']} programs={t['programs']} programs-same={t['programs-same']} "
               f"sides={self.arguments.sides} libraries={getattr(self, 'libraries', 'toolchain')} "
               f"table={os.path.join(self.work, 'table.tsv')}", flush=True)
-        whole = t["same"] == t["crates"] and t["programs-same"] == t["programs"]
+        # A floor, so that a tree both sides fail alike is never green: every crate compiled natively, and every
+        # bin target of the tree's members was run on both sides.
+        members_bins = sum(1 for index in self.order if self.graph["units"][index]["pkg_id"] in self.members
+                           and "bin" in self.graph["units"][index]["target"]["crate_types"])
+        floor = not self.native_failed and t["programs"] == members_bins and t["programs"] > 0
+        if not floor:
+            print(f"refused floor native-failed={','.join(sorted(self.native_failed)) or 'none'} "
+                  f"programs={t['programs']} bins={members_bins}", flush=True)
+        whole = floor and t["same"] == t["crates"] and t["programs-same"] == t["programs"]
         return 0 if whole or not self.both else 1
 
 
