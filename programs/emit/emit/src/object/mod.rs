@@ -7,6 +7,7 @@
 //! it calls directly (`inline.rs`), so that the mid-end works across those calls, and then its confined frame slots
 //! become SSA values (`promote.rs`), which the mid-end has no pass for.
 
+mod bounds_fold;
 mod custom_section;
 mod data;
 mod debug;

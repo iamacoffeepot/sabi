@@ -1,6 +1,7 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
+use super::bounds_fold;
 use super::inline::Inlinable;
 use super::loop_idiom;
 use super::promote;
@@ -87,13 +88,33 @@ pub(super) fn define(
         let inlined =
             inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
         let promoted = promote::promote(&mut context.func);
-        if inlined || promoted.slots > 0 {
+        let pre_folded = bounds_fold::fold(&mut context.func);
+        if pre_folded.branches > 0 {
+            context.compute_cfg();
+            context.compute_domtree();
+            context
+                .eliminate_unreachable_code(module.isa().flags())
+                .map_err(|error| failed(format!("dead-block cleanup after bounds fold: {error}")))?;
+        }
+        if inlined || promoted.slots > 0 || pre_folded.any() {
             cranelift_codegen::verify_function(&context.func, module.isa())
-                .map_err(|errors| failed(format!("inlining and slot promotion left an invalid function: {errors}")))?;
+                .map_err(|errors| failed(format!("pre-mid-end rewrites left an invalid function: {errors}")))?;
         }
         context
             .optimize(module.isa(), &mut ControlPlane::default())
             .map_err(|error| failed(format!("mid-end before loop idioms: {error}")))?;
+        let post_folded = bounds_fold::fold(&mut context.func);
+        if post_folded.branches > 0 {
+            context.compute_cfg();
+            context.compute_domtree();
+            context
+                .eliminate_unreachable_code(module.isa().flags())
+                .map_err(|error| failed(format!("dead-block cleanup after post-mid-end bounds fold: {error}")))?;
+        }
+        if post_folded.any() {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("post-mid-end bounds fold left an invalid function: {errors}")))?;
+        }
         let memset_name = match memset_id {
             Some(func_id) => {
                 let reference = context
