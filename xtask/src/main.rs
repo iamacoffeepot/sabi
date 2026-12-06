@@ -11,6 +11,8 @@ mod prepare_rust;
 mod provenance;
 mod toml_lite;
 mod upstreams;
+mod verify;
+mod wasm_inspect;
 
 use std::env;
 use std::io::{self, Write};
@@ -19,6 +21,7 @@ use std::process::ExitCode;
 use build::BuildTarget;
 use check::CheckStep;
 use prepare::PrepareTarget;
+use verify::VerifyTarget;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -26,6 +29,8 @@ enum Action {
     Check(Vec<CheckStep>),
     Fetch(Option<String>),
     Prepare(PrepareTarget),
+    RecordCorpus,
+    Verify(VerifyTarget),
     Help,
 }
 
@@ -57,6 +62,8 @@ fn dispatch(action: Action) -> Result<(), String> {
         Action::Check(steps) => check::run(&steps),
         Action::Fetch(only) => fetch::run(only.as_deref()),
         Action::Prepare(target) => prepare::run(target),
+        Action::RecordCorpus => verify::record_corpus(),
+        Action::Verify(target) => verify::run(target),
         Action::Help => Ok(()),
     }
 }
@@ -94,6 +101,11 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             let target = PrepareTarget::parse(rest.first().map(String::as_str))?;
             Ok(Action::Prepare(target))
         }
+        "record" => match rest {
+            [arg] if arg == "corpus" => Ok(Action::RecordCorpus),
+            _ => Err("`record` expects `corpus` (`cargo xtask record corpus`)".to_owned()),
+        },
+        "verify" => Ok(Action::Verify(VerifyTarget::parse(rest)?)),
         other => Err(format!("unknown subcommand `{other}`")),
     }
 }
@@ -105,13 +117,15 @@ fn write_usage() {
          cargo xtask check [fmt | clippy | deny | provenance | test]...\n  \
          cargo xtask fetch [rust | clif-to-wasm | wild]\n  \
          cargo xtask prepare [emit | link | rust | all]\n  \
-         cargo xtask build [sysroot | emit | link | analyse | all]"
+         cargo xtask build [sysroot | emit | link | analyse | all]\n  \
+         cargo xtask verify [browser-surface | corpus | tree | speed | repro [--full] | all]\n  \
+         cargo xtask record corpus"
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, BuildTarget, CheckStep, PrepareTarget, parse_args};
+    use super::{Action, BuildTarget, CheckStep, PrepareTarget, VerifyTarget, parse_args};
 
     fn strings(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -143,6 +157,13 @@ mod tests {
         assert_eq!(parse_args(&strings(&["prepare", "rust"])), Ok(Action::Prepare(PrepareTarget::Rust)));
         assert_eq!(parse_args(&strings(&["build", "analyse"])), Ok(Action::Build(BuildTarget::Analyse)));
         assert_eq!(parse_args(&strings(&["build", "sysroot"])), Ok(Action::Build(BuildTarget::Sysroot)));
+        assert_eq!(parse_args(&strings(&["verify", "corpus"])), Ok(Action::Verify(VerifyTarget::Corpus)));
+        assert_eq!(
+            parse_args(&strings(&["verify", "browser-surface"])),
+            Ok(Action::Verify(VerifyTarget::BrowserSurface))
+        );
+        assert_eq!(parse_args(&strings(&["verify", "repro", "--full"])), Ok(Action::Verify(VerifyTarget::ReproFull)));
+        assert_eq!(parse_args(&strings(&["record", "corpus"])), Ok(Action::RecordCorpus));
     }
 
     #[test]
@@ -151,5 +172,7 @@ mod tests {
         assert!(parse_args(&strings(&["check", "nope"])).is_err());
         assert!(parse_args(&strings(&["prepare", "nope"])).is_err());
         assert!(parse_args(&strings(&["build", "nope"])).is_err());
+        assert!(parse_args(&strings(&["verify", "nope"])).is_err());
+        assert!(parse_args(&strings(&["record", "nope"])).is_err());
     }
 }

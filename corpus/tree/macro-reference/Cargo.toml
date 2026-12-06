@@ -1,0 +1,9 @@
+# `serde_derive` built natively as a proc macro library, the reference's side of the macro. The crate is empty.
+[package]
+name = "rp-tree-macro-reference"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_derive = "=1.0.228"

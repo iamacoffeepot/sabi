@@ -3,10 +3,12 @@ name = "xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 
 [dependencies]
+wasm-rustc-contracts.workspace = true
 wasm-rustc-digest.workspace = true
+wasm-rustc-store.workspace = true
 
 [lints]
 workspace = true

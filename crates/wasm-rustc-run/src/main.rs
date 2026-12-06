@@ -25,16 +25,21 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use wasm_rustc_contracts::{Module, Tag};
 use wasm_rustc_digest::Digest;
-use wasm_rustc_run::{Mode, Outcome, Request, command_flags, engine_settings, load, run};
+use wasm_rustc_run::{Mode, Outcome, Request, command_flags, engine_settings, exec_command, load, run};
 use wasm_rustc_store::Store;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
     if arguments.first().is_some_and(|first| first == "admit") {
         return admit(&arguments[1..]);
+    }
+
+    if arguments.first().is_some_and(|first| first == "exec") {
+        return exec(&arguments[1..]);
     }
 
     if arguments.first().is_some_and(|first| first == "load") {
@@ -193,6 +198,33 @@ fn admit(arguments: &[String]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("wasm-rustc-run: store: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `wasm-rustc-run exec <module.wasm> [--] [args...]`: runs a compiled `wasm32-wasip1` command module.
+fn exec(arguments: &[String]) -> ExitCode {
+    let Some((path, rest)) = arguments.split_first() else {
+        eprintln!("usage: wasm-rustc-run exec <module.wasm> [--] [args...]");
+        return ExitCode::from(2);
+    };
+    let guest_args = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest);
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {path}: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match exec_command(&bytes, guest_args, None) {
+        Ok(outcome) => {
+            let _ = io::stdout().write_all(&outcome.stdout);
+            let _ = io::stderr().write_all(&outcome.stderr);
+            ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
+        }
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}");
             ExitCode::FAILURE
         }
     }

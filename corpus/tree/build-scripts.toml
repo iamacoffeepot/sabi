@@ -1,0 +1,72 @@
+# What the build script of each package of the tree gives rustc 1.100.1 compiling for `wasm32-wasip1`, STATED BY
+# HAND from reading the script (team verify, 2026-12-05), because these scripts may not be run natively: the
+# owner's approval to run build scripts covers `proc-macro2` and `quote`, as macro test inputs, and nothing else
+# (CHARTER.md, decisions: "Macro test inputs"). `corpus/bin/tree` gives the same values to native rustc and to the
+# pipeline, refuses a package that has a build script and no entry here, and refuses an entry of another version.
+#
+# Per entry: `cfg` (each a `--cfg`), `check_cfg` (each a `--check-cfg`), `out_dir` (files the script writes into
+# `OUT_DIR`, which is then set for the crate), and `read`: what the script does, in words.
+
+[serde."1.0.228"]
+read = """build.rs prints `rustc-cfg=if_docsrs_then_no_serde_core` always, then writes `OUT_DIR/private.rs`: its constant \
+PRIVATE with `$$` replaced by CARGO_PKG_VERSION_PATCH (228). It then runs `$RUSTC --version`: for minor 100 it prints \
+the eleven `rustc-check-cfg` lines below (minor >= 77) and no `rustc-cfg` (`no_serde_derive` only below 61, \
+`no_diagnostic_namespace` only below 78). The source reads the file with `include!(concat!(env!("OUT_DIR"), \
+"/private.rs"))` (`src/lib.rs`, `src/core/crate_root.rs`)."""
+cfg = ["if_docsrs_then_no_serde_core"]
+check_cfg = [
+  'cfg(feature, values("result"))',
+  "cfg(if_docsrs_then_no_serde_core)",
+  "cfg(no_core_cstr)",
+  "cfg(no_core_error)",
+  "cfg(no_core_net)",
+  "cfg(no_core_num_saturating)",
+  "cfg(no_diagnostic_namespace)",
+  "cfg(no_serde_derive)",
+  "cfg(no_std_atomic)",
+  "cfg(no_std_atomic64)",
+  "cfg(no_target_has_atomic)",
+]
+
+[serde."1.0.228".out_dir]
+"private.rs" = """#[doc(hidden)]
+pub mod __private228 {
+    #[doc(hidden)]
+    pub use crate::private::*;
+}
+use serde_core::__private228 as serde_core_private;
+"""
+
+[serde_core."1.0.228"]
+read = """build.rs writes `OUT_DIR/private.rs` (its constant PRIVATE with `$$` replaced by 228) and runs `$RUSTC \
+--version`: for minor 100 it prints the ten `rustc-check-cfg` lines below and no `rustc-cfg` (every `rustc-cfg` it \
+can print is for a minor below 81; the target, `wasm32-wasip1`, matters only below 60). Read with `include!` from \
+`src/crate_root.rs`."""
+cfg = []
+check_cfg = [
+  "cfg(if_docsrs_then_no_serde_core)",
+  "cfg(no_core_cstr)",
+  "cfg(no_core_error)",
+  "cfg(no_core_net)",
+  "cfg(no_core_num_saturating)",
+  "cfg(no_diagnostic_namespace)",
+  "cfg(no_serde_derive)",
+  "cfg(no_std_atomic)",
+  "cfg(no_std_atomic64)",
+  "cfg(no_target_has_atomic)",
+]
+
+[serde_core."1.0.228".out_dir]
+"private.rs" = """#[doc(hidden)]
+pub mod __private228 {
+    #[doc(hidden)]
+    pub use crate::private::*;
+}
+"""
+
+[serde_json."1.0.145"]
+read = """build.rs prints `rustc-check-cfg=cfg(fast_arithmetic, values("32", "64"))`, then `rustc-cfg=fast_arithmetic="64"` \
+when CARGO_CFG_TARGET_ARCH is aarch64, loongarch64, mips64, powerpc64, wasm32 or x86_64 or the pointer width is \
+64, and `fast_arithmetic="32"` otherwise. The target's arch is wasm32. Writes no file."""
+cfg = ['fast_arithmetic="64"']
+check_cfg = ['cfg(fast_arithmetic, values("32", "64"))']

@@ -41,8 +41,8 @@ mod side;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
 use compare::Channel;
 use corpus::{Corpus, Expectation, Program};
@@ -82,11 +82,10 @@ fn parse_arguments(rust_version: &str) -> Result<Arguments, String> {
     let command = words
         .next()
         .ok_or("usage: wasm-rustc-diff <record|check> ...; see the top of harness/wasm-rustc-diff/src/main.rs")?;
-    let experiment_root = env::var("RP").map_err(|_| "RP is not set; source bin/env.sh first".to_string())?;
     let mut arguments = Arguments {
         command,
         corpus: PathBuf::from("corpus"),
-        work: Path::new(&experiment_root).join("target").join("verify").join("wasm-rustc-diff").join(rust_version),
+        work: PathBuf::from("build").join("verify").join("diff").join(rust_version),
         left: None,
         right: None,
         expected: BTreeMap::new(),
@@ -333,8 +332,10 @@ fn check_file(arguments: &Arguments, rust_version: &str) -> Result<bool, String>
 }
 
 fn run() -> Result<bool, String> {
-    let rust_version = env::var("WASM_RUSTC_VERSION")
-        .map_err(|_| "WASM_RUSTC_VERSION is not set; source bin/env.sh first".to_string())?;
+    let rust_version = match env::var("WASM_RUSTC_VERSION") {
+        Ok(value) if !value.is_empty() => value,
+        _ => detect_rustc_version()?,
+    };
     let arguments = parse_arguments(&rust_version)?;
     fs::create_dir_all(&arguments.work)
         .map_err(|error| format!("cannot create {}: {error}", arguments.work.display()))?;
@@ -362,4 +363,17 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn detect_rustc_version() -> Result<String, String> {
+    let output =
+        Command::new("rustc").arg("-vV").output().map_err(|error| format!("cannot run `rustc -vV`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("`rustc -vV` exited with {}", output.status));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find_map(|line| line.strip_prefix("release: "))
+        .map(str::to_owned)
+        .ok_or_else(|| "`rustc -vV` output missing `release:` line".to_owned())
 }

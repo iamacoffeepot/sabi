@@ -8,3 +8,5 @@ publish = false
 
 [dependencies]
 wasm-rustc-macro-abi = { path = "../abi" }
+
+[workspace]

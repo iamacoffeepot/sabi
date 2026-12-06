@@ -17,7 +17,22 @@ See [`docs/architecture.md`](docs/architecture.md) for the contract, patch set, 
 ## Quickstart
 
 ```sh
+# 1. Fast workspace checks (fmt, clippy, cargo-deny, patch provenance, unit tests)
 cargo xtask check
+
+# 2. Fetch pinned upstream sources (rust 1.100.1, clif-to-wasm, wild)
+#    Or set WASM_RUSTC_UPSTREAM=/path/to/cached/upstreams
+cargo xtask fetch
+
+# 3. Build all three pure WASI compiler programs into build/programs/
+cargo xtask build all
+
+# 4. Run read-only verification gates (zero external wasmtime CLI required)
+cargo xtask verify browser-surface   # WASI-only import audit + raw/compressed sizes
+cargo xtask verify corpus            # 63 differential programs vs native rustc 1.100.1
+cargo xtask verify tree              # 17-crate / 209k-line tree (regex, serde + serde_derive, serde_json, hashbrown)
+cargo xtask verify speed             # Output size + runtime benchmark on rp_tree_large.wasm
+cargo xtask verify repro             # Second-checkout byte-identical digest check (--full adds analyse.wasm)
 ```
 
 ## Releases
