@@ -1,0 +1,13 @@
+[package]
+name = "wasm-rustc-ui"
+description = "rustc's own tests/ui put to native rustc and to the programs, compared case by case."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Standard library only: the runner reads test text and result lines and starts the host tools as processes.
+[dependencies]
+
+[lints]
+workspace = true

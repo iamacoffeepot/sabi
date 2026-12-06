@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: tools/pipeline-macro-program.sh <crate> <root.rs> <edition> [--programs FILE] [--work DIR] [--libraries-of WORKSPACE PACKAGE]... [--entry-extern CRATE]... [--env NAME=VALUE]... [--panic abort|unwind]" >&2
+  echo "usage: tools/pipeline-macro-program.sh <crate> <root.rs> <edition> [--programs FILE] [--work DIR] [--libraries-of WORKSPACE PACKAGE]... [--entry-extern CRATE]... [--env NAME=VALUE]... [--panic abort|unwind] [--source-dir DIR] [--rustc-arg WORD]..." >&2
   exit 2
 }
 
@@ -25,6 +25,8 @@ guest_panic="${WASM_RUSTC_MACRO_PANIC:-unwind}"
 library_groups=()
 entry_externs=()
 environment=()
+source_dir=""
+rustc_arguments=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -34,6 +36,8 @@ while [ $# -gt 0 ]; do
     --libraries-of) library_groups+=("$(readlink -f "$2")" "$3"); shift 3 ;;
     --entry-extern) entry_externs+=("$2"); shift 2 ;;
     --env) environment+=(--env "$2"); shift 2 ;;
+    --source-dir) source_dir=$(readlink -f "$2"); shift 2 ;;
+    --rustc-arg) rustc_arguments+=("$2"); shift 2 ;;
     *) usage ;;
   esac
 done
@@ -86,8 +90,17 @@ for ((at = 0; at < ${#library_groups[@]}; at += 2)); do
 done
 crates guest "$repo_root/programs/macro/guest" wasm-rustc-macro-guest RUSTC_BOOTSTRAP=1
 
-source_dir=$(dirname "$root_source")
-[ "$(basename "$source_dir")" != src ] || source_dir=$(dirname "$source_dir")
+# The source tree is the root's directory (its parent when that is `src/`) unless `--source-dir` names one that
+# holds the root: a tests/ui auxiliary is compiled from the test's directory as `auxiliary/<file>.rs`, as native
+# rustc compiles it, so that a span the macro makes names the same file on both sides.
+if [ -z "$source_dir" ]; then
+  source_dir=$(dirname "$root_source")
+  [ "$(basename "$source_dir")" != src ] || source_dir=$(dirname "$source_dir")
+fi
+case "$root_source" in
+  "$source_dir"/*) ;;
+  *) echo "pipeline-macro-program.sh: $root_source is not inside --source-dir $source_dir" >&2; exit 2 ;;
+esac
 
 macro_externs=(--extern proc_macro)
 for name in "${entry_externs[@]}"; do
@@ -100,6 +113,7 @@ log="$work/macro-crate.log"
   --scratch "$work/macro-crate" --out-diagnostics "$work/macro-crate.diagnostics" -- \
   --crate-name "$crate" --crate-type proc-macro --edition "$edition" \
   --target "$wasm_target" -C "panic=$guest_panic" -C opt-level=2 --cap-lints allow -Z wasm-proc-macros \
+  ${rustc_arguments[@]+"${rustc_arguments[@]}"} \
   >"$log" 2>&1 || true
 grep -c '^emitted objects=' "$log" >/dev/null || stop macro-crate "$log"
 

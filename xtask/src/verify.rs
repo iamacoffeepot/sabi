@@ -12,6 +12,7 @@ use wasm_rustc_store::Store;
 
 use crate::build::rustc_stdout;
 use crate::command::workspace_root;
+use crate::ui::{self, UiRun};
 use crate::upstreams;
 use crate::wasm_inspect;
 
@@ -27,6 +28,8 @@ pub enum VerifyTarget {
     DigestIdentity {
         old: PathBuf,
     },
+    /// `ui [front-end|run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]`: rustc's `tests/ui` (`ui.rs`).
+    Ui(UiRun),
     All,
 }
 
@@ -41,12 +44,13 @@ impl VerifyTarget {
             [arg] if arg == "speed" => Ok(Self::Speed),
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
+            [arg, rest @ ..] if arg == "ui" => Ok(Self::Ui(UiRun::parse(rest, false)?)),
             [arg, flag, old] if arg == "digest-identity" && flag == "--old" => {
                 Ok(Self::DigestIdentity { old: PathBuf::from(old) })
             }
             _ => Err(format!(
                 "unknown verify target `{}` (expected browser-surface, corpus, tree, speed, repro [--full], \
-                 digest-identity --old ROOT, or all)",
+                 digest-identity --old ROOT, ui, or all)",
                 args.join(" ")
             )),
         }
@@ -63,6 +67,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
         VerifyTarget::DigestIdentity { old } => verify_digest_identity(&root, &old),
+        VerifyTarget::Ui(run) => ui::verify(&run),
         VerifyTarget::All => {
             wasm_inspect::check_all(&root)?;
             verify_corpus(&root)?;
@@ -377,7 +382,7 @@ pub fn prepare_programs_file(
     Ok(programs_file)
 }
 
-fn build_host_tools(root: &Path) -> Result<(), String> {
+pub fn build_host_tools(root: &Path) -> Result<(), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let _ = writeln!(io::stdout(), "==> building release host tools");
     run_checked(
@@ -399,7 +404,7 @@ fn build_host_tools(root: &Path) -> Result<(), String> {
     )
 }
 
-fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
+pub fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     let status = cmd.status().map_err(|error| format!("{label}: {error}"))?;
     if status.success() {
         Ok(())
