@@ -1213,6 +1213,7 @@ dependencies = [
  "libwild",
  "wasm-rustc-contracts",
  "wasm-rustc-link-arguments",
+ "wasm-rustc-link-fold",
  "wasm-rustc-link-module-check",
  "wasm-rustc-program",
 ]
@@ -1222,6 +1223,13 @@ name = "wasm-rustc-link-arguments"
 version = "0.1.0"
 dependencies = [
  "wasm-rustc-contracts",
+]
+
+[[package]]
+name = "wasm-rustc-link-fold"
+version = "0.1.0"
+dependencies = [
+ "wasmparser",
 ]
 
 [[package]]
