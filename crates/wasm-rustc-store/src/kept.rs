@@ -32,7 +32,7 @@ impl Store {
         }
 
         let started_secs = now_secs();
-        let members = self.walk(digest)?;
+        let members = self.walk(digest, started_secs)?;
         if members.len() >= KEPT_FROM_MEMBERS {
             // Keeping is only a saving: a store that cannot be written to is still read.
             let _ = self.keep_closure(digest, &members, started_secs);
@@ -78,6 +78,53 @@ impl Store {
         }
 
         let path = self.kept_path(digest);
+        fs::create_dir_all(path.parent()?).ok()?;
+        let partial = path.with_extension(format!("partial-{}", process::id()));
+        fs::write(&partial, text).ok()?;
+        fs::rename(&partial, &path).ok()
+    }
+
+    fn checked_path(&self, digest: Digest) -> PathBuf {
+        self.root().join(".checked").join(digest.to_string())
+    }
+
+    /// The digests one member cites. From its checked record when the member stands as it did when it was last
+    /// hashed: the record's first line is that standing, each further line a cited digest. Otherwise the member is
+    /// read, hashed and decoded, and a record is written when its change time is settled before the walk began.
+    ///
+    /// Why: a closure's kept list is keyed by its root, and a driver that packs one more library into the set for
+    /// every crate cites a new set each time, so every crate's first run walked, read and hashed the whole standard
+    /// library set again (176.6 MB) though only the newest library was new to the store.
+    pub(crate) fn checked_citations(&self, digest: Digest, walk_started_secs: i64) -> Result<Vec<Digest>, StoreError> {
+        let standing = self.standing(digest);
+        if let Some(standing) = &standing
+            && let Ok(text) = fs::read_to_string(self.checked_path(digest))
+            && let Some((recorded, cited)) = text.split_once('\n')
+            && recorded == standing.text
+        {
+            let parsed: Option<Vec<Digest>> = cited.lines().map(Digest::from_hex).collect();
+            if let Some(cited) = parsed {
+                return Ok(cited);
+            }
+        }
+
+        let cited: Vec<Digest> = self.citations(digest)?.into_iter().map(|reference| reference.digest).collect();
+        let settled = standing.as_ref().is_some_and(|standing| standing.changed_secs < walk_started_secs);
+        if let Some(standing) = standing
+            && settled
+        {
+            // Keeping is only a saving: a store that cannot be written to is still read.
+            let _ = self.keep_checked(digest, &standing, &cited);
+        }
+        Ok(cited)
+    }
+
+    fn keep_checked(&self, digest: Digest, standing: &Standing, cited: &[Digest]) -> Option<()> {
+        let mut text = standing.text.clone();
+        for reference in cited {
+            let _ = write!(text, "\n{reference}");
+        }
+        let path = self.checked_path(digest);
         fs::create_dir_all(path.parent()?).ok()?;
         let partial = path.with_extension(format!("partial-{}", process::id()));
         fs::write(&partial, text).ok()?;
