@@ -1,0 +1,194 @@
+# 0112-simd-bitmask-array-bytes: an array bitmask built, written and read one byte at a time, in the layout of LLVM path.
+# Applies on top of 0111. Its commits, oldest first:
+#   rustc_codegen_cranelift: simd_bitmask and simd_select_bitmask take an array mask byte by byte
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+index 7b8015f..5030a65 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+@@ -889,8 +889,14 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+             let expected_int_bits = lane_count.max(8).next_power_of_two();
+             let expected_bytes = lane_count.div_ceil(8);
+ 
++            // rustc-programs: an array mask is read a byte at a time. It was one load of an integer of
++            // `expected_int_bits`, which reads past the array when its byte count is not a power of two
++            // (4 bytes from a `[u8; 3]`), and has no Cranelift type past 16 bytes (more than 128 lanes).
++            let endian = fx.tcx.sess.target.endian;
+             let m = match m.layout().ty.kind() {
+-                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => m.load_scalar(fx),
++                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {
++                    BitmaskMask::Int(m.load_scalar(fx))
++                }
+                 ty::Array(elem, len)
+                     if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                         && len
+@@ -898,11 +904,13 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+                             .expect("expected monomorphic const in codegen")
+                             == expected_bytes =>
+                 {
+-                    m.force_stack(fx).0.load(
+-                        fx,
+-                        Type::int(expected_int_bits as u16).unwrap(),
+-                        MemFlagsData::trusted(),
+-                    )
++                    let ptr = m.force_stack(fx).0;
++                    let bytes = (0..expected_bytes)
++                        .map(|byte| {
++                            ptr.offset_i64(fx, byte.cast_signed()).load(fx, types::I8, MemFlagsData::trusted())
++                        })
++                        .collect();
++                    BitmaskMask::Bytes(bytes)
+                 }
+                 _ => {
+                     fx.tcx.dcx().span_fatal(
+@@ -921,11 +929,20 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+             for lane in 0..lane_count {
+                 // The bit order of the mask depends on the byte endianness, LSB-first for
+                 // little endian and MSB-first for big endian.
+-                let mask_lane = match fx.tcx.sess.target.endian {
+-                    Endian::Big => lane_count - 1 - lane,
+-                    Endian::Little => lane,
++                let (word, mask_lane) = match &m {
++                    BitmaskMask::Int(word) => {
++                        let mask_lane = match endian {
++                            Endian::Big => lane_count - 1 - lane,
++                            Endian::Little => lane,
++                        };
++                        (*word, mask_lane)
++                    }
++                    BitmaskMask::Bytes(bytes) => {
++                        let (byte, bit) = bitmask_array_bit(endian, lane_count, expected_bytes, lane);
++                        (bytes[byte as usize], bit)
++                    }
+                 };
+-                let m_lane = fx.bcx.ins().ushr_imm_u(m, mask_lane.cast_signed());
++                let m_lane = fx.bcx.ins().ushr_imm_u(word, mask_lane.cast_signed());
+                 let m_lane = fx.bcx.ins().band_imm_u(m_lane, 1);
+                 let a_lane = a.value_lane(fx, lane).load_scalar(fx);
+                 let b_lane = b.value_lane(fx, lane).load_scalar(fx);
+@@ -975,39 +992,23 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+                 }
+             }
+ 
+-            // rustc-programs: the result is built in an integer of the returned type's size.
+-            let res_bytes = match ret.layout().ty.kind() {
+-                ty::Uint(_) => expected_int_bits / 8,
+-                _ => expected_bytes,
+-            };
+-            let res_type = Type::int_with_byte_size(u16::try_from(res_bytes).unwrap()).unwrap();
+-            let mut res = type_zero_value(&mut fx.bcx, res_type);
+-
+-            let lanes = match fx.tcx.sess.target.endian {
+-                Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
+-                Endian::Little => Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>,
+-            };
+-            for lane in lanes {
+-                let a_lane = a.value_lane(fx, lane).load_scalar(fx);
+-
+-                // extract sign bit of an int
+-                let a_lane_sign =
+-                    fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
+-
+-                // shift sign bit into result
+-                let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
+-                res = fx.bcx.ins().ishl_imm_u(res, 1);
+-                res = fx.bcx.ins().bor(res, a_lane_sign);
+-            }
+-
+-            match ret.layout().ty.kind() {
+-                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {}
++            // rustc-programs: the returned type is checked first, so that a type no Cranelift integer
++            // fits is refused with the diagnostic and not an unwrap. An integer result is built in an
++            // integer of its width, as upstream does. An array result is built a byte at a time and
++            // written a byte at a time: it was built in one integer of `expected_bytes`, which has no
++            // Cranelift type when that is not a power of two (`[u8; 3]` for 17 to 24 lanes) or past 16.
++            let endian = fx.tcx.sess.target.endian;
++            let ret_is_array = match ret.layout().ty.kind() {
++                ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => false,
+                 ty::Array(elem, len)
+                     if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                         && len
+                             .try_to_target_usize(fx.tcx)
+                             .expect("expected monomorphic const in codegen")
+-                            == expected_bytes => {}
++                            == expected_bytes =>
++                {
++                    true
++                }
+                 _ => {
+                     fx.tcx.dcx().span_fatal(
+                         span,
+@@ -1020,6 +1021,48 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+                         ),
+                     );
+                 }
++            };
++
++            if ret_is_array {
++                let zero = fx.bcx.ins().iconst(types::I8, 0);
++                let mut bytes = vec![zero; expected_bytes as usize];
++                for lane in 0..lane_count {
++                    let a_lane = a.value_lane(fx, lane).load_scalar(fx);
++                    let a_lane_sign =
++                        fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
++                    let a_lane_sign = clif_intcast(fx, a_lane_sign, types::I8, false);
++                    let (byte, bit) = bitmask_array_bit(endian, lane_count, expected_bytes, lane);
++                    let a_lane_sign = fx.bcx.ins().ishl_imm_u(a_lane_sign, bit.cast_signed());
++                    let byte = byte as usize;
++                    bytes[byte] = fx.bcx.ins().bor(bytes[byte], a_lane_sign);
++                }
++
++                let byte_layout = fx.layout_of(fx.tcx.types.u8);
++                for (index, byte) in bytes.into_iter().enumerate() {
++                    let index = fx.bcx.ins().iconst(fx.pointer_type, index as i64);
++                    ret.place_index(fx, index).write_cvalue(fx, CValue::by_val(byte, byte_layout));
++                }
++                return;
++            }
++
++            let res_type = Type::int(u16::try_from(expected_int_bits).unwrap()).unwrap();
++            let mut res = type_zero_value(&mut fx.bcx, res_type);
++
++            let lanes = match endian {
++                Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
++                Endian::Little => Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>,
++            };
++            for lane in lanes {
++                let a_lane = a.value_lane(fx, lane).load_scalar(fx);
++
++                // extract sign bit of an int
++                let a_lane_sign =
++                    fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
++
++                // shift sign bit into result
++                let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
++                res = fx.bcx.ins().ishl_imm_u(res, 1);
++                res = fx.bcx.ins().bor(res, a_lane_sign);
+             }
+ 
+             let res = CValue::by_val(res, ret.layout());
+@@ -1247,3 +1290,25 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+     let ret_block = fx.get_block(target);
+     fx.bcx.ins().jump(ret_block, &[]);
+ }
++
++/// rustc-programs: a `simd_select_bitmask` mask as read: one integer, or the bytes of an array, each
++/// read alone.
++enum BitmaskMask {
++    Int(Value),
++    Bytes(Vec<Value>),
++}
++
++/// rustc-programs: where the bit of lane `lane` (of `lane_count`) sits in an array bitmask of `bytes`
++/// bytes, as LLVM's path lays the array out (`rustc_codegen_llvm/src/intrinsic.rs`, `simd_bitmask`):
++/// the lane count's integer (lane 0 its lowest bit on a little-endian target, its highest on a
++/// big-endian one), zero-extended to `bytes * 8` bits and stored in the target's byte order. Returns
++/// the byte's index in the array and the bit's place in that byte.
++fn bitmask_array_bit(endian: Endian, lane_count: u64, bytes: u64, lane: u64) -> (u64, u64) {
++    match endian {
++        Endian::Little => (lane / 8, lane % 8),
++        Endian::Big => {
++            let bit = lane_count - 1 - lane;
++            (bytes - 1 - bit / 8, bit % 8)
++        }
++    }
++}

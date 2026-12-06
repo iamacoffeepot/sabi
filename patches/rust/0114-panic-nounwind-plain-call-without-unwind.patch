@@ -1,0 +1,40 @@
+# 0114-panic-nounwind-plain-call-without-unwind: codegen_panic_nounwind writes a plain call unless the crate unwinds.
+# Applies on top of 0113. Its commits, oldest first:
+#   rustc_codegen_cranelift: no terminate handler on panic_nounwind under a non-unwinding panic strategy
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 70024bb..4fd2738 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -17,6 +17,7 @@ use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv as _};
+ use rustc_middle::ty::print::with_no_trimmed_paths;
+ use rustc_session::config::OutputFilenames;
+ use rustc_span::Symbol;
++use rustc_target::spec::PanicStrategy;
+ 
+ use crate::constant::ConstantCx;
+ use crate::debuginfo::{FunctionDebugContext, TypeDebugContext};
+@@ -1136,13 +1137,17 @@ pub(crate) fn codegen_panic_nounwind<'tcx>(
+     let msg_len = fx.bcx.ins().iconst(fx.pointer_type, i64::try_from(msg_str.len()).unwrap());
+     let args = [msg_ptr, msg_len];
+ 
+-    codegen_panic_inner(
+-        fx,
+-        LangItem::PanicNounwind,
+-        &args,
+-        UnwindAction::Terminate(UnwindTerminateReason::Abi),
+-        span,
+-    );
++    // A terminate handler catches an unwind that would leave this call. Under `panic=abort`
++    // nothing unwinds, and MIR built for it has no such handler: this one is the backend's own.
++    // On a native target it costs a landing pad; on a WASM target its catch names the exception
++    // tag `__cpp_exception`, which only an object that throws defines, and no object of a
++    // `panic=abort` build throws, so the link fails with an undefined symbol.
++    let unwind = if fx.tcx.sess.panic_strategy() == PanicStrategy::Unwind {
++        UnwindAction::Terminate(UnwindTerminateReason::Abi)
++    } else {
++        UnwindAction::Unreachable
++    };
++    codegen_panic_inner(fx, LangItem::PanicNounwind, &args, unwind, span);
+ }
+ 
+ pub(crate) fn codegen_unwind_terminate<'tcx>(

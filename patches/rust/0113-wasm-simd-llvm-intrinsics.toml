@@ -1,0 +1,9 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs:73-86"
+also = [
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/llvm.rs:65-71",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs:15-18",
+    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/llvm_wasm.rs",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'). 25 stable functions of `core::arch::wasm32` (`simd128.rs`) are LLVM intrinsics by name: `llvm.wasm.swizzle`, `.bitselect`, `.anytrue`, `.alltrue` (4 shapes), `.bitmask` (4), `.avgr.unsigned` (2), `.extadd.pairwise.*` (4), `.q15mulr.sat.signed`, `.dot`, and `llvm.nearbyint`, `llvm.minimum`, `llvm.maximum` on `v4f32` and `v2f64`. Upstream's backend lowered each to a warning and a call of `panic_nounwind`, and 0104 kept them so. memchr reaches `llvm.wasm.bitmask.v16i8` under `-C target-feature=+simd128`, so regex, aho-corasick and serde_json failed to link with that flag. Each is now computed lane by lane over the vector in memory, as the WebAssembly instruction defines it, the way `llvm_x86.rs` does for the x86 names: the 19 `llvm.wasm.*` names in a new `intrinsics/llvm_wasm.rs` on a WASM target, matched by exact name; `llvm.nearbyint.v*` joins the `llvm.roundeven.v*` arm (`nearest`); `llvm.minimum.v*` and `llvm.maximum.v*` are Cranelift's `fmin` and `fmax`, which are IEEE 754-2019 minimum and maximum as LLVM's are. The 20 `llvm.wasm.relaxed.*` names of `relaxed_simd.rs` keep the warning and trap: their results are left to the implementation, and which to give is an owner decision. Taken from ft-open's version of round 1's two (a module of its own matched by exact name, applied and checked against the patched tree)."
+filled_by = "patches/rust/0113-wasm-simd-llvm-intrinsics.patch"
+upstream_candidate = true
