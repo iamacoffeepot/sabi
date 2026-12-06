@@ -15,6 +15,10 @@ use crate::prepare::sorted_patches;
 use crate::upstream_locks;
 use crate::upstreams::{CrateUpstream, GitUpstream, Upstream};
 
+/// The crates.io crates the factory builds from a patched copy (`patches/<key>`, `[patch.crates-io]` in
+/// `factory/Cargo.toml`), each pinned in `upstreams.toml` under its key.
+pub const PATCHED_CRATES: [&str; 4] = ["rustc-hash", "hashbrown", "hashbrown-0-16", "wasmi_core"];
+
 /// Ensures `build/rust-source/live` and the `factory/rust` symlink are prepared and patched.
 pub fn ensure(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
     let Some(Upstream::Git(rust_git)) = pinned.get("rust") else {
@@ -152,7 +156,7 @@ fn install_patched_crates(root: &Path, staging: &Path, pinned: &BTreeMap<String,
 
     let fetch_scratch = root.join("build/rust-source/crate-fetch");
 
-    for key in ["rustc-hash", "hashbrown", "hashbrown-0-16"] {
+    for key in PATCHED_CRATES {
         let Some(Upstream::Crate(entry)) = pinned.get(key) else {
             return Err(format!("upstreams.toml missing crate entry `[{key}]`"));
         };
@@ -292,7 +296,7 @@ fn compute_stamp(
     for patch in rust_patches {
         hash_file(&mut hasher, patch)?;
     }
-    for key in ["rustc-hash", "hashbrown", "hashbrown-0-16"] {
+    for key in PATCHED_CRATES {
         if let Some(Upstream::Crate(entry)) = pinned.get(key) {
             hasher.update(entry.checksum.as_bytes());
         }

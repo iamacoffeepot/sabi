@@ -24,7 +24,7 @@ Each program reads its typed input from `/in/input`, fetches referenced blobs fr
 ### Procedural Macros via Embedded `wasmi`
 Procedural macros invoke `rustc`'s token/span bridge thousands of times per crate mid-expansion (for example, `serde_derive` performs ~1,800 bridge round-trips on a single test file). Re-entering `analyse.wasm` per macro call is prohibitively slow, and host callbacks break stage purity.
 
-Instead, `analyse.wasm` embeds `wasmi` and executes compiled proc-macro `.wasm` artifacts in-process over the standard `proc_macro` bridge. Because `wasmi` does not natively execute the WebAssembly exception-handling proposal, a load-time pass lowers exception-handling instructions inside unwinding proc-macro modules before instantiation so macro `catch_unwind` works identically to native `rustc`.
+Instead, `analyse.wasm` embeds `wasmi` and executes compiled proc-macro `.wasm` artifacts in-process over the standard `proc_macro` bridge. Because `wasmi` does not natively execute the WebAssembly exception-handling proposal, a load-time pass lowers exception-handling instructions inside unwinding proc-macro modules before instantiation so macro `catch_unwind` works identically to native `rustc`. The interpreter runs simd128 and relaxed SIMD; a local patch of `wasmi_core` makes `i32x4.relaxed_dot_i8x16_i7x16_add_s` sum each lane exactly, so every relaxed instruction gives the deterministic profile's result, the one the runner's Wasmtime gives.
 
 ### Host-Width Parity on `wasm32` (`rustc-hash` & `hashbrown`)
 Running `rustc` on 32-bit WebAssembly exposes two subtle differences against 64-bit native `rustc` that leak into `.rmeta` byte order:
@@ -33,7 +33,7 @@ Running `rustc` on 32-bit WebAssembly exposes two subtle differences against 64-
 
 With both patches applied, `core`'s `.rmeta` matches native `rustc` byte-for-byte.
 
-Both crates are pinned in `upstreams.toml` by version and the sha256 of their `.crate` archive. Each pin's whole dependency closure is recorded beside it, as cargo writes it, in `upstream-locks/<name>.lock`. When an archive is not already in the cargo cache, `cargo xtask prepare rust` fetches it through a throwaway project that carries the recorded lock, with `cargo fetch --locked`, so a fresh `CARGO_HOME` downloads exactly the recorded packages and nothing else. After changing a crate pin, run `cargo xtask record upstream-locks`; `cargo xtask check locks` fails while a recorded lock no longer matches its pin.
+Both crates, and `wasmi_core` (above), are pinned in `upstreams.toml` by version and the sha256 of their `.crate` archive. Each pin's whole dependency closure is recorded beside it, as cargo writes it, in `upstream-locks/<name>.lock`. When an archive is not already in the cargo cache, `cargo xtask prepare rust` fetches it through a throwaway project that carries the recorded lock, with `cargo fetch --locked`, so a fresh `CARGO_HOME` downloads exactly the recorded packages and nothing else. After changing a crate pin, run `cargo xtask record upstream-locks`; `cargo xtask check locks` fails while a recorded lock no longer matches its pin.
 
 ### LLVM WebAssembly Unwind-Loop Codegen Gate
 Official Rust toolchains can hit an LLVM WebAssembly backend miscompilation that hoists/sinks a pointer increment across an unwinding call inside `analyse.wasm`. The build pipeline runs an automated codegen gate over compiled unwinding objects to verify zero affected patterns before accepting a build.

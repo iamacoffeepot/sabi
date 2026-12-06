@@ -18,3 +18,4 @@ debug = false
 rustc-hash = { path = "rust/patched-crates/rustc-hash" }
 hashbrown = { path = "rust/patched-crates/hashbrown" }
 hashbrown-0-16 = { package = "hashbrown", path = "rust/patched-crates/hashbrown-0-16" }
+wasmi_core = { path = "rust/patched-crates/wasmi_core" }

@@ -63,7 +63,7 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
     }
 
     // Remap patched crates back to `<name>-<version>` after `rust/` so they match crates.io paths.
-    for key in ["rustc-hash", "hashbrown", "hashbrown-0-16"] {
+    for key in prepare_rust::PATCHED_CRATES {
         if let Some(Upstream::Crate(entry)) = pinned.get(key) {
             rustflags
                 .push(format!("--remap-path-prefix=rust/patched-crates/{key}={}-{}", entry.package, entry.version));
