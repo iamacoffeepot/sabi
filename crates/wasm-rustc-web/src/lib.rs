@@ -91,6 +91,8 @@ pub unsafe extern "C" fn hash_blake3(ptr: *const u8, len: usize) -> i32 {
 /// - `libraries_digest: [u8; 32]`
 /// - `file_count: u32 LE`
 /// - Repeated `file_count` times: `path: str`, `contents: bytes` (u32 LE len + bytes)
+/// - Optional trailing `extra_codegen_count: u32 LE`, followed by `extra_codegen_count` strings
+///   appended to `Options.codegen` (e.g. `strip=debuginfo`, `strip=symbols`).
 ///
 /// Output binary layout:
 /// - `analyse_input_digest: [u8; 32]`
@@ -138,6 +140,15 @@ fn pack_analyse_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut codegen = Vec::new();
     if !opt_level.is_empty() {
         codegen.push(format!("opt-level={opt_level}"));
+    }
+    if !reader.is_empty() {
+        let extra_count = reader.read_u32()? as usize;
+        for _ in 0..extra_count {
+            let flag = reader.read_str()?;
+            if !flag.is_empty() {
+                codegen.push(flag);
+            }
+        }
     }
 
     let options = Options {
@@ -447,6 +458,10 @@ impl<'a> BinReader<'a> {
         Self { bytes, offset: 0 }
     }
 
+    const fn is_empty(&self) -> bool {
+        self.offset >= self.bytes.len()
+    }
+
     fn read_exact(&mut self, len: usize) -> Result<&'a [u8], String> {
         let end = self.offset.checked_add(len).ok_or_else(|| "buffer overflow".to_owned())?;
         let slice = self.bytes.get(self.offset..end).ok_or_else(|| "unexpected EOF".to_owned())?;
@@ -474,5 +489,55 @@ impl<'a> BinReader<'a> {
         let bytes = self.read_exact(32)?;
         let array: [u8; 32] = bytes.try_into().map_err(|_| "short digest".to_owned())?;
         Ok(Digest::from_bytes(array))
+    }
+}
+
+#[cfg(test)]
+mod trailing_codegen_tests {
+    use super::*;
+
+    fn extract_options(packed: &[u8]) -> Options {
+        let options_digest = Digest::from_bytes(packed[32..64].try_into().expect("options digest slice"));
+        let mut cursor = 64;
+        let count = u32::from_le_bytes(packed[cursor..cursor + 4].try_into().expect("artifact count")) as usize;
+        cursor += 4;
+        for _ in 0..count {
+            let d = Digest::from_bytes(packed[cursor..cursor + 32].try_into().expect("artifact digest"));
+            cursor += 32;
+            let len = u32::from_le_bytes(packed[cursor..cursor + 4].try_into().expect("artifact len")) as usize;
+            cursor += 4;
+            let framed = &packed[cursor..cursor + len];
+            cursor += len;
+            if d == options_digest {
+                return unframe::<Options>(framed).expect("unframe options");
+            }
+        }
+        panic!("options artifact missing from packed output");
+    }
+
+    #[test]
+    fn pack_analyse_appends_trailing_codegen_flags() {
+        let mut buf = Vec::new();
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            let len = u32::try_from(s.len()).expect("string len fits u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "src/lib.rs");
+        push_str(&mut buf, "demo");
+        push_str(&mut buf, "cdylib");
+        push_str(&mut buf, "2024");
+        push_str(&mut buf, "2");
+        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let legacy_options = extract_options(&pack_analyse_inner(&buf).expect("legacy pack"));
+        assert_eq!(legacy_options.codegen, vec!["opt-level=2".to_owned()]);
+
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut buf, "strip=debuginfo");
+
+        let options = extract_options(&pack_analyse_inner(&buf).expect("pack with strip"));
+        assert_eq!(options.codegen, vec!["opt-level=2".to_owned(), "strip=debuginfo".to_owned()]);
     }
 }

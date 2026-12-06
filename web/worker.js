@@ -57,7 +57,6 @@ async function checkCacheStatus() {
   try {
     const cache = await caches.open(CACHE_NAME);
     const urls = [
-      m.assets.codec.path,
       m.assets.sysroot.path,
       m.assets.emit.path,
       m.assets.link.path,
@@ -257,13 +256,15 @@ async function init() {
     postMessage({ type: 'progress', label, loaded, total, cached });
   };
 
-  const codecRes = await fetchCachedBytes(
-    m.assets.codec.path,
-    m.assets.codec.gzip_bytes,
-    'codec.wasm',
-    onProgress
-  );
-  const instantiatedCodec = await WebAssembly.instantiate(codecRes.bytes);
+  // Always fetch the tiny codec.wasm fresh so codec ABI stays in sync with worker.js
+  // without invalidating the 62 MB cached compiler & sysroot assets.
+  const codecFetched = await fetch(`${m.assets.codec.path}?v=2`, { cache: 'no-cache' });
+  if (!codecFetched.ok) {
+    throw new Error(`Failed to fetch ${m.assets.codec.path}: HTTP ${codecFetched.status}`);
+  }
+  const codecBytes = new Uint8Array(await codecFetched.arrayBuffer());
+  onProgress('codec.wasm', codecBytes.length, codecBytes.length, false);
+  const instantiatedCodec = await WebAssembly.instantiate(codecBytes);
   codec = instantiatedCodec.instance;
 
   const [sysrootGz, emitGz, linkGz, analyseGz] = await Promise.all([
@@ -483,7 +484,7 @@ function readDiagnostics(digestHex) {
     });
 }
 
-function compileProject({ files, root, crateName, optLevel }) {
+function compileProject({ files, root, crateName, optLevel, strip }) {
   const tStart = performance.now();
   const { files: effectiveFiles, injectedLine } = prepareMainWrapper(files, root);
 
@@ -499,6 +500,14 @@ function compileProject({ files, root, crateName, optLevel }) {
   for (const [path, text] of entries) {
     encodeBinStr(parts, path);
     encodeBinBytes(parts, encoder.encode(text));
+  }
+  const extraCodegen = [];
+  if (strip && strip !== 'none') {
+    extraCodegen.push(`strip=${strip}`);
+  }
+  encodeBinU32(parts, extraCodegen.length);
+  for (const flag of extraCodegen) {
+    encodeBinStr(parts, flag);
   }
 
   const packed = callCodec('pack_analyse_input', concatUint8(parts));

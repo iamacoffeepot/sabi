@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "web/**"
+      - "crates/wasm-rustc-web/**"
       - ".github/workflows/pages.yml"
   release:
     types: [published]
@@ -31,6 +32,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Build browser codec.wasm
+        run: |
+          rustup toolchain install
+          cargo build --release --target wasm32-unknown-unknown -p wasm-rustc-web
+
       - name: Assemble static site with prebuilt release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -38,6 +44,7 @@ jobs:
         run: |
           mkdir -p _site/assets
           cp -r web/* _site/
+          cp target/wasm32-unknown-unknown/release/wasm_rustc_web.wasm _site/assets/codec.wasm
           touch _site/.nojekyll
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
@@ -47,7 +54,6 @@ jobs:
             --pattern "emit.wasm.gz" \
             --pattern "link.wasm.gz" \
             --pattern "sysroot.bundle.gz" \
-            --pattern "codec.wasm" \
             --pattern "manifest.json"
           ls -lh _site/ _site/assets/
 
