@@ -128,16 +128,18 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
     // Zeros for reads with no reaching write, at the top of the entry block: one per type that needs one.
     let any_unreachable = func.layout.blocks().any(|block| !domtree.is_reachable(block));
     let entry_live = live_in.get(&entry).cloned().unwrap_or_default();
-    let mut zeros: BTreeMap<Type, Value> = BTreeMap::new();
+    let mut zeros: Vec<(Type, Value)> = Vec::new();
     let mut cursor = FuncCursor::new(func).at_first_insertion_point(entry);
     for (variable, &ty) in variable_types.iter().enumerate() {
         let needed = any_unreachable || entry_live.contains(&variable);
-        if needed && !zeros.contains_key(&ty) {
-            zeros.insert(ty, zero(&mut cursor, ty));
+        let made = zeros.iter().any(|(known, _)| *known == ty);
+        if needed && !made {
+            zeros.push((ty, zero(&mut cursor, ty)));
         }
     }
     let func = cursor.func;
-    let initial: Vec<Option<Value>> = variable_types.iter().map(|ty| zeros.get(ty).copied()).collect();
+    let zero_of = |ty: &Type| zeros.iter().find(|(known, _)| known == ty).map(|(_, value)| *value);
+    let initial: Vec<Option<Value>> = variable_types.iter().map(zero_of).collect();
 
     // The parameters, made in layout order so that value numbers depend on nothing but the function.
     let mut parameter_value: BTreeMap<(Block, usize), Value> = BTreeMap::new();
