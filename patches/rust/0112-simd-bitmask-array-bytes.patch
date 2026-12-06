@@ -1,8 +1,9 @@
 # 0112-simd-bitmask-array-bytes: an array bitmask built, written and read one byte at a time, in the layout of LLVM path.
 # Applies on top of 0111. Its commits, oldest first:
 #   rustc_codegen_cranelift: simd_bitmask and simd_select_bitmask take an array mask byte by byte
+#   rustc_codegen_cranelift: an array bitmask falls through to the jump to the target block, as the integer form does
 diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
-index 7b8015f..5030a65 100644
+index 7b8015f..50505af 100644
 --- a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
 +++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
 @@ -889,8 +889,14 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
@@ -117,10 +118,11 @@ index 7b8015f..5030a65 100644
                  _ => {
                      fx.tcx.dcx().span_fatal(
                          span,
-@@ -1020,6 +1021,48 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+@@ -1020,10 +1021,53 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
                          ),
                      );
                  }
+-            }
 +            };
 +
 +            if ret_is_array {
@@ -136,37 +138,44 @@ index 7b8015f..5030a65 100644
 +                    let byte = byte as usize;
 +                    bytes[byte] = fx.bcx.ins().bor(bytes[byte], a_lane_sign);
 +                }
-+
+ 
+-            let res = CValue::by_val(res, ret.layout());
+-            ret.write_cvalue(fx, res);
 +                let byte_layout = fx.layout_of(fx.tcx.types.u8);
 +                for (index, byte) in bytes.into_iter().enumerate() {
 +                    let index = fx.bcx.ins().iconst(fx.pointer_type, index as i64);
 +                    ret.place_index(fx, index).write_cvalue(fx, CValue::by_val(byte, byte_layout));
 +                }
-+                return;
++            } else {
++                let res_type = Type::int(u16::try_from(expected_int_bits).unwrap()).unwrap();
++                let mut res = type_zero_value(&mut fx.bcx, res_type);
++
++                let lanes = match endian {
++                    Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
++                    Endian::Little => {
++                        Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>
++                    }
++                };
++                for lane in lanes {
++                    let a_lane = a.value_lane(fx, lane).load_scalar(fx);
++
++                    // extract sign bit of an int
++                    let a_lane_sign =
++                        fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
++
++                    // shift sign bit into result
++                    let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
++                    res = fx.bcx.ins().ishl_imm_u(res, 1);
++                    res = fx.bcx.ins().bor(res, a_lane_sign);
++                }
++
++                let res = CValue::by_val(res, ret.layout());
++                ret.write_cvalue(fx, res);
 +            }
-+
-+            let res_type = Type::int(u16::try_from(expected_int_bits).unwrap()).unwrap();
-+            let mut res = type_zero_value(&mut fx.bcx, res_type);
-+
-+            let lanes = match endian {
-+                Endian::Big => Box::new(0..lane_count) as Box<dyn Iterator<Item = u64>>,
-+                Endian::Little => Box::new((0..lane_count).rev()) as Box<dyn Iterator<Item = u64>>,
-+            };
-+            for lane in lanes {
-+                let a_lane = a.value_lane(fx, lane).load_scalar(fx);
-+
-+                // extract sign bit of an int
-+                let a_lane_sign =
-+                    fx.bcx.ins().ushr_imm_u(a_lane, i64::from(lane_clif_ty.bits() - 1));
-+
-+                // shift sign bit into result
-+                let a_lane_sign = clif_intcast(fx, a_lane_sign, res_type, false);
-+                res = fx.bcx.ins().ishl_imm_u(res, 1);
-+                res = fx.bcx.ins().bor(res, a_lane_sign);
-             }
+         }
  
-             let res = CValue::by_val(res, ret.layout());
-@@ -1247,3 +1290,25 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+         sym::simd_saturating_add | sym::simd_saturating_sub => {
+@@ -1247,3 +1291,25 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
      let ret_block = fx.get_block(target);
      fx.bcx.ins().jump(ret_block, &[]);
  }
