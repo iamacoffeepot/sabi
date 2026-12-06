@@ -434,12 +434,13 @@ mod tests {
             &[0xfd, 0x93, 0x02, 0x0b], // i32x4.relaxed_dot_i8x16_i7x16_add_s, end
         ]
         .concat();
+        let body_bytes = u8::try_from(body.len()).expect("the body is a few dozen bytes");
         let module_bytes = [
             [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00].as_slice(), // the header
-            &[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b],                // one type: no parameter, one v128 result
-            &[0x03, 0x02, 0x01, 0x00],                                    // one function of that type
-            &[0x07, 0x07, 0x01, 0x03, b'd', b'o', b't', 0x00, 0x00],      // exported as `dot`
-            &[0x0a, u8::try_from(body.len() + 2).unwrap(), 0x01, u8::try_from(body.len()).unwrap()],
+            &[0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b],                 // one type: no parameter, one v128 result
+            &[0x03, 0x02, 0x01, 0x00],                                   // one function of that type
+            &[0x07, 0x07, 0x01, 0x03, b'd', b'o', b't', 0x00, 0x00],     // exported as `dot`
+            &[0x0a, body_bytes + 2, 0x01, body_bytes],                   // one body of that length
             &body,
         ]
         .concat();
