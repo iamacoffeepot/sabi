@@ -24,6 +24,7 @@ members = [
     "crates/wasm-rustc-pipe",
     "crates/wasm-rustc-diff",
     "crates/wasm-rustc-sysroot",
+    "crates/wasm-rustc-web",
     "xtask",
 ]
 default-members = [

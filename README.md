@@ -27,6 +27,10 @@ cargo xtask fetch
 # 3. Build all three pure WASI compiler programs into build/programs/
 cargo xtask build all
 
+# 3b. Build the pure-browser Repl.it-style playground into build/web/
+cargo xtask build web
+python3 -m http.server 8765 --directory build/web
+
 # 4. Run read-only verification gates (zero external wasmtime CLI required)
 cargo xtask verify browser-surface   # WASI-only import audit + raw/compressed sizes
 cargo xtask verify corpus            # 63 differential programs vs native rustc 1.100.1
