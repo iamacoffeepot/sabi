@@ -28,7 +28,13 @@ const timeNowEl = $('time-now');
 const timeTotalEl = $('time-total');
 const clearConsoleBtn = $('clear-console-btn');
 const consoleOutput = $('console-output');
+const inspectorOutput = $('inspector-output');
+const tabConsoleBtn = $('tab-console');
+const tabInspectorBtn = $('tab-inspector');
 const bootOverlay = $('boot-overlay');
+const bootOptIn = $('boot-optin');
+const bootLoadBtn = $('boot-load-btn');
+const bootProgressBox = $('boot-progress-box');
 const bootStatus = $('boot-status');
 const bootBars = $('boot-bars');
 const bootError = $('boot-error');
@@ -116,6 +122,217 @@ function updateProgressBar(label, loaded, total, cached) {
   entry.sizeSpan.textContent = cached
     ? `${formatBytes(loaded)} (cached)`
     : `${formatBytes(loaded)} / ${formatBytes(total)}`;
+}
+
+// Minimal pure-JS WebAssembly binary section & metadata parser for the live Inspector tab.
+const WASM_SECTION_NAMES = {
+  0: 'custom',
+  1: 'type',
+  2: 'import',
+  3: 'function',
+  4: 'table',
+  5: 'memory',
+  6: 'global',
+  7: 'export',
+  8: 'start',
+  9: 'element',
+  10: 'code',
+  11: 'data',
+  12: 'data_count',
+  13: 'tag',
+};
+
+const WASM_SECTION_COLORS = {
+  code: '#f97316',
+  data: '#38bdf8',
+  name: '#c084fc',
+  type: '#10b981',
+  function: '#22c55e',
+  export: '#eab308',
+  import: '#ec4899',
+  element: '#6366f1',
+};
+
+function readUleb128(bytes, pos) {
+  let result = 0;
+  let shift = 0;
+  let cursor = pos;
+  while (cursor < bytes.length) {
+    const b = bytes[cursor++];
+    result |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) break;
+    shift += 7;
+  }
+  return [result >>> 0, cursor];
+}
+
+function inspectWasmBinary(bytes) {
+  if (bytes.length < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+    return null;
+  }
+  let pos = 8;
+  const sections = [];
+  let functionCount = 0;
+  let typeCount = 0;
+  let dataSegmentCount = 0;
+  const exportsList = [];
+  const importsList = [];
+
+  while (pos < bytes.length) {
+    const start = pos;
+    const id = bytes[pos++];
+    const [size, payloadStart] = readUleb128(bytes, pos);
+    const payloadEnd = Math.min(bytes.length, payloadStart + size);
+    let name = WASM_SECTION_NAMES[id] || `section_${id}`;
+
+    if (id === 0) {
+      const [nameLen, nameStart] = readUleb128(bytes, payloadStart);
+      if (nameStart + nameLen <= payloadEnd) {
+        const customName = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
+        name = customName || 'custom';
+      }
+    } else if (id === 1) {
+      [typeCount] = readUleb128(bytes, payloadStart);
+    } else if (id === 3) {
+      [functionCount] = readUleb128(bytes, payloadStart);
+    } else if (id === 11) {
+      [dataSegmentCount] = readUleb128(bytes, payloadStart);
+    } else if (id === 2) {
+      let p = payloadStart;
+      const [count, nextP] = readUleb128(bytes, p);
+      p = nextP;
+      for (let i = 0; i < count && p < payloadEnd; i++) {
+        const [modLen, mp] = readUleb128(bytes, p);
+        const mod = decoder.decode(bytes.subarray(mp, mp + modLen));
+        p = mp + modLen;
+        const [fieldLen, fp] = readUleb128(bytes, p);
+        const field = decoder.decode(bytes.subarray(fp, fp + fieldLen));
+        p = fp + fieldLen;
+        const kind = bytes[p++];
+        const kindName = ['func', 'table', 'mem', 'global', 'tag'][kind] || 'item';
+        importsList.push(`${mod}.${field} (${kindName})`);
+        // Skip import descriptor
+        if (kind === 0) {
+          [, p] = readUleb128(bytes, p);
+        } else if (kind === 1) {
+          p += 1;
+          const flags = bytes[p++];
+          [, p] = readUleb128(bytes, p);
+          if (flags & 1) [, p] = readUleb128(bytes, p);
+        } else if (kind === 2) {
+          const flags = bytes[p++];
+          [, p] = readUleb128(bytes, p);
+          if (flags & 1) [, p] = readUleb128(bytes, p);
+        } else if (kind === 3) {
+          p += 2;
+        } else if (kind === 4) {
+          p += 1;
+          [, p] = readUleb128(bytes, p);
+        } else {
+          break;
+        }
+      }
+    } else if (id === 7) {
+      let p = payloadStart;
+      const [count, nextP] = readUleb128(bytes, p);
+      p = nextP;
+      for (let i = 0; i < count && p < payloadEnd; i++) {
+        const [nameLen, np] = readUleb128(bytes, p);
+        const expName = decoder.decode(bytes.subarray(np, np + nameLen));
+        p = np + nameLen;
+        const kind = bytes[p++];
+        [, p] = readUleb128(bytes, p);
+        const kindName = ['func', 'table', 'mem', 'global', 'tag'][kind] || 'item';
+        exportsList.push(`${expName} (${kindName})`);
+      }
+    }
+
+    sections.push({
+      id,
+      name,
+      bytes: payloadEnd - start,
+      payloadBytes: size,
+    });
+    pos = payloadEnd;
+  }
+
+  return {
+    totalBytes: bytes.length,
+    sections,
+    functionCount,
+    typeCount,
+    dataSegmentCount,
+    importsList,
+    exportsList,
+  };
+}
+
+function renderInspector(bytes) {
+  const info = inspectWasmBinary(bytes);
+  if (!info) {
+    inspectorOutput.innerHTML = '<div class="inspector-empty">Invalid WebAssembly binary.</div>';
+    return;
+  }
+
+  const sorted = [...info.sections].sort((a, b) => b.bytes - a.bytes);
+  const barSegs = sorted
+    .filter((s) => s.bytes / info.totalBytes >= 0.004)
+    .map((s) => {
+      const pct = ((s.bytes / info.totalBytes) * 100).toFixed(2);
+      const color = WASM_SECTION_COLORS[s.name] || '#64748b';
+      return `<div class="insp-bar-seg" style="width:${pct}%;background:${color}" title="${escapeHtml(s.name)}: ${formatBytes(s.bytes)} (${pct}%)"></div>`;
+    })
+    .join('');
+
+  const rows = sorted
+    .map((s) => {
+      const pct = ((s.bytes / info.totalBytes) * 100).toFixed(1);
+      const color = WASM_SECTION_COLORS[s.name] || '#64748b';
+      return `
+        <div class="insp-row">
+          <div class="insp-name">
+            <span class="insp-swatch" style="background:${color}"></span>
+            <code>${escapeHtml(s.name)}</code>
+          </div>
+          <div class="insp-size">${formatBytes(s.bytes)} <span class="insp-pct">${pct}%</span></div>
+        </div>`;
+    })
+    .join('');
+
+  const importPills = info.importsList.length
+    ? info.importsList.map((x) => `<span class="insp-chip">${escapeHtml(x)}</span>`).join('')
+    : '<span class="insp-muted">None</span>';
+
+  const exportPills = info.exportsList.length
+    ? info.exportsList.map((x) => `<span class="insp-chip exp">${escapeHtml(x)}</span>`).join('')
+    : '<span class="insp-muted">None</span>';
+
+  inspectorOutput.innerHTML = `
+    <div class="insp-summary">
+      <div class="insp-kpi"><span>Total</span><strong>${formatBytes(info.totalBytes)}</strong></div>
+      <div class="insp-kpi"><span>Functions</span><strong>${info.functionCount.toLocaleString()}</strong></div>
+      <div class="insp-kpi"><span>Types</span><strong>${info.typeCount.toLocaleString()}</strong></div>
+      <div class="insp-kpi"><span>Sections</span><strong>${info.sections.length}</strong></div>
+    </div>
+    <div class="insp-bar">${barSegs}</div>
+    <div class="insp-section-title">SECTIONS BY SIZE</div>
+    <div class="insp-table">${rows}</div>
+    <div class="insp-section-title">IMPORTS (${info.importsList.length})</div>
+    <div class="insp-chips">${importPills}</div>
+    <div class="insp-section-title">EXPORTS (${info.exportsList.length})</div>
+    <div class="insp-chips">${exportPills}</div>
+  `;
+}
+
+function setOutputTab(tab) {
+  const isConsole = tab === 'console';
+  tabConsoleBtn.classList.toggle('active', isConsole);
+  tabInspectorBtn.classList.toggle('active', !isConsole);
+  tabConsoleBtn.setAttribute('aria-selected', String(isConsole));
+  tabInspectorBtn.setAttribute('aria-selected', String(!isConsole));
+  consoleOutput.classList.toggle('hidden', !isConsole);
+  inspectorOutput.classList.toggle('hidden', isConsole);
+  clearConsoleBtn.classList.toggle('hidden', !isConsole);
 }
 
 // Rust syntax highlighter
@@ -354,7 +571,7 @@ function startCanvasLoop(instance, preserveFrame = false) {
 
   animPlaying = true;
   if (!preserveFrame) {
-    animFrameCount = totalFrames > 0 ? 18 : 0; // Start right as the iconic apple appears!
+    animFrameCount = totalFrames > 0 ? 18 : 0;
   }
   fpsSamples = [];
   lastTickMs = performance.now();
@@ -362,7 +579,6 @@ function startCanvasLoop(instance, preserveFrame = false) {
   playPauseBtn.textContent = '❚❚ Pause';
   activeGuest = { render_frame, canvas_ptr, memory, ctx, imageData, w, h, totalFrames, targetFps };
 
-  // Paint initial frame immediately.
   renderGuestFrame(animFrameCount);
 
   const frameIntervalMs = targetFps > 0 ? 1000 / targetFps : 0;
@@ -406,12 +622,39 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
     animFrameCount = prevFrame;
   }
   let guestMemory = null;
+  const lineBuffers = { 0: '', 1: '', 2: '' };
+
+  const streamKind = (stream) => (stream === 2 ? 'error' : stream === 1 ? 'stderr' : 'stdout');
+
+  const flushStream = (stream, chunk) => {
+    const buf = (lineBuffers[stream] || '') + chunk;
+    const parts = buf.split('\n');
+    lineBuffers[stream] = parts.pop();
+    for (const line of parts) {
+      appendLog(line, streamKind(stream));
+    }
+  };
+
+  const flushAll = () => {
+    for (const stream of [0, 1, 2]) {
+      if (lineBuffers[stream]) {
+        appendLog(lineBuffers[stream], streamKind(stream));
+        lineBuffers[stream] = '';
+      }
+    }
+  };
+
   const imports = {
     env: {
       host_log(ptr, len) {
         if (!guestMemory) return;
         const text = decoder.decode(new Uint8Array(guestMemory.buffer, ptr, len));
         appendLog(text, 'stdout');
+      },
+      host_write(stream, ptr, len) {
+        if (!guestMemory) return;
+        const text = decoder.decode(new Uint8Array(guestMemory.buffer, ptr, len));
+        flushStream(stream, text);
       },
     },
   };
@@ -431,9 +674,13 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
       instance.exports.load_video(ptr, videoBytes.length);
     }
 
-    if (typeof instance.exports.main_run === 'function') {
+    if (typeof instance.exports.__pg_main === 'function') {
+      instance.exports.__pg_main();
+    } else if (typeof instance.exports.main_run === 'function') {
       instance.exports.main_run();
     }
+    flushAll();
+
     if (
       typeof instance.exports.render_frame === 'function' &&
       typeof instance.exports.canvas_ptr === 'function' &&
@@ -442,6 +689,7 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
       startCanvasLoop(instance, preserveFrame);
     }
   } catch (err) {
+    flushAll();
     appendLog(`Runtime error: ${err instanceof Error ? err.message : String(err)}`, 'error');
   }
 }
@@ -449,9 +697,29 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
 // Worker wiring
 const worker = new Worker('worker.js', { type: 'module' });
 
+function startCompilerDownload() {
+  bootOptIn.classList.add('hidden');
+  bootProgressBox.classList.remove('hidden');
+  bootStatus.textContent = 'Downloading compiler assets…';
+  setStage('Booting compiler…');
+  cacheBadge.textContent = 'Downloading…';
+  worker.postMessage({ type: 'init' });
+}
+
 worker.onmessage = async (event) => {
   const msg = event.data;
-  if (msg.type === 'status') {
+  if (msg.type === 'cache-status') {
+    if (msg.cached) {
+      // Returning visitor: assets are already in Cache API, boot immediately!
+      startCompilerDownload();
+    } else {
+      // First visit: let the user opt in before downloading ~62 MB.
+      bootProgressBox.classList.add('hidden');
+      bootOptIn.classList.remove('hidden');
+      cacheBadge.textContent = 'Not cached';
+      setStage('Click Load to start');
+    }
+  } else if (msg.type === 'status') {
     bootStatus.textContent = msg.text;
   } else if (msg.type === 'progress') {
     updateProgressBar(msg.label, msg.loaded, msg.total, msg.cached);
@@ -469,7 +737,6 @@ worker.onmessage = async (event) => {
       }).`,
       'info'
     );
-    // Auto-run the initial Bad Apple!! preset!
     triggerCompile();
   } else if (msg.type === 'compile-stage') {
     setStage(msg.text);
@@ -492,6 +759,7 @@ worker.onmessage = async (event) => {
       lastCompiledBytes = new Uint8Array(msg.wasmBytes);
       downloadBtn.disabled = false;
       wfSize.textContent = formatBytes(msg.wasmSizeBytes);
+      renderInspector(lastCompiledBytes);
       setStage(`Compiled in ${t.totalMillis} ms`, 'ok');
       appendLog(
         `Compiled ${crateName}.wasm (${formatBytes(msg.wasmSizeBytes)}) in ${t.totalMillis} ms ` +
@@ -503,12 +771,15 @@ worker.onmessage = async (event) => {
       lastCompiledBytes = null;
       downloadBtn.disabled = true;
       wfSize.textContent = 'failed';
+      setOutputTab('console');
       setStage(`Compile failed (${msg.stage})`, 'err');
       appendLog(`Compilation failed during ${msg.stage} stage (${t.totalMillis} ms).`, 'error');
     }
   } else if (msg.type === 'error') {
     compiling = false;
     if (msg.fatal) {
+      bootOptIn.classList.add('hidden');
+      bootProgressBox.classList.remove('hidden');
       bootError.textContent = msg.message;
       bootError.classList.remove('hidden');
       bootStatus.textContent = 'Compiler initialization failed.';
@@ -547,7 +818,10 @@ for (const [key, preset] of Object.entries(PRESETS)) {
 
 presetSelect.addEventListener('change', () => loadPreset(presetSelect.value, true));
 runBtn.addEventListener('click', triggerCompile);
+bootLoadBtn.addEventListener('click', startCompilerDownload);
 clearConsoleBtn.addEventListener('click', clearConsole);
+tabConsoleBtn.addEventListener('click', () => setOutputTab('console'));
+tabInspectorBtn.addEventListener('click', () => setOutputTab('inspector'));
 
 downloadBtn.addEventListener('click', () => {
   if (!lastCompiledBytes) return;
@@ -604,6 +878,6 @@ codeInputEl.addEventListener('keydown', (e) => {
   }
 });
 
-// Initialize default preset and boot worker
+// Initialize default preset and check browser cache before downloading
 loadPreset('bad_apple', false);
-worker.postMessage({ type: 'init' });
+worker.postMessage({ type: 'check-cache' });

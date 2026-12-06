@@ -215,27 +215,17 @@ pub fn shade_frame(mask: &[u8], out_rgba: &mut [u8], w: usize, h: usize, frame: 
   },
 
   repl_console: {
-    title: 'Rust REPL (std::Vec & BTreeMap)',
+    title: 'Rust REPL (fn main + println!)',
     badge: 'Console',
     crateName: 'rust_repl',
-    root: 'src/lib.rs',
+    root: 'src/main.rs',
     optLevel: '2',
-    description: 'Standard library Rust with Vec, BTreeMap, iterators, and formatted console output.',
+    description: 'Standard idiomatic Rust with fn main(), println!, eprintln!, dbg!, and full std.',
     files: {
-      'src/lib.rs': `//! Full \`std\` Rust running purely in-browser via wasm-rustc!
-//! Uses Vec, BTreeMap, String, format!, and iterators.
+      'src/main.rs': `//! Standard \`fn main()\` Rust running 100% client-side in your browser!
+//! \`println!\`, \`print!\`, \`eprintln!\`, \`dbg!\`, and panic messages work out of the box.
 
 use std::collections::BTreeMap;
-
-#[link(wasm_import_module = "env")]
-unsafe extern "C" {
-    fn host_log(ptr: *const u8, len: usize);
-}
-
-fn println_host(line: &str) {
-    // SAFETY: host_log reads valid UTF-8 from WASM memory.
-    unsafe { host_log(line.as_ptr(), line.len()) };
-}
 
 fn sieve(limit: usize) -> Vec<usize> {
     let mut is_prime = vec![true; limit + 1];
@@ -261,16 +251,14 @@ fn sieve(limit: usize) -> Vec<usize> {
         .collect()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn main_run() {
-    println_host("Hello from Rust 1.100.1 compiled 100% inside your browser!");
+fn main() {
+    println!("Hello from Rust 1.100.1 compiled 100% inside your browser!");
 
     let primes = sieve(100);
-    println_host(&format!(
-        "Primes <= 100 ({} found): {:?}",
-        primes.len(),
-        &primes[..12]
-    ));
+    println!("Primes <= 100 ({} found): {:?}", primes.len(), &primes[..12]);
+
+    let sum_of_squares: usize = primes.iter().take(5).map(|p| p * p).sum();
+    dbg!(sum_of_squares);
 
     let text = "rust in wasm compiles rust to wasm inside wasm";
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -278,11 +266,172 @@ pub extern "C" fn main_run() {
         *counts.entry(word).or_insert(0) += 1;
     }
 
-    println_host("");
-    println_host("Word frequency table:");
+    println!();
+    println!("Word frequency table:");
     for (word, count) in counts {
         let bar = "#".repeat(count * 4);
-        println_host(&format!("  {word:<10} | {count} {bar}"));
+        println!("  {word:<10} | {count} {bar}");
+    }
+}
+`,
+    },
+  },
+
+  raymarch_sdf: {
+    title: '3D Raymarched SDF (Live Lighting)',
+    badge: '3D Raymarch',
+    crateName: 'raymarch_sdf',
+    root: 'src/lib.rs',
+    optLevel: '3',
+    description: 'Real-time 3D signed-distance-field raymarcher with spinning torus, soft shadows, and Phong shading.',
+    files: {
+      'src/lib.rs': `//! Real-time 3D SDF raymarcher compiled in-browser with -O3!
+//! Try tweaking TORUS_R, ORBIT_SPEED, or the specular shine and press Cmd+Enter!
+
+const WIDTH: usize = 160;
+const HEIGHT: usize = 120;
+const TORUS_R: f32 = 0.72;
+const TORUS_TUBE: f32 = 0.24;
+const ORBIT_SPEED: f32 = 0.045;
+
+static mut FRAMEBUFFER: [u8; WIDTH * HEIGHT * 4] = [0; WIDTH * HEIGHT * 4];
+
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn host_log(ptr: *const u8, len: usize);
+}
+
+#[derive(Clone, Copy)]
+struct Vec3(f32, f32, f32);
+
+impl Vec3 {
+    fn add(self, o: Self) -> Self { Self(self.0 + o.0, self.1 + o.1, self.2 + o.2) }
+    fn sub(self, o: Self) -> Self { Self(self.0 - o.0, self.1 - o.1, self.2 - o.2) }
+    fn scale(self, s: f32) -> Self { Self(self.0 * s, self.1 * s, self.2 * s) }
+    fn dot(self, o: Self) -> f32 { self.0 * o.0 + self.1 * o.1 + self.2 * o.2 }
+    fn len(self) -> f32 { self.dot(self).sqrt() }
+    fn norm(self) -> Self { let l = self.len().max(1e-6); self.scale(1.0 / l) }
+}
+
+fn scene_sdf(p: Vec3, t: f32) -> (f32, u8) {
+    // Rotate point into spinning torus local space
+    let (ca, sa) = (t.cos(), t.sin());
+    let (cb, sb) = ((t * 0.63).cos(), (t * 0.63).sin());
+    let qx = ca * p.0 - sa * p.2;
+    let qz = sa * p.0 + ca * p.2;
+    let ry = cb * p.1 - sb * qz;
+    let rz = sb * p.1 + cb * qz;
+    let q_xz = (qx * qx + rz * rz).sqrt() - TORUS_R;
+    let d_torus = (q_xz * q_xz + ry * ry).sqrt() - TORUS_TUBE;
+
+    // Orbiting metallic sphere
+    let sp = Vec3((t * 1.4).cos() * 1.25, 0.25 + (t * 2.1).sin() * 0.35, (t * 1.4).sin() * 1.25);
+    let d_sphere = p.sub(sp).len() - 0.34;
+
+    // Checkerboard floor
+    let d_floor = p.1 + 1.05;
+
+    if d_torus < d_sphere && d_torus < d_floor {
+        (d_torus, 1)
+    } else if d_sphere < d_floor {
+        (d_sphere, 2)
+    } else {
+        (d_floor, 3)
+    }
+}
+
+fn estimate_normal(p: Vec3, t: f32) -> Vec3 {
+    let e = 0.004;
+    Vec3(
+        scene_sdf(Vec3(p.0 + e, p.1, p.2), t).0 - scene_sdf(Vec3(p.0 - e, p.1, p.2), t).0,
+        scene_sdf(Vec3(p.0, p.1 + e, p.2), t).0 - scene_sdf(Vec3(p.0, p.1 - e, p.2), t).0,
+        scene_sdf(Vec3(p.0, p.1, p.2 + e), t).0 - scene_sdf(Vec3(p.0, p.1, p.2 - e), t).0,
+    ).norm()
+}
+
+fn soft_shadow(ro: Vec3, rd: Vec3, t: f32) -> f32 {
+    let mut res = 1.0f32;
+    let mut dist = 0.06f32;
+    for _ in 0..16 {
+        let h = scene_sdf(ro.add(rd.scale(dist)), t).0;
+        if h < 0.002 { return 0.18; }
+        res = res.min(6.0 * h / dist);
+        dist += h.clamp(0.04, 0.35);
+        if dist > 6.0 { break; }
+    }
+    res.clamp(0.18, 1.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main_run() {
+    let msg = "3D SDF raymarcher compiled with -O3! Try changing TORUS_R or ORBIT_SPEED.";
+    // SAFETY: valid UTF-8 slice.
+    unsafe { host_log(msg.as_ptr(), msg.len()) };
+}
+
+#[unsafe(no_mangle)] pub extern "C" fn canvas_width() -> u32 { WIDTH as u32 }
+#[unsafe(no_mangle)] pub extern "C" fn canvas_height() -> u32 { HEIGHT as u32 }
+#[unsafe(no_mangle)] pub extern "C" fn canvas_ptr() -> *const u8 {
+    core::ptr::addr_of!(FRAMEBUFFER) as *const u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn render_frame(frame: u32) {
+    let t = (frame as f32) * ORBIT_SPEED;
+    let ro = Vec3(0.0, 0.35, -3.1);
+    let light = Vec3(2.4, 3.8, -2.2).norm();
+    // SAFETY: single-threaded WASM execution.
+    let buf = unsafe { &mut *core::ptr::addr_of_mut!(FRAMEBUFFER) };
+
+    for y in 0..HEIGHT {
+        let v = 1.0 - 2.0 * (y as f32 + 0.5) / (HEIGHT as f32);
+        for x in 0..WIDTH {
+            let u = (2.0 * (x as f32 + 0.5) / (WIDTH as f32) - 1.0) * (WIDTH as f32 / HEIGHT as f32);
+            let rd = Vec3(u, v - 0.12, 1.65).norm();
+
+            let mut dist = 0.0f32;
+            let mut hit_mat = 0u8;
+            for _ in 0..40 {
+                let (d, m) = scene_sdf(ro.add(rd.scale(dist)), t);
+                if d < 0.004 { hit_mat = m; break; }
+                dist += d;
+                if dist > 14.0 { break; }
+            }
+
+            let (r, g, b) = if hit_mat == 0 {
+                let sky = (0.5 + 0.5 * v).clamp(0.0, 1.0);
+                (10.0 + 18.0 * sky, 14.0 + 26.0 * sky, 28.0 + 52.0 * sky)
+            } else {
+                let pos = ro.add(rd.scale(dist));
+                let n = estimate_normal(pos, t);
+                let diff = n.dot(light).max(0.0);
+                let sh = soft_shadow(pos.add(n.scale(0.02)), light, t);
+                let half_v = light.sub(rd).norm();
+                let spec = n.dot(half_v).max(0.0).powi(20) * sh;
+
+                let (ar, ag, ab) = match hit_mat {
+                    1 => (248.0, 118.0, 48.0),   // Rust orange torus
+                    2 => (56.0, 212.0, 248.0),   // Cyan metallic orb
+                    _ => {
+                        let cx = (pos.0 * 1.6).floor() as i32;
+                        let cz = (pos.2 * 1.6).floor() as i32;
+                        if (cx + cz) & 1 == 0 { (52.0, 62.0, 82.0) } else { (24.0, 29.0, 42.0) }
+                    }
+                };
+                let lit = 0.16 + 0.84 * diff * sh;
+                let fog = (-dist * 0.09).exp();
+                let fr = (ar * lit + 220.0 * spec) * fog + 14.0 * (1.0 - fog);
+                let fg = (ag * lit + 230.0 * spec) * fog + 20.0 * (1.0 - fog);
+                let fb = (ab * lit + 255.0 * spec) * fog + 38.0 * (1.0 - fog);
+                (fr, fg, fb)
+            };
+
+            let idx = (y * WIDTH + x) * 4;
+            buf[idx] = r.clamp(0.0, 255.0) as u8;
+            buf[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            buf[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            buf[idx + 3] = 255;
+        }
     }
 }
 `,
