@@ -21,6 +21,7 @@
 
 mod body;
 mod classes;
+mod inline;
 mod leb;
 mod sections;
 
@@ -95,10 +96,17 @@ pub struct Report {
 /// the pass does not apply.
 #[must_use]
 pub fn folded(module: Vec<u8>) -> Vec<u8> {
-    match fold(&module) {
+    let mut current = match fold(&module) {
         Folded::Rewritten { module, .. } => module,
-        Folded::Kept(_) => module,
+        Folded::Kept(_) => return module,
+    };
+    if let Ok(Some(inlined)) = inline::optimize(&current) {
+        current = match fold(&inlined) {
+            Folded::Rewritten { module, .. } => module,
+            Folded::Kept(_) => inlined,
+        };
     }
+    current
 }
 
 /// Runs the pass on one module.
@@ -111,17 +119,17 @@ pub fn fold(module: &[u8]) -> Folded {
 }
 
 /// A module read for the pass.
-struct Read<'a> {
-    sections: Vec<Section<'a>>,
-    imported: usize,
+pub(crate) struct Read<'a> {
+    pub(crate) sections: Vec<Section<'a>>,
+    pub(crate) imported: usize,
     /// Each defined function's type index.
-    types: Vec<u32>,
+    pub(crate) types: Vec<u32>,
     /// Each defined function's body, written again.
-    templates: Vec<Template>,
+    pub(crate) templates: Vec<Template>,
     /// Each defined function's body with its size prefix, in bytes, as the linker wrote it.
-    written_bytes: Vec<usize>,
+    pub(crate) written_bytes: Vec<usize>,
     /// For every function, imports first: whether it may never be folded or folded into.
-    pinned: Vec<bool>,
+    pub(crate) pinned: Vec<bool>,
 }
 
 fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
@@ -153,30 +161,7 @@ fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
         renumbered[read.imported + index] = renumbered[read.imported + survivor];
     }
 
-    let mut written = Vec::new();
-    let mut code_bytes_before = 0;
-    let mut code_bytes_after = 0;
-    for section in &read.sections {
-        let payload = match section.id {
-            sections::FUNCTION => kept_types(&read, &kept),
-            sections::EXPORT => sections::write_exports(&sections::exports(section.payload)?, &renumbered),
-            sections::START => {
-                let mut out = Vec::new();
-                leb::write_unsigned(&mut out, u64::from(renumbered[sections::start(section.payload)? as usize]));
-                out
-            }
-            sections::ELEMENT => sections::write_elements(&sections::elements(section.payload)?, &renumbered),
-            sections::CODE => {
-                let code = kept_code(&read, &kept, &renumbered);
-                code_bytes_before = section.payload.len();
-                code_bytes_after = code.len();
-                code
-            }
-            sections::CUSTOM => written_custom(section.payload, &kept, &renumbered)?,
-            _ => section.payload.to_vec(),
-        };
-        written.push((section.id, payload));
-    }
+    let (rewritten, code_bytes_before, code_bytes_after) = emit_sections_measured(&read, &kept, &renumbered)?;
 
     let removed: Vec<usize> = (0..survivors.len()).filter(|index| !kept[read.imported + index]).collect();
     let removed_code_bytes: usize = removed.iter().map(|index| read.written_bytes[*index]).sum();
@@ -192,10 +177,10 @@ fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
         compacted_code_bytes: code_bytes_before.saturating_sub(code_bytes_after + removed_code_bytes),
         rounds: partition.rounds,
     };
-    Ok((sections::write_module(&written), report))
+    Ok((rewritten, report))
 }
 
-fn read(module: &[u8]) -> Result<Read<'_>, Refusal> {
+pub(crate) fn read(module: &[u8]) -> Result<Read<'_>, Refusal> {
     let sections = sections::sections(module)?;
     let mut imported = 0;
     let mut types = Vec::new();
@@ -345,6 +330,43 @@ fn written_custom(payload: &[u8], kept: &[bool], renumbered: &[u32]) -> Result<V
     leb::write_sized(&mut out, name);
     out.extend(sections::write_names(&sections::names(contents)?, kept, renumbered));
     Ok(out)
+}
+
+pub(crate) fn emit_sections(read: &Read<'_>, kept: &[bool], renumbered: &[u32]) -> Result<Vec<u8>, Refusal> {
+    let (module, _, _) = emit_sections_measured(read, kept, renumbered)?;
+    Ok(module)
+}
+
+fn emit_sections_measured(
+    read: &Read<'_>,
+    kept: &[bool],
+    renumbered: &[u32],
+) -> Result<(Vec<u8>, usize, usize), Refusal> {
+    let mut written = Vec::new();
+    let mut code_bytes_before = 0;
+    let mut code_bytes_after = 0;
+    for section in &read.sections {
+        let payload = match section.id {
+            sections::FUNCTION => kept_types(read, kept),
+            sections::EXPORT => sections::write_exports(&sections::exports(section.payload)?, renumbered),
+            sections::START => {
+                let mut out = Vec::new();
+                leb::write_unsigned(&mut out, u64::from(renumbered[sections::start(section.payload)? as usize]));
+                out
+            }
+            sections::ELEMENT => sections::write_elements(&sections::elements(section.payload)?, renumbered),
+            sections::CODE => {
+                let code = kept_code(read, kept, renumbered);
+                code_bytes_before = section.payload.len();
+                code_bytes_after = code.len();
+                code
+            }
+            sections::CUSTOM => written_custom(section.payload, kept, renumbered)?,
+            _ => section.payload.to_vec(),
+        };
+        written.push((section.id, payload));
+    }
+    Ok((sections::write_module(&written), code_bytes_before, code_bytes_after))
 }
 
 #[cfg(test)]
