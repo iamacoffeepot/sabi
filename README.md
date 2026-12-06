@@ -19,7 +19,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the contract, patch set, 
 ## Quickstart
 
 ```sh
-# 1. Fast workspace checks (fmt, clippy, cargo-deny, patch provenance, unit tests)
+# 1. Fast workspace checks (fmt, clippy, cargo-deny, patch provenance, upstream locks, unit tests)
 cargo xtask check
 
 # 2. Fetch pinned upstream sources (rust 1.100.1, clif-to-wasm, wild)

@@ -33,6 +33,8 @@ Running `rustc` on 32-bit WebAssembly exposes two subtle differences against 64-
 
 With both patches applied, `core`'s `.rmeta` matches native `rustc` byte-for-byte.
 
+Both crates are pinned in `upstreams.toml` by version and the sha256 of their `.crate` archive. Each pin's whole dependency closure is recorded beside it, as cargo writes it, in `upstream-locks/<name>.lock`. When an archive is not already in the cargo cache, `cargo xtask prepare rust` fetches it through a throwaway project that carries the recorded lock, with `cargo fetch --locked`, so a fresh `CARGO_HOME` downloads exactly the recorded packages and nothing else. After changing a crate pin, run `cargo xtask record upstream-locks`; `cargo xtask check locks` fails while a recorded lock no longer matches its pin.
+
 ### LLVM WebAssembly Unwind-Loop Codegen Gate
 Official Rust toolchains can hit an LLVM WebAssembly backend miscompilation that hoists/sinks a pointer increment across an unwinding call inside `analyse.wasm`. The build pipeline runs an automated codegen gate over compiled unwinding objects to verify zero affected patterns before accepting a build.
 
