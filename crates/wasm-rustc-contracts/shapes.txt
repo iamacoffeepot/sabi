@@ -16,3 +16,11 @@ wasm_rustc.emit.result.v1 48310151e8ecb811 EmitResult{outcome:EmitOutcome[Refuse
 wasm_rustc.link.libraries.v1 871be3fdf3e0aaed LinkLibraries{libraries:seq(LinkLibrary{crate_name:string,objects:seq(ref(wasm_rustc.object.v1)),}),}
 wasm_rustc.link.input.v1 a2d5e785fd8f5f93 LinkInput{output:LinkOutput[Component=0,Command=1,],objects:seq(ref(wasm_rustc.object.v1)),libraries:ref(wasm_rustc.link.libraries.v1),directives:LinkDirectives{exported_symbols:seq(string),link_args:seq(string),native_libraries:seq(NamedNativeLibrary{name:string,kind:option(string),modifiers:seq(string),}),linker_lints:seq(LinkerLint{name:string,level:LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,],notes:seq(string),}),},options:ref(wasm_rustc.options.v1),native:seq(NativeLibrary{name:string,objects:seq(ref(wasm_rustc.object.v1)),always:bool,}),named_native:seq(NativeLibrary{name:string,objects:seq(ref(wasm_rustc.object.v1)),always:bool,}),missing_native:seq(string),}
 wasm_rustc.link.result.v1 5ff0c21ac2a62ffc LinkResult{diagnostics:ref(wasm_rustc.diagnostics.v1),outcome:LinkOutcome[Failed=0{},Linked=1{module:ref(wasm_rustc.module.v1),},],standard_output:ref(wasm_rustc.blob.v1),}
+wasm_rustc.library_set.v2 b741254885f4428b LibrarySet{libraries:seq(Library{crate_name:string,extern_name:option(string),metadata:ref(wasm_rustc.crate_metadata.v1),code:LibraryCode[Objects=0{objects:seq(ref(wasm_rustc.object.v1)),},ProcMacro=1{program:ref(wasm_rustc.module.v1),},Metadata=2{},],source:option(ref(wasm_rustc.source_tree.v1)),}),}
+wasm_rustc.analyse.input.v2 423d3478190d9e07 AnalyseInput{source:ref(wasm_rustc.source_tree.v1),root:string,options:ref(wasm_rustc.options.v1),libraries:ref(wasm_rustc.library_set.v2),}
+# Superseded kinds: each line above stays as recorded; an artifact of an old name belongs to an earlier revision of
+# the contracts, and a run given one faults (`InputKind`).
+# library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with
+# `--emit=metadata`; analyse.input.v2 refers to it.
+superseded wasm_rustc.library_set.v1 wasm_rustc.library_set.v2
+superseded wasm_rustc.analyse.input.v1 wasm_rustc.analyse.input.v2

@@ -28,7 +28,11 @@
 //! What `--emit` and a crate's types make of it (`request.rs`, `crate_end`, the rule of native rustc, over the
 //! `--emit` kinds and the types analyse resolved, so a `#![crate_type]` attribute counts and `--crate-type` may be
 //! left out). `--emit` first: with no kind that needs code (only `metadata`, `dep-info`, `mir`) the crate ends
-//! after analyse, `analysed units=0 ...`; with code and no `link` (`obj`, beside `metadata` or not) every unit is
+//! after analyse, `analysed units=0 ...`, except a `lib` or `rlib` asked for `metadata` (a check, what `cargo check`
+//! passes for a dependency): native rustc writes its `.rmeta`, so its metadata alone joins the libraries it was
+//! compiled against, `packed library-set=<digest> objects=0 code=metadata ...`. A crate checked against that set
+//! may use it; one that would link it is refused by rustc itself, as natively ("required to be available in rlib
+//! format"), because analyse shows rustc such a library as an `.rmeta` file. With code and no `link` (`obj`, beside `metadata` or not) every unit is
 //! emitted and nothing is linked or packed, whatever the types, as native rustc writes the objects and calls no
 //! linker: the line is `emitted objects=<count> ...`. `asm`, `llvm-ir`, `llvm-bc` and `thin-link-bitcode` are
 //! refused on the command line, naming the kind: no program writes them. With `link` (or no `--emit`, rustc's
@@ -329,6 +333,9 @@ fn print_report(report: &Report) {
         Finished::Analysed { units } => println!("analysed units={units} {counts}"),
         Finished::Packed { library_set, objects } => {
             println!("packed library-set={} objects={objects} {counts}", library_set.digest());
+        }
+        Finished::PackedMetadata { library_set } => {
+            println!("packed library-set={} objects=0 code=metadata {counts}", library_set.digest());
         }
         Finished::Emitted { objects } => println!("emitted objects={} {counts}", objects.len()),
         Finished::EmitRefused { refusals } => {

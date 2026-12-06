@@ -22,6 +22,10 @@ plain_enum! {
             /// The program.
             program: Ref<Module>,
         },
+        /// No code: a Rust library checked with `--emit=metadata`, as native rustc's `.rmeta` file of it. A crate is
+        /// checked against it; one that is linked with it is refused by rustc, as natively ("required to be available
+        /// in rlib format"), because analyse shows it to rustc as an `.rmeta` file and not as an `.rlib`.
+        Metadata = 2 {},
     }
 }
 
@@ -50,7 +54,7 @@ plain_struct! {
     }
 }
 
-plain_kind!(LibrarySet, "wasm_rustc.library_set.v1", |set| {
+plain_kind!(LibrarySet, "wasm_rustc.library_set.v2", |set| {
     let key = |library: &Library| (library.crate_name.clone().into_bytes(), library.metadata.digest());
     let sorted = ascends(&set.libraries, |first, second| key(first) < key(second));
     require(sorted, "libraries ascend by crate name, then metadata digest, none twice")

@@ -12,6 +12,15 @@
 //! A proc macro library is shown as the locator expects one, a dynamic library of the proc macro target, again
 //! holding only metadata. Its code is a macro program, named in a second file beside the first; team macro's
 //! relay, which fills the compiler's proc macro loading hole, is handed the first path and reads the second.
+//!
+//! A library with its metadata alone (`LibraryCode::Metadata`, a crate checked with `--emit=metadata`) is shown as
+//! native rustc's `.rmeta` file of it, `lib<crate>-<digest>.rmeta`, holding the metadata. The locator reads such a
+//! file itself rather than through the backend's loader (`rustc_metadata/src/locator.rs`,
+//! `get_rmeta_metadata_section`), so the metadata is read from the store and checked when the file is written. The
+//! locator then records the crate's source as an `.rmeta` and no `.rlib`, so rustc decides what native rustc
+//! decides: a check of a crate that uses it passes, and a crate that would link it is refused with rustc's own
+//! error ("crate `<name>` required to be available in rlib format, but was not found in this form",
+//! `rustc_metadata/src/dependency_format.rs`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,6 +69,7 @@ pub fn show(run: &Run, set: &LibrarySet, scratch: &Path) -> Result<Shown, Fault>
         let file_name = match &library.code {
             LibraryCode::Objects { .. } => format!("lib{}-{}.rlib", library.crate_name, &digest[..16]),
             LibraryCode::ProcMacro { .. } => format!("{}-{}{PROC_MACRO_SUFFIX}", library.crate_name, &digest[..16]),
+            LibraryCode::Metadata {} => format!("lib{}-{}.rmeta", library.crate_name, &digest[..16]),
         };
         let file = directory.join(&file_name);
 
@@ -79,6 +89,11 @@ pub fn show(run: &Run, set: &LibrarySet, scratch: &Path) -> Result<Shown, Fault>
                 let mut named = file.clone().into_os_string();
                 named.push(PROGRAM_NAME_SUFFIX);
                 fs::write(named, program.digest().to_string()).map_err(scratch_fault)?;
+            }
+            LibraryCode::Metadata {} => {
+                // The metadata itself: an `.rmeta` file is the crate's metadata, header first, and nothing else.
+                let metadata = run.read(library.metadata)?.0;
+                fs::write(&file, metadata).map_err(scratch_fault)?;
             }
         }
         shown.file_names.push(file_name);

@@ -3,13 +3,14 @@
 use crate::artifact::plain_kind;
 use crate::kinds::analyse::LinkDirectives;
 use crate::kinds::leaf::{Blob, Module, Object};
-use crate::kinds::library::{Library, LibraryCode, LibrarySet};
+use crate::kinds::library::{LibraryCode, LibrarySet};
 use crate::kinds::options::Options;
 use crate::kinds::source::Diagnostics;
 use crate::plain::{plain_choice, plain_enum, plain_struct};
 use crate::reference::Ref;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 plain_choice! {
     /// The shape of the finished module.
@@ -62,21 +63,43 @@ impl LinkLibraries {
     /// and the answer names no library.
     ///
     /// # Errors
-    /// The first index of `linked` that names no library of `set`.
-    pub fn of(set: &LibrarySet, linked: &[u32]) -> Result<Self, u32> {
-        let with_objects = |library: &Library| match &library.code {
-            LibraryCode::Objects { objects } => {
-                Some(LinkLibrary { crate_name: library.crate_name.clone(), objects: objects.clone() })
-            }
-            LibraryCode::ProcMacro { .. } => None,
-        };
-
+    /// The first index of `linked` that names no library of `set` ([`Unlinkable::Missing`]), or a library with no code
+    /// ([`Unlinkable::MetadataOnly`]): rustc refuses to link a crate that needs one, so an analyse result that names
+    /// one is a mistake, never a library to skip.
+    pub fn of(set: &LibrarySet, linked: &[u32]) -> Result<Self, Unlinkable> {
         let mut libraries = Vec::new();
         for &index in linked {
-            let library = usize::try_from(index).ok().and_then(|position| set.libraries.get(position)).ok_or(index)?;
-            libraries.extend(with_objects(library));
+            let library = usize::try_from(index)
+                .ok()
+                .and_then(|position| set.libraries.get(position))
+                .ok_or(Unlinkable::Missing(index))?;
+            match &library.code {
+                LibraryCode::Objects { objects } => {
+                    libraries.push(LinkLibrary { crate_name: library.crate_name.clone(), objects: objects.clone() });
+                }
+                LibraryCode::ProcMacro { .. } => {}
+                LibraryCode::Metadata {} => return Err(Unlinkable::MetadataOnly(index)),
+            }
         }
         Ok(Self { libraries })
+    }
+}
+
+/// Why a list of linked libraries names no link ([`LinkLibraries::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlinkable {
+    /// The index names no library of the set.
+    Missing(u32),
+    /// The index names a library that has its metadata alone.
+    MetadataOnly(u32),
+}
+
+impl fmt::Display for Unlinkable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(index) => write!(formatter, "library {index}, which the library set does not hold"),
+            Self::MetadataOnly(index) => write!(formatter, "library {index}, which has its metadata and no code"),
+        }
     }
 }
 

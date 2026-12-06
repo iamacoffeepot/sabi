@@ -33,7 +33,9 @@ pub use kinds::analyse::{
 pub use kinds::emit::{EmitOutcome, EmitResult, Refusal};
 pub use kinds::leaf::{Blob, CrateMetadata, Module, Object};
 pub use kinds::library::{Library, LibraryCode, LibrarySet};
-pub use kinds::link::{LinkInput, LinkLibraries, LinkLibrary, LinkOutcome, LinkOutput, LinkResult, NativeLibrary};
+pub use kinds::link::{
+    LinkInput, LinkLibraries, LinkLibrary, LinkOutcome, LinkOutput, LinkResult, NativeLibrary, Unlinkable,
+};
 pub use kinds::options::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
 pub use kinds::source::{Diagnostics, SourceTree};
 pub use kinds::tokens::{MACRO_FRAME_MARKER, MacroStep, TokensReply, TokensRequest, macro_frame};
