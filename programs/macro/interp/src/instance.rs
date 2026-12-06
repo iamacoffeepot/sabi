@@ -149,3 +149,167 @@ impl Running {
         suspended.resume(&mut self.store, &[Val::I32(errno)], &mut [])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wasmi::{Linker, Module, Store};
+
+    use super::engine;
+
+    const LOCAL_GET: u8 = 0x20;
+    const END: u8 = 0x0b;
+    const SIMD: u8 = 0xfd;
+    const F32_SQRT: u8 = 0x91;
+    const F32_ADD: u8 = 0x92;
+    const F64_ADD: u8 = 0xa0;
+    const I32_FROM_F32_BITS: u8 = 0xbc;
+    const I64_FROM_F64_BITS: u8 = 0xbd;
+    const F32_FROM_I32_BITS: u8 = 0xbe;
+    const F64_FROM_I64_BITS: u8 = 0xbf;
+    const F32X4_SPLAT: u8 = 0x13;
+    const F64X2_SPLAT: u8 = 0x14;
+    const F32X4_EXTRACT_LANE: u8 = 0x1f;
+    const F64X2_EXTRACT_LANE: u8 = 0x21;
+    /// After `SIMD`, as the two bytes of their LEB128 opcodes.
+    const F32X4_SQRT: [u8; 2] = [0xe3, 0x01];
+    const F32X4_ADD: [u8; 2] = [0xe4, 0x01];
+    const F64X2_ADD: [u8; 2] = [0xf0, 0x01];
+
+    /// The module's three function types, each float carried in and out as its bits.
+    const F32_BINARY: u8 = 0;
+    const F64_BINARY: u8 = 1;
+    const F32_UNARY: u8 = 2;
+    const TYPES: [u8; 18] = [3, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 2, 0x7e, 0x7e, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f];
+
+    /// NaNs that are not the canonical one: a signalling NaN with a payload, and a negative quiet NaN with another.
+    const F32_NANS: (u32, u32) = (0x7fa0_0001, 0xffc1_2345);
+    const F64_NANS: (u64, u64) = (0x7ff4_0000_0000_0001, 0xfff8_1234_5678_9abc);
+    const F32_CANONICAL: u32 = 0x7fc0_0000;
+    const F64_CANONICAL: u64 = 0x7ff8_0000_0000_0000;
+
+    /// One function of the test module: its export name, its type, and its instructions.
+    struct Function {
+        name: &'static str,
+        type_index: u8,
+        code: Vec<u8>,
+    }
+
+    /// The binary module of `functions`, each exported under its name. Every count and size is below 128, so each
+    /// is one byte of LEB128.
+    fn module_bytes(functions: &[Function]) -> Vec<u8> {
+        let count = u8::try_from(functions.len()).expect("a few functions");
+        let mut declared = vec![count];
+        let mut exports = vec![count];
+        let mut code = vec![count];
+        for (index, function) in (0u8..).zip(functions) {
+            declared.push(function.type_index);
+
+            exports.push(u8::try_from(function.name.len()).expect("a short name"));
+            exports.extend(function.name.bytes());
+            exports.extend([0x00, index]);
+
+            code.push(u8::try_from(function.code.len() + 2).expect("a short body"));
+            code.push(0);
+            code.extend(&function.code);
+            code.push(END);
+        }
+
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        for (id, section) in [(1u8, TYPES.to_vec()), (3, declared), (7, exports), (10, code)] {
+            assert!(section.len() < 0x80, "section {id} fits one byte of LEB128");
+            bytes.extend([id, section.len() as u8]);
+            bytes.extend(section);
+        }
+        bytes
+    }
+
+    /// `op` applied to the float in each parameter (one or two), as scalars: `[from_bits, op, to_bits]`.
+    fn scalar(arity: u8, from_bits: u8, op: &[u8], to_bits: u8) -> Vec<u8> {
+        let mut code: Vec<u8> = (0..arity).flat_map(|local| [LOCAL_GET, local, from_bits]).collect();
+        code.extend(op);
+        code.push(to_bits);
+        code
+    }
+
+    /// `op` applied to vectors with every lane the float in each parameter, and lane 0 of the result returned.
+    fn lanes(arity: u8, from_bits: u8, splat: u8, op: [u8; 2], extract: u8, to_bits: u8) -> Vec<u8> {
+        let mut code: Vec<u8> = (0..arity).flat_map(|local| [LOCAL_GET, local, from_bits, SIMD, splat]).collect();
+        code.extend([SIMD, op[0], op[1], SIMD, extract, 0, to_bits]);
+        code
+    }
+
+    /// Would catch: wasmi built without its `deterministic` feature, which leaves a NaN's bits to the engine analyse
+    /// runs in. x86, as the test runs, and a browser keep an operand's payload; only an engine that canonicalises
+    /// NaNs itself, as the runner does, would hide it. `sqrt` of a NaN takes another path in wasmi (it quiets the
+    /// operand with integer instructions), which no engine's canonicalisation reaches.
+    #[test]
+    fn a_float_instruction_that_makes_a_nan_from_nans_makes_the_canonical_nan() {
+        let functions = [
+            Function {
+                name: "f32.add",
+                type_index: F32_BINARY,
+                code: scalar(2, F32_FROM_I32_BITS, &[F32_ADD], I32_FROM_F32_BITS),
+            },
+            Function {
+                name: "f32.sqrt",
+                type_index: F32_UNARY,
+                code: scalar(1, F32_FROM_I32_BITS, &[F32_SQRT], I32_FROM_F32_BITS),
+            },
+            Function {
+                name: "f64.add",
+                type_index: F64_BINARY,
+                code: scalar(2, F64_FROM_I64_BITS, &[F64_ADD], I64_FROM_F64_BITS),
+            },
+            Function {
+                name: "f32x4.add",
+                type_index: F32_BINARY,
+                code: lanes(2, F32_FROM_I32_BITS, F32X4_SPLAT, F32X4_ADD, F32X4_EXTRACT_LANE, I32_FROM_F32_BITS),
+            },
+            Function {
+                name: "f32x4.sqrt",
+                type_index: F32_UNARY,
+                code: lanes(1, F32_FROM_I32_BITS, F32X4_SPLAT, F32X4_SQRT, F32X4_EXTRACT_LANE, I32_FROM_F32_BITS),
+            },
+            Function {
+                name: "f64x2.add",
+                type_index: F64_BINARY,
+                code: lanes(2, F64_FROM_I64_BITS, F64X2_SPLAT, F64X2_ADD, F64X2_EXTRACT_LANE, I64_FROM_F64_BITS),
+            },
+        ];
+        let engine = engine();
+        let module = Module::new(&engine, &module_bytes(&functions)[..]).expect("the module written by hand is valid");
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(1_000).expect("the engine counts fuel");
+        let instance =
+            Linker::<()>::new(&engine).instantiate_and_start(&mut store, &module).expect("the module starts");
+
+        let (f32_lhs, f32_rhs) = (F32_NANS.0.cast_signed(), F32_NANS.1.cast_signed());
+        let (f64_lhs, f64_rhs) = (F64_NANS.0.cast_signed(), F64_NANS.1.cast_signed());
+        let mut made = Vec::new();
+        for name in ["f32.add", "f32x4.add"] {
+            let function = instance.get_typed_func::<(i32, i32), i32>(&store, name).expect("an f32 binary export");
+            let bits = function.call(&mut store, (f32_lhs, f32_rhs)).expect("it runs").cast_unsigned();
+            made.push((name, format!("{bits:#x}")));
+        }
+        for name in ["f32.sqrt", "f32x4.sqrt"] {
+            let function = instance.get_typed_func::<i32, i32>(&store, name).expect("an f32 unary export");
+            let bits = function.call(&mut store, f32_lhs).expect("it runs").cast_unsigned();
+            made.push((name, format!("{bits:#x}")));
+        }
+        for name in ["f64.add", "f64x2.add"] {
+            let function = instance.get_typed_func::<(i64, i64), i64>(&store, name).expect("an f64 binary export");
+            let bits = function.call(&mut store, (f64_lhs, f64_rhs)).expect("it runs").cast_unsigned();
+            made.push((name, format!("{bits:#x}")));
+        }
+
+        let canonical = |name: &str| {
+            if name.starts_with("f32") {
+                format!("{F32_CANONICAL:#x}")
+            } else {
+                format!("{F64_CANONICAL:#x}")
+            }
+        };
+        let expected: Vec<(&str, String)> = made.iter().map(|(name, _)| (*name, canonical(name))).collect();
+        assert_eq!(made, expected);
+    }
+}
