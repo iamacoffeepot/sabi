@@ -1,4 +1,4 @@
-upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389bs:880-905"
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lower.rs:880-905"
 hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole; output size only (OS-2, round 1 seat os-emit, its 0002). `Emitter::scalar_load` masks every little-endian load result to its narrow type, but `load.i8`, `load.i16`, `uload8` and `uload16` are written as `i32.load8_u` / `i32.load16_u` (or the `i64` forms), which already clear the bits above the narrow type, so the `i32.const 255|65535; i32.and` after them does nothing. The patch masks only after a sign-extending load. The big-endian path is unchanged."
 filled_by = "patches/clif-to-wasm/0013-no-mask-after-a-zero-extending-load.patch"
 guarded_by = "every corpus case and the 17-crate tree (verify corpus, verify tree), whose narrow loads feed comparisons and stores"
