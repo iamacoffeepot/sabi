@@ -97,7 +97,7 @@ impl Sink {
         collected.link.link_args = link_args;
         collected.link.native_libraries = named.libraries;
         collected.crate_types = crate_info.crate_types.iter().map(ToString::to_string).collect();
-        collected.linked_crate_files = crate::linked_crates::files(crate_info);
+        collected.linked_crate_files = crate::linked_crates::files(sess, crate_info);
         collected.linked = true;
     }
 
