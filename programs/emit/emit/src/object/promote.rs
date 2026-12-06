@@ -10,7 +10,7 @@
 //! A slot is promoted when every `stack_addr` of it is used only as the address operand of a plain `load` or `store`
 //! (opcodes `load` and `store`, not the narrowing or extending forms; never a stored value, a call argument, a block
 //! argument or an operand of anything else), each access lies inside the slot, any two accesses have the same offset
-//! and type or do not overlap, every type is an integer of at most 64 bits, `f32`, `f64` or a 128-bit vector, and no access names an
+//! and type or do not overlap, every type is an integer of at most 64 bits, `f32` or `f64`, and no access names an
 //! explicit big-endian order. Each such piece of the slot becomes one variable. Block parameters go at the iterated
 //! dominance frontier of its stores where it is live (pruned SSA), and values are renamed down the dominator tree. A
 //! read with no reaching write reads zero: the slot held whatever the shadow stack held, and reading memory that was
@@ -25,8 +25,7 @@ use cranelift_codegen::dominator_tree::DominatorTree;
 use cranelift_codegen::entity::PrimaryMap;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
-    Block, ConstantData, Endianness, Function, Inst, InstBuilder, InstructionData, JumpTable, Opcode, StackSlot, Type,
-    Value, types,
+    Block, Endianness, Function, Inst, InstBuilder, InstructionData, JumpTable, Opcode, StackSlot, Type, Value, types,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -285,12 +284,11 @@ fn plain_access(func: &Function, inst: Inst) -> Option<(Value, i64, Type, bool)>
     }
 }
 
-/// Integers of at most 64 bits, `f32`, `f64`, and 128-bit vectors (a `v128` local).
+/// Integers of at most 64 bits, `f32` and `f64`.
 fn promotable(ty: Type) -> bool {
     let integer = ty.is_int() && ty.bits() <= 64;
     let float = ty == types::F32 || ty == types::F64;
-    let vector = ty.is_vector() && ty.bits() == 128;
-    integer || float || vector
+    integer || float
 }
 
 /// The slots some instruction names.
@@ -374,10 +372,6 @@ fn zero(cursor: &mut FuncCursor<'_>, ty: Type) -> Value {
     match ty {
         types::F32 => cursor.ins().f32const(0.0),
         types::F64 => cursor.ins().f64const(0.0),
-        _ if ty.is_vector() => {
-            let bytes = cursor.func.dfg.constants.insert(ConstantData::from(vec![0; 16]));
-            cursor.ins().vconst(ty, bytes)
-        }
         _ => cursor.ins().iconst(ty, 0),
     }
 }
@@ -455,30 +449,6 @@ mod tests {
         let join = func.layout.blocks().last().unwrap();
         let returned = func.dfg.resolve_aliases(func.dfg.inst_args(func.layout.last_inst(join).unwrap())[0]);
         assert_eq!(func.dfg.block_params(join), &[returned]);
-    }
-
-    /// Would catch a vector piece left in memory, or read before any write as a scalar zero the verifier refuses.
-    #[test]
-    fn a_vector_slot_becomes_a_value_and_reads_a_vector_zero_where_unwritten() {
-        let (promoted, left, func) = promoted(
-            "function u0:0(i32, i8x16) -> i8x16 system_v {
-                ss0 = explicit_slot 16, align = 16
-            block0(v0: i32, v1: i8x16):
-                brif v0, block1, block2
-            block1:
-                v2 = stack_addr.i32 ss0
-                store notrap v1, v2
-                jump block2
-            block2:
-                v3 = stack_addr.i32 ss0
-                v4 = load.i8x16 notrap v3
-                return v4
-            }",
-        );
-        assert_eq!((promoted.slots, left, func.sized_stack_slots.len()), (1, 0, 0));
-        let entry = func.layout.entry_block().unwrap();
-        let first = func.layout.first_inst(entry).unwrap();
-        assert_eq!(func.dfg.insts[first].opcode(), Opcode::Vconst);
     }
 
     #[test]

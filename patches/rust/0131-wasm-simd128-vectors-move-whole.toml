@@ -1,8 +1,0 @@
-upstream = "rust@1.100.1:compiler/rustc_codegen_cranelift/src/value_and_place.rs:612-645"
-also = [
-    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs:30",
-    "rust@1.100.1:compiler/rustc_codegen_cranelift/src/intrinsics/simd_vector.rs",
-]
-hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'); run time only. After 0130 a SIMD local still lives in a stack slot that its vector instructions load and store with the lane type of each (`i8x16`, `i32x4`, ...) and that a move writes with a few integer stores (`emit_small_memory_copy`), so no two accesses agree on a type and emit's slot promotion (series 6, which promotes a slot only when every access at an offset has one type) left every vector in linear memory: a `v128.store` and a `v128.load` around each instruction. Under `simd128`, every vector access of a 128-bit SIMD value's memory is now an `i8x16` load or store, with a little-endian `bitcast` to the lanes an instruction needs (a WASM lowering writes it as nothing), and a move of a 128-bit value to or from a SIMD type is one `i8x16` load and store. A function without `simd128` is unchanged."
-filled_by = "patches/rust/0131-wasm-simd128-vectors-move-whole.patch"
-upstream_candidate = false
