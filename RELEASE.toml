@@ -1,0 +1,72 @@
+# Frozen release record for wasm-rustc on Rust 1.100.1.
+
+[release]
+rust_version = "1.100.1"
+rust_commit = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+main_commit = "d70df13"
+date = "2026-12-05"
+
+[programs.analyse]
+target = "wasm32-wasip1"
+bytes = 109423564
+gzip_bytes = 23275751
+blake3 = "ce9eb811fbbd98bffe7385ef2a14c262d264fc0ae3fff362141620a211a85dcf"
+wasi_imports = 27
+wasi_only = true
+wasm_exceptions = true
+
+[programs.emit]
+target = "wasm32-wasip1"
+bytes = 4919713
+gzip_bytes = 904920
+blake3 = "79f5018f4eaa2908a8fc8b485c06a96ce85a020ebdb98aaca8d60c9c759d73e2"
+wasi_imports = 13
+wasi_only = true
+wasm_exceptions = false
+
+[programs.link]
+target = "wasm32-wasip1"
+bytes = 13985730
+gzip_bytes = 2810988
+blake3 = "979320ecd180cac4d360dad042224e0d9336980729e4bba9848657494e625979"
+wasi_imports = 23
+wasi_only = true
+wasm_exceptions = false
+
+[proofs.workspace]
+xtask_check = "pass"
+patches = 41
+upstreams = 6
+unit_tests = 85
+doctests = 2
+
+[proofs.corpus]
+programs = 63
+reference_vs_native_same = 63
+native_vs_pipeline_same = 63
+differing = 0
+
+[proofs.tree]
+crates = 17
+crates_same = 17
+programs = 3
+programs_same = 3
+source_lines = 209700
+target_pipeline_wall_millis = 31020
+target_native_wall_millis = 9116
+macro_serde_derive_pipeline_wall_millis = 16958
+
+[proofs.speed]
+program = "rp_tree_large"
+rounds = 500
+exit_code = 50
+stdout_bytes = 654
+native_module_bytes = 1655463
+pipeline_module_bytes = 4410146
+native_work_wall_millis = 3912
+pipeline_work_wall_millis = 20081
+ratio_work = 5.13
+
+[proofs.repro]
+emit_second_checkout_identical = true
+link_second_checkout_identical = true
