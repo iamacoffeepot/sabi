@@ -46,6 +46,8 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
         format!("--sysroot={}", unwind_sysroot.display()),
         "-Cpanic=unwind".to_owned(),
         format!("-Clink-arg=-zstack-size={COMPILER_STACK_BYTES}"),
+        // The one mutable global, exported so that a runner keeping a snapshot of the program can read and restore it.
+        "-Clink-arg=--export=__stack_pointer".to_owned(),
         MODULE_CODEGEN_FLAG.to_owned(),
         PROGRAM_TARGET_FEATURES.to_owned(),
         format!("-Ccodegen-units={MODULE_CODEGEN_UNITS}"),
