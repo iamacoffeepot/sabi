@@ -1,0 +1,114 @@
+# 0131-wasm-simd128-vectors-move-whole: with simd128 on a WASM target, a 128-bit vector is loaded, stored and copied as one i8x16.
+# Applies on top of 0130. Its commits, oldest first:
+#   rustc_codegen_cranelift: one memory type for 128-bit vectors, and vector copies, under simd128
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+index a54223e..4cde3ee 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+@@ -31,6 +31,7 @@ macro_rules! intrinsic_args {
+ use rustc_target::spec::PanicStrategy;
+ 
+ pub(crate) use self::llvm::codegen_llvm_intrinsic_call;
++pub(crate) use self::simd_vector::copy_vector;
+ use crate::cast::clif_intcast;
+ use crate::codegen_f16_f128;
+ use crate::debuginfo::EXCEPTION_HANDLER_CATCH;
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd_vector.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_vector.rs
+index 365ae1a..5e4c75d 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/simd_vector.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_vector.rs
+@@ -15,7 +15,7 @@
+ //! instruction the intrinsic is named after, or the instruction rustc's LLVM backend selects
+ //! for the portable `simd_*` intrinsic.
+ 
+-use cranelift_codegen::ir::ConstantData;
++use cranelift_codegen::ir::{ConstantData, Endianness};
+ use rustc_middle::ty::GenericArgsRef;
+ use rustc_middle::ty::consts::ConstExt;
+ use rustc_span::{Spanned, Symbol, sym};
+@@ -98,15 +98,55 @@ fn constant_index<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, operand: &Spanned<mir::Op
+     Some(scalar.to_u32())
+ }
+ 
++/// The one type a 128-bit vector is loaded and stored as. Every vector access of a SIMD value's
++/// memory has this type, whatever its lanes, so that the memory reads as one piece; the lanes an
++/// instruction needs are a `bitcast` away, which a WASM lowering writes as nothing.
++const MEMORY_TYPE: Type = types::I8X16;
++
++/// Reinterprets a vector as another of the same width, lanes in little-endian order.
++fn reinterpret(fx: &mut FunctionCx<'_, '_, '_>, value: Value, ty: Type) -> Value {
++    if fx.bcx.func.dfg.value_type(value) == ty {
++        return value;
++    }
++    fx.bcx.ins().bitcast(ty, MemFlagsData::new().with_endianness(Endianness::Little), value)
++}
++
+ /// Loads a SIMD value as one vector of type `ty`.
+ fn load<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, value: CValue<'tcx>, ty: Type) -> Value {
+     let (pointer, _) = value.force_stack(fx);
+-    pointer.load(fx, ty, MemFlagsData::new().with_notrap())
++    let bytes = pointer.load(fx, MEMORY_TYPE, MemFlagsData::new().with_notrap());
++    reinterpret(fx, bytes, ty)
+ }
+ 
+ /// Stores a vector as the whole of a SIMD result.
+ fn store<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, ret: CPlace<'tcx>, value: Value) {
+-    ret.to_ptr().store(fx, value, MemFlagsData::new().with_notrap());
++    let bytes = reinterpret(fx, value, MEMORY_TYPE);
++    ret.to_ptr().store(fx, bytes, MemFlagsData::new().with_notrap());
++}
++
++/// Copies a 128-bit SIMD value, or a value of another type to or from one, as one vector load and
++/// store, when the function may use `simd128`; returns `false` having written nothing otherwise.
++/// Without it, a copy is a few integer moves (`emit_small_memory_copy`), and a vector local
++/// written by them and read by vector loads would stay in memory.
++pub(crate) fn copy_vector<'tcx>(
++    fx: &mut FunctionCx<'_, '_, 'tcx>,
++    from: Pointer,
++    from_layout: TyAndLayout<'tcx>,
++    to: Pointer,
++    to_layout: TyAndLayout<'tcx>,
++) -> bool {
++    let whole = from_layout.size.bytes() == 16 && to_layout.size.bytes() == 16;
++    if !whole || !simd128_enabled(fx) {
++        return false;
++    }
++    let vector = vector_of(fx, from_layout.ty).is_some() || vector_of(fx, to_layout.ty).is_some();
++    if !vector {
++        return false;
++    }
++    let flags = MemFlagsData::new().with_notrap();
++    let bytes = from.load(fx, MEMORY_TYPE, flags);
++    to.store(fx, bytes, flags);
++    true
+ }
+ 
+ /// Writes a scalar result.
+@@ -132,8 +172,8 @@ fn shuffle<'tcx>(
+             bytes.push(u8::try_from(index * lane_bytes + byte).unwrap());
+         }
+     }
+-    let x = load(fx, x, types::I8X16);
+-    let y = load(fx, y, types::I8X16);
++    let x = load(fx, x, MEMORY_TYPE);
++    let y = load(fx, y, MEMORY_TYPE);
+     let mask = fx.bcx.func.dfg.immediates.push(ConstantData::from(bytes));
+     let res = fx.bcx.ins().shuffle(x, y, mask);
+     store(fx, ret, res);
+diff --git a/compiler/rustc_codegen_cranelift/src/value_and_place.rs b/compiler/rustc_codegen_cranelift/src/value_and_place.rs
+index 440ae9c..796ad86 100644
+--- a/compiler/rustc_codegen_cranelift/src/value_and_place.rs
++++ b/compiler/rustc_codegen_cranelift/src/value_and_place.rs
+@@ -627,6 +627,12 @@ fn transmute_scalar<'tcx>(
+                             _ => {}
+                         }
+ 
++                        // rustc-programs: with WASM's `simd128`, a 128-bit vector moves as one
++                        // vector (`intrinsics/simd_vector.rs`).
++                        if crate::intrinsics::copy_vector(fx, from_ptr, from.layout(), to_ptr, dst_layout) {
++                            return;
++                        }
++
+                         let from_addr = from_ptr.get_addr(fx);
+                         let to_addr = to_ptr.get_addr(fx);
+                         let src_layout = from.1;

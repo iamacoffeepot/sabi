@@ -1,0 +1,5 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:552-574"
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole; metadata only. The object's `target_features` section lists the features the code may use, and the linker records them in the linked module (`verify browser-surface` reads them there). The objects declared only the fixed list the emit program passes, so a module whose user code is written with `v128` instructions (rust patch 0130) did not say it needs `simd128`. A function with a value of a vector type, read from its instructions before it is lowered, now adds `simd128` to the object's features, as an LLVM object compiled with the feature declares it. A unit with no vector value is unchanged."
+filled_by = "patches/clif-to-wasm/0017-vector-functions-declare-simd128.patch"
+guarded_by = "the 25 simd128 corpus programs (their linked modules list `+simd128`), digest identity without simd128"
+upstream_candidate = true
