@@ -29,8 +29,12 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use wasm_rustc_contracts::{Module, Tag};
 use wasm_rustc_digest::Digest;
-use wasm_rustc_run::{Mode, Outcome, Request, command_flags, engine_settings, exec_command, load, run};
+use wasm_rustc_run::{CommandEnd, Mode, Outcome, Request, command_flags, engine_settings, exec_command, load, run};
 use wasm_rustc_store::Store;
+
+/// The exit status of `exec` for a module that trapped: the Wasmtime command's, so that results recorded with it
+/// (the frozen tests/ui run slice: `native-run=exit-134`) read the same.
+const TRAPPED_STATUS: u8 = 134;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -203,10 +207,27 @@ fn admit(arguments: &[String]) -> ExitCode {
     }
 }
 
-/// `wasm-rustc-run exec <module.wasm> [--] [args...]`: runs a compiled `wasm32-wasip1` command module.
+/// `wasm-rustc-run exec [--env NAME=VALUE]... <module.wasm> [--] [args...]`: runs a compiled `wasm32-wasip1` command
+/// module with only the variables `--env` gives (a name given twice keeps the last value). Its standard output and
+/// error are written as it wrote them, a trap's included; a trap then adds one last line to standard error,
+/// `wasm-rustc-run: trapped reason=<trap code>`, and exits 134, the status the Wasmtime command gives a trap.
 fn exec(arguments: &[String]) -> ExitCode {
-    let Some((path, rest)) = arguments.split_first() else {
-        eprintln!("usage: wasm-rustc-run exec <module.wasm> [--] [args...]");
+    let usage = "usage: wasm-rustc-run exec [--env NAME=VALUE]... <module.wasm> [--] [args...]";
+    let mut environment: Vec<(String, String)> = Vec::new();
+    let mut rest = arguments;
+    while let [flag, value, after @ ..] = rest
+        && flag == "--env"
+    {
+        let Some((name, value)) = value.split_once('=') else {
+            eprintln!("{usage}");
+            return ExitCode::from(2);
+        };
+        environment.retain(|(given, _)| given != name);
+        environment.push((name.to_owned(), value.to_owned()));
+        rest = after;
+    }
+    let Some((path, rest)) = rest.split_first() else {
+        eprintln!("{usage}");
         return ExitCode::from(2);
     };
     let guest_args = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest);
@@ -217,11 +238,17 @@ fn exec(arguments: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match exec_command(&bytes, guest_args, None) {
+    match exec_command(&bytes, guest_args, &environment, None) {
         Ok(outcome) => {
             let _ = io::stdout().write_all(&outcome.stdout);
             let _ = io::stderr().write_all(&outcome.stderr);
-            ExitCode::from(u8::try_from(outcome.exit_code).unwrap_or(1))
+            match outcome.end {
+                CommandEnd::Exited(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+                CommandEnd::Trapped { reason } => {
+                    eprintln!("wasm-rustc-run: trapped reason={reason}");
+                    ExitCode::from(TRAPPED_STATUS)
+                }
+            }
         }
         Err(error) => {
             eprintln!("wasm-rustc-run: {error}");

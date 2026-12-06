@@ -126,11 +126,25 @@ fn classify_probe_error(error: &wasmtime::Error, fuel: u64) -> Result<ProbeOutco
     Err(format!("wasmtime failed without a trap: {error:#}"))
 }
 
+/// How a `wasm32-wasip1` command module ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// It returned from `_start` (`0`) or called `proc_exit`.
+    Exited(u32),
+    /// It trapped (a Rust panic under `panic=abort` ends so). `reason` is the trap's code as Wasmtime words it,
+    /// never the backtrace: the backtrace names function offsets and the module's own name, which differ between
+    /// two builds of one program, so a comparison of two modules would always find it different.
+    Trapped {
+        /// The trap code's text, such as ``wasm `unreachable` instruction executed``.
+        reason: String,
+    },
+}
+
 /// Captured output of executing a `wasm32-wasip1` command module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutcome {
-    /// Guest exit code (`0` on clean return or `proc_exit(0)`).
-    pub exit_code: u32,
+    /// How it ended.
+    pub end: CommandEnd,
     /// Captured standard output bytes.
     pub stdout: Vec<u8>,
     /// Captured standard error bytes.
@@ -160,24 +174,37 @@ impl io::Write for SharedBuffer {
     }
 }
 
-/// Executes a `wasm32-wasip1` command module (`_start`) under the runner's exact engine settings.
+/// Executes a `wasm32-wasip1` command module (`_start`) under the runner's exact engine settings, with `args` after
+/// the program name it already has and `environment` as its only variables.
 ///
 /// # Errors
 ///
-/// Returns an error if the module fails to compile, instantiate, or traps without calling `proc_exit`.
-pub fn exec_command(module_bytes: &[u8], args: &[String], fuel: Option<u64>) -> Result<CommandOutcome, String> {
+/// Returns an error if the module fails to compile or instantiate. A trap is an outcome, with what the module
+/// wrote before it.
+pub fn exec_command(
+    module_bytes: &[u8],
+    args: &[String],
+    environment: &[(String, String)],
+    fuel: Option<u64>,
+) -> Result<CommandOutcome, String> {
     let bytes = module_bytes.to_vec();
     let extra = args.to_vec();
+    let variables = environment.to_vec();
     thread::Builder::new()
         .name("wasm-rustc-exec".to_owned())
         .stack_size(THREAD_STACK_BYTES)
-        .spawn(move || exec_command_inner(&bytes, &extra, fuel))
+        .spawn(move || exec_command_inner(&bytes, &extra, &variables, fuel))
         .map_err(|error| format!("starting exec thread: {error}"))?
         .join()
         .unwrap_or_else(|_| Err("exec thread panicked".to_owned()))
 }
 
-fn exec_command_inner(module_bytes: &[u8], args: &[String], fuel: Option<u64>) -> Result<CommandOutcome, String> {
+fn exec_command_inner(
+    module_bytes: &[u8],
+    args: &[String],
+    environment: &[(String, String)],
+    fuel: Option<u64>,
+) -> Result<CommandOutcome, String> {
     let limits = Limits { fuel, memory_limit_bytes: None };
     let engine = engine::engine(limits).map_err(|fault| format!("building exec engine: {}", fault.detail))?;
     let module = Module::new(&engine, module_bytes).map_err(|error| format!("compiling module: {error:#}"))?;
@@ -188,6 +215,9 @@ fn exec_command_inner(module_bytes: &[u8], args: &[String], fuel: Option<u64>) -
         Wasi::new(Files::new(), Box::new(io::empty()), Box::new(stdout_buf.clone()), Box::new(stderr_buf.clone()));
     for arg in args {
         wasi.argument(arg);
+    }
+    for (name, value) in environment {
+        wasi.variable(name, value);
     }
 
     let state = engine::State::new(wasi, None);
@@ -204,13 +234,14 @@ fn exec_command_inner(module_bytes: &[u8], args: &[String], fuel: Option<u64>) -
         .get_typed_func::<(), ()>(&mut store, "_start")
         .map_err(|error| format!("missing `_start` export: {error:#}"))?;
 
-    let exit_code = match entry.call(&mut store, ()) {
-        Ok(()) => 0,
-        Err(error) => match error.downcast_ref::<Exit>() {
-            Some(Exit(code)) => *code,
-            None => return Err(format!("module trapped: {error:#}")),
+    let end = match entry.call(&mut store, ()) {
+        Ok(()) => CommandEnd::Exited(0),
+        Err(error) => match (error.downcast_ref::<Exit>(), error.downcast_ref::<Trap>()) {
+            (Some(Exit(code)), _) => CommandEnd::Exited(*code),
+            (None, Some(trap)) => CommandEnd::Trapped { reason: trap.to_string() },
+            (None, None) => return Err(format!("module failed without a trap: {error:#}")),
         },
     };
 
-    Ok(CommandOutcome { exit_code, stdout: stdout_buf.take(), stderr: stderr_buf.take() })
+    Ok(CommandOutcome { end, stdout: stdout_buf.take(), stderr: stderr_buf.take() })
 }
