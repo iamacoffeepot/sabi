@@ -1,0 +1,659 @@
+# 0115-simd-intrinsic-checks: the LLVM backend's SIMD intrinsic checks and E0511 diagnostics, before lowering; local layouts at their spans.
+# Applies on top of 0114. Its commits, oldest first:
+#   rustc_codegen_cranelift: check SIMD intrinsic calls as rustc_codegen_llvm does, with its diagnostics
+#   rustc_codegen_cranelift: compute every local's layout at its span before codegen, as rustc_codegen_ssa does
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+index 4fd2738..1106937 100644
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -49,6 +49,22 @@ pub fn codegen_fn<'tcx>(
+     let _timer = tcx.prof.generic_activity_with_arg("codegen fn", &*symbol_name);
+ 
+     let mir = tcx.instance_mir(instance.def);
++
++    // rustc-programs: as `rustc_codegen_ssa`'s `codegen_mir`, the function's ABI and then the layout of
++    // every local, each at its declaration's span, are computed before any code. A layout error (a SIMD
++    // type of zero or too many lanes) is then reported where the LLVM backend reports it: at the local,
++    // not at a dummy span from the first unspanned `layout_of`, and before the MIR guard below exists,
++    // so a fatal error does not print the function's MIR.
++    let fn_abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
++    for decl in mir.local_decls.iter() {
++        let ty = instance.instantiate_mir_and_normalize_erasing_regions(
++            tcx,
++            ty::TypingEnv::fully_monomorphized(),
++            ty::EarlyBinder::bind(tcx, decl.ty),
++        );
++        FullyMonomorphizedLayoutCx(tcx).spanned_layout_of(ty, decl.source_info.span);
++    }
++
+     let _mir_guard = crate::PrintOnPanic(|| {
+         let mut buf = Vec::new();
+         with_no_trimmed_paths!({
+@@ -79,8 +95,6 @@ pub fn codegen_fn<'tcx>(
+     let block_map: IndexVec<BasicBlock, Block> =
+         (0..mir.basic_blocks.len()).map(|_| bcx.create_block()).collect();
+ 
+-    let fn_abi = FullyMonomorphizedLayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
+-
+     // Make FunctionCx
+     let target_config = module.target_config();
+     let pointer_type = target_config.pointer_type();
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+index 792a340..cd3149b 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/mod.rs
+@@ -17,6 +17,7 @@ mod llvm_aarch64;
+ mod llvm_wasm;
+ mod llvm_x86;
+ mod simd;
++mod simd_check;
+ 
+ use cranelift_codegen::ir::{
+     AtomicRmwOp, BlockArg, ExceptionTableData, ExceptionTableItem, ExceptionTag,
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+index 50505af..5dd72ac 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd.rs
+@@ -28,6 +28,15 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+     target: BasicBlock,
+     span: Span,
+ ) {
++    // rustc-programs: the LLVM backend's checks of the call's types and constant indices come first,
++    // with its diagnostics (E0511). A call that fails one is skipped, as there, so codegen goes on and
++    // reports every bad call; before, many of these calls panicked or built invalid Cranelift IR.
++    if super::simd_check::check_simd_intrinsic(fx, intrinsic, generic_args, args, ret.layout().ty, span).is_err() {
++        // Prevent verifier error
++        fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
++        return;
++    }
++
+     match intrinsic {
+         sym::simd_as | sym::simd_cast => {
+             intrinsic_args!(fx, args => (a); intrinsic);
+@@ -894,6 +903,10 @@ pub(super) fn codegen_simd_intrinsic_call<'tcx>(
+             // (4 bytes from a `[u8; 3]`), and has no Cranelift type past 16 bytes (more than 128 lanes).
+             let endian = fx.tcx.sess.target.endian;
+             let m = match m.layout().ty.kind() {
++                // rustc-programs: a signed mask of that width is accepted, as by LLVM's path.
++                ty::Int(i) if i.bit_width() == Some(expected_int_bits) => {
++                    BitmaskMask::Int(m.load_scalar(fx))
++                }
+                 ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {
+                     BitmaskMask::Int(m.load_scalar(fx))
+                 }
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs
+new file mode 100644
+index 0000000..4fdb546
+--- /dev/null
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/simd_check.rs
+@@ -0,0 +1,570 @@
++//! rustc-programs: the type and index checks of `rustc_codegen_llvm`'s `generic_simd_intrinsic`
++//! (`rustc_codegen_llvm/src/intrinsic.rs`), made before a SIMD intrinsic call is lowered.
++//!
++//! Each check is the LLVM backend's, in its order, and fails with its `InvalidMonomorphization`
++//! diagnostic (E0511) at the call's span. A failed check skips that call and codegen goes on, as the
++//! LLVM backend does, so every bad call in the crate is reported. The checks read only the call's
++//! monomorphized operand and return types and its constant operands; nothing is built here.
++//!
++//! Left out: the scalable-vector arms (no wasm type is one) and the checks LLVM makes with
++//! `span_bug!` (`simd_arith_offset`, an unknown name), which are compiler bugs and not diagnostics.
++
++use rustc_codegen_ssa::diagnostics::{ExpectedPointerMutability, InvalidMonomorphization};
++use rustc_middle::mir::interpret::{ConstValue, alloc_range, read_target_uint};
++use rustc_span::ErrorGuaranteed;
++
++use super::*;
++use crate::prelude::*;
++
++pub(super) fn check_simd_intrinsic<'tcx>(
++    fx: &mut FunctionCx<'_, '_, 'tcx>,
++    name: Symbol,
++    generic_args: GenericArgsRef<'tcx>,
++    args: &[Spanned<mir::Operand<'tcx>>],
++    ret_ty: Ty<'tcx>,
++    span: Span,
++) -> Result<(), ErrorGuaranteed> {
++    let tcx = fx.tcx;
++    let arg_tys: Vec<Ty<'tcx>> =
++        args.iter().map(|arg| fx.monomorphize(arg.node.ty(fx.mir, tcx))).collect();
++
++    macro_rules! require {
++        ($cond:expr, $diag:expr) => {
++            if !$cond {
++                return Err(tcx.dcx().emit_err($diag));
++            }
++        };
++    }
++
++    macro_rules! require_simd {
++        ($ty:expr, $variant:ident) => {{
++            let ty = $ty;
++            require!(ty.is_simd(), InvalidMonomorphization::$variant { span, name, ty });
++            ty.simd_size_and_type(tcx)
++        }};
++    }
++
++    let is_int = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Int(_) | ty::Uint(_));
++    let is_u8_array_of = |ty: Ty<'tcx>, bytes: u64| match ty.kind() {
++        ty::Array(elem, len) => {
++            matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
++                && len.try_to_target_usize(tcx).expect("expected monomorphic const in codegen") == bytes
++        }
++        _ => false,
++    };
++
++    if name == sym::simd_select_bitmask {
++        let (len, _) = require_simd!(arg_tys[1], SimdArgument);
++        let expected_int_bits = len.max(8).next_power_of_two();
++        let expected_bytes = len.div_ceil(8);
++        let mask_ty = arg_tys[0];
++        let accepted = match mask_ty.kind() {
++            ty::Int(i) => i.bit_width() == Some(expected_int_bits),
++            ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
++            _ => is_u8_array_of(mask_ty, expected_bytes),
++        };
++        require!(
++            accepted,
++            InvalidMonomorphization::InvalidBitmask { span, name, mask_ty, expected_int_bits, expected_bytes }
++        );
++        return Ok(());
++    }
++
++    if name == sym::simd_splat {
++        let (_, out_ty) = require_simd!(ret_ty, SimdReturn);
++        require!(
++            arg_tys[0] == out_ty,
++            InvalidMonomorphization::ExpectedVectorElementType {
++                span,
++                name,
++                expected_element: out_ty,
++                vector_type: ret_ty,
++            }
++        );
++        return Ok(());
++    }
++
++    // Every intrinsic below takes a SIMD vector as its first argument.
++    let (in_len, in_elem) = require_simd!(arg_tys[0], SimdInput);
++    let in_ty = arg_tys[0];
++
++    match name {
++        sym::simd_eq | sym::simd_ne | sym::simd_lt | sym::simd_le | sym::simd_gt | sym::simd_ge => {
++            let (out_len, out_ty) = require_simd!(ret_ty, SimdReturn);
++            require!(
++                in_len == out_len,
++                InvalidMonomorphization::ReturnLengthInputType { span, name, in_len, in_ty, ret_ty, out_len }
++            );
++            require!(is_int(out_ty), InvalidMonomorphization::ReturnIntegerType { span, name, ret_ty, out_ty });
++        }
++
++        sym::simd_shuffle_const_generic => {
++            let idx = generic_args[2].expect_const().to_branch();
++            let n = idx.len() as u64;
++            let (out_len, out_ty) = require_simd!(ret_ty, SimdReturn);
++            require!(
++                out_len == n,
++                InvalidMonomorphization::ReturnLength { span, name, in_len: n, ret_ty, out_len }
++            );
++            require!(
++                in_elem == out_ty,
++                InvalidMonomorphization::ReturnElement { span, name, in_elem, in_ty, ret_ty, out_ty }
++            );
++            // As LLVM's: every index out of bounds is reported, not only the first.
++            let total_len = in_len * 2;
++            let mut failed = None;
++            for (arg_idx, val) in idx.iter().enumerate() {
++                let idx = val.to_leaf().to_i32();
++                if idx >= i32::try_from(total_len).unwrap() {
++                    failed = Some(tcx.dcx().emit_err(InvalidMonomorphization::SimdIndexOutOfBounds {
++                        span,
++                        name,
++                        arg_idx: arg_idx as u64,
++                        total_len: total_len.into(),
++                    }));
++                }
++            }
++            if let Some(error) = failed {
++                return Err(error);
++            }
++        }
++
++        sym::simd_shuffle => {
++            let idx_ty = arg_tys[2];
++            let idx_is_u32_vector =
++                idx_ty.is_simd() && matches!(idx_ty.simd_size_and_type(tcx).1.kind(), ty::Uint(ty::UintTy::U32));
++            require!(idx_is_u32_vector, InvalidMonomorphization::SimdShuffle { span, name, ty: idx_ty });
++            let n = idx_ty.simd_size_and_type(tcx).0;
++            let (out_len, out_ty) = require_simd!(ret_ty, SimdReturn);
++            require!(
++                out_len == n,
++                InvalidMonomorphization::ReturnLength { span, name, in_len: n, ret_ty, out_len }
++            );
++            require!(
++                in_elem == out_ty,
++                InvalidMonomorphization::ReturnElement { span, name, in_elem, in_ty, ret_ty, out_ty }
++            );
++            let total_len = u128::from(in_len) * 2;
++            if let Some(indices) = shuffle_indices(fx, &args[2].node, n) {
++                for (arg_idx, idx) in indices.into_iter().enumerate() {
++                    require!(
++                        idx < total_len,
++                        InvalidMonomorphization::SimdIndexOutOfBounds {
++                            span,
++                            name,
++                            arg_idx: arg_idx as u64,
++                            total_len,
++                        }
++                    );
++                }
++            }
++        }
++
++        sym::simd_insert | sym::simd_insert_dyn => {
++            require!(
++                in_elem == arg_tys[2],
++                InvalidMonomorphization::InsertedType { span, name, in_elem, in_ty, out_ty: arg_tys[2] }
++            );
++            if name == sym::simd_insert
++                && let Some(idx) = constant_index(fx, &args[1].node)
++            {
++                require!(
++                    idx < in_len.into(),
++                    InvalidMonomorphization::SimdIndexOutOfBounds {
++                        span,
++                        name,
++                        arg_idx: 1,
++                        total_len: in_len.into(),
++                    }
++                );
++            }
++        }
++
++        sym::simd_extract | sym::simd_extract_dyn => {
++            require!(ret_ty == in_elem, InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty });
++            if name == sym::simd_extract
++                && let Some(idx) = constant_index(fx, &args[1].node)
++            {
++                require!(
++                    idx < in_len.into(),
++                    InvalidMonomorphization::SimdIndexOutOfBounds {
++                        span,
++                        name,
++                        arg_idx: 1,
++                        total_len: in_len.into(),
++                    }
++                );
++            }
++        }
++
++        sym::simd_select => {
++            let (m_elem_ty, m_len) = (in_elem, in_len);
++            let (v_len, _) = require_simd!(arg_tys[1], SimdArgument);
++            require!(m_len == v_len, InvalidMonomorphization::MismatchedLengths { span, name, m_len, v_len });
++            require!(is_int(m_elem_ty), InvalidMonomorphization::MaskWrongElementType { span, name, ty: m_elem_ty });
++        }
++
++        sym::simd_bitmask => {
++            let expected_int_bits = in_len.max(8).next_power_of_two();
++            let expected_bytes = in_len.div_ceil(8);
++            require!(is_int(in_elem), InvalidMonomorphization::MaskWrongElementType { span, name, ty: in_elem });
++            let accepted = match ret_ty.kind() {
++                ty::Uint(i) => i.bit_width() == Some(expected_int_bits),
++                _ => is_u8_array_of(ret_ty, expected_bytes),
++            };
++            require!(
++                accepted,
++                InvalidMonomorphization::CannotReturn { span, name, ret_ty, expected_int_bits, expected_bytes }
++            );
++        }
++
++        sym::simd_ceil
++        | sym::simd_fabs
++        | sym::simd_fcos
++        | sym::simd_fexp2
++        | sym::simd_fexp
++        | sym::simd_flog10
++        | sym::simd_flog2
++        | sym::simd_flog
++        | sym::simd_floor
++        | sym::simd_fma
++        | sym::simd_fsin
++        | sym::simd_fsqrt
++        | sym::simd_relaxed_fma
++        | sym::simd_round
++        | sym::simd_round_ties_even
++        | sym::simd_trunc => {
++            require!(
++                matches!(in_elem.kind(), ty::Float(_)),
++                InvalidMonomorphization::BasicFloatType { span, name, ty: in_ty }
++            );
++        }
++
++        sym::simd_gather => {
++            let (_, element_ty0) = require_simd!(in_ty, SimdFirst);
++            let (out_len, element_ty1) = require_simd!(arg_tys[1], SimdSecond);
++            let (out_len2, element_ty2) = require_simd!(arg_tys[2], SimdThird);
++            require_simd!(ret_ty, SimdReturn);
++            require!(
++                in_len == out_len,
++                InvalidMonomorphization::SecondArgumentLength {
++                    span,
++                    name,
++                    in_len,
++                    in_ty,
++                    arg_ty: arg_tys[1],
++                    out_len
++                }
++            );
++            require!(
++                in_len == out_len2,
++                InvalidMonomorphization::ThirdArgumentLength {
++                    span,
++                    name,
++                    in_len,
++                    in_ty,
++                    arg_ty: arg_tys[2],
++                    out_len: out_len2
++                }
++            );
++            require!(ret_ty == in_ty, InvalidMonomorphization::ExpectedReturnType { span, name, in_ty, ret_ty });
++            require!(
++                matches!(
++                    *element_ty1.kind(),
++                    ty::RawPtr(p_ty, _) if p_ty == in_elem && p_ty.kind() == element_ty0.kind()
++                ),
++                InvalidMonomorphization::ExpectedElementType {
++                    span,
++                    name,
++                    expected_element: element_ty1,
++                    second_arg: arg_tys[1],
++                    in_elem,
++                    in_ty,
++                    mutability: ExpectedPointerMutability::Not,
++                }
++            );
++            require!(
++                is_int(element_ty2),
++                InvalidMonomorphization::MaskWrongElementType { span, name, ty: element_ty2 }
++            );
++        }
++
++        sym::simd_masked_load | sym::simd_masked_store => {
++            let is_load = name == sym::simd_masked_load;
++            let (mask_ty, mask_len, mask_elem) = (in_ty, in_len, in_elem);
++            let pointer_ty = arg_tys[1];
++            let values_ty = arg_tys[2];
++            let (values_len, values_elem) = require_simd!(values_ty, SimdThird);
++            if is_load {
++                require_simd!(ret_ty, SimdReturn);
++            }
++            require!(
++                values_len == mask_len,
++                InvalidMonomorphization::ThirdArgumentLength {
++                    span,
++                    name,
++                    in_len: mask_len,
++                    in_ty: mask_ty,
++                    arg_ty: values_ty,
++                    out_len: values_len
++                }
++            );
++            if is_load {
++                require!(
++                    ret_ty == values_ty,
++                    InvalidMonomorphization::ExpectedReturnType { span, name, in_ty: values_ty, ret_ty }
++                );
++            }
++            let pointer_matches = match *pointer_ty.kind() {
++                ty::RawPtr(p_ty, p_mutbl) => {
++                    p_ty == values_elem && p_ty.kind() == values_elem.kind() && (is_load || p_mutbl.is_mut())
++                }
++                _ => false,
++            };
++            let mutability = if is_load { ExpectedPointerMutability::Not } else { ExpectedPointerMutability::Mut };
++            require!(
++                pointer_matches,
++                InvalidMonomorphization::ExpectedElementType {
++                    span,
++                    name,
++                    expected_element: values_elem,
++                    second_arg: pointer_ty,
++                    in_elem: values_elem,
++                    in_ty: values_ty,
++                    mutability,
++                }
++            );
++            require!(is_int(mask_elem), InvalidMonomorphization::MaskWrongElementType { span, name, ty: mask_elem });
++        }
++
++        sym::simd_scatter => {
++            let (_, element_ty0) = require_simd!(in_ty, SimdFirst);
++            let (element_len1, element_ty1) = require_simd!(arg_tys[1], SimdSecond);
++            let (element_len2, element_ty2) = require_simd!(arg_tys[2], SimdThird);
++            require!(
++                in_len == element_len1,
++                InvalidMonomorphization::SecondArgumentLength {
++                    span,
++                    name,
++                    in_len,
++                    in_ty,
++                    arg_ty: arg_tys[1],
++                    out_len: element_len1
++                }
++            );
++            require!(
++                in_len == element_len2,
++                InvalidMonomorphization::ThirdArgumentLength {
++                    span,
++                    name,
++                    in_len,
++                    in_ty,
++                    arg_ty: arg_tys[2],
++                    out_len: element_len2
++                }
++            );
++            require!(
++                matches!(
++                    *element_ty1.kind(),
++                    ty::RawPtr(p_ty, p_mutbl)
++                        if p_ty == in_elem && p_mutbl.is_mut() && p_ty.kind() == element_ty0.kind()
++                ),
++                InvalidMonomorphization::ExpectedElementType {
++                    span,
++                    name,
++                    expected_element: element_ty1,
++                    second_arg: arg_tys[1],
++                    in_elem,
++                    in_ty,
++                    mutability: ExpectedPointerMutability::Mut,
++                }
++            );
++            require!(
++                is_int(element_ty2),
++                InvalidMonomorphization::MaskWrongElementType { span, name, ty: element_ty2 }
++            );
++        }
++
++        sym::simd_reduce_add_ordered
++        | sym::simd_reduce_mul_ordered
++        | sym::simd_reduce_add_unordered
++        | sym::simd_reduce_mul_unordered => {
++            require!(ret_ty == in_elem, InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty });
++            let ordered = matches!(name, sym::simd_reduce_add_ordered | sym::simd_reduce_mul_ordered);
++            match in_elem.kind() {
++                ty::Int(_) | ty::Uint(_) => {}
++                ty::Float(f) => {
++                    // An unordered float reduction starts from an identity of 32 or 64 bits only.
++                    let size = f.bit_width();
++                    require!(
++                        ordered || size == 32 || size == 64,
++                        InvalidMonomorphization::UnsupportedSymbolOfSize {
++                            span,
++                            name,
++                            symbol: name,
++                            in_ty,
++                            in_elem,
++                            size,
++                            ret_ty
++                        }
++                    );
++                }
++                _ => require!(
++                    false,
++                    InvalidMonomorphization::UnsupportedSymbol { span, name, symbol: name, in_ty, in_elem, ret_ty }
++                ),
++            }
++        }
++
++        // No float min or max: the LLVM backend refuses them.
++        sym::simd_reduce_min | sym::simd_reduce_max => {
++            require!(ret_ty == in_elem, InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty });
++            require!(
++                is_int(in_elem),
++                InvalidMonomorphization::UnsupportedSymbol { span, name, symbol: name, in_ty, in_elem, ret_ty }
++            );
++        }
++
++        sym::simd_reduce_and | sym::simd_reduce_or | sym::simd_reduce_xor => {
++            require!(ret_ty == in_elem, InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty });
++            require!(
++                is_int(in_elem),
++                InvalidMonomorphization::UnsupportedSymbol { span, name, symbol: name, in_ty, in_elem, ret_ty }
++            );
++        }
++
++        sym::simd_reduce_all | sym::simd_reduce_any => {
++            require!(
++                is_int(in_elem),
++                InvalidMonomorphization::UnsupportedSymbol { span, name, symbol: name, in_ty, in_elem, ret_ty }
++            );
++        }
++
++        sym::simd_cast_ptr | sym::simd_expose_provenance | sym::simd_with_exposed_provenance => {
++            let (out_len, out_elem) = require_simd!(ret_ty, SimdReturn);
++            require!(
++                in_len == out_len,
++                InvalidMonomorphization::ReturnLengthInputType { span, name, in_len, in_ty, ret_ty, out_len }
++            );
++            let thin_pointer = |elem: Ty<'tcx>| match elem.kind() {
++                ty::RawPtr(p_ty, _) => Some(
++                    p_ty.ptr_metadata_ty(tcx, |ty| {
++                        tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), ty)
++                    })
++                    .is_unit(),
++                ),
++                _ => None,
++            };
++            let is_usize = |elem: Ty<'tcx>| matches!(elem.kind(), ty::Uint(ty::UintTy::Usize));
++            match name {
++                sym::simd_cast_ptr => {
++                    for ty in [in_elem, out_elem] {
++                        let Some(thin) = thin_pointer(ty) else {
++                            return Err(tcx.dcx().emit_err(InvalidMonomorphization::ExpectedPointer { span, name, ty }));
++                        };
++                        require!(thin, InvalidMonomorphization::CastWidePointer { span, name, ty });
++                    }
++                }
++                sym::simd_expose_provenance => {
++                    require!(
++                        in_elem.is_raw_ptr(),
++                        InvalidMonomorphization::ExpectedPointer { span, name, ty: in_elem }
++                    );
++                    require!(is_usize(out_elem), InvalidMonomorphization::ExpectedUsize { span, name, ty: out_elem });
++                }
++                _ => {
++                    require!(is_usize(in_elem), InvalidMonomorphization::ExpectedUsize { span, name, ty: in_elem });
++                    require!(
++                        out_elem.is_raw_ptr(),
++                        InvalidMonomorphization::ExpectedPointer { span, name, ty: out_elem }
++                    );
++                }
++            }
++        }
++
++        sym::simd_cast | sym::simd_as => {
++            let (out_len, out_elem) = require_simd!(ret_ty, SimdReturn);
++            require!(
++                in_len == out_len,
++                InvalidMonomorphization::ReturnLengthInputType { span, name, in_len, in_ty, ret_ty, out_len }
++            );
++            // Casting cares about nominal type: the same element type is always a cast.
++            let numeric = |elem: Ty<'tcx>| matches!(elem.kind(), ty::Int(_) | ty::Uint(_) | ty::Float(_));
++            require!(
++                in_elem == out_elem || (numeric(in_elem) && numeric(out_elem)),
++                InvalidMonomorphization::UnsupportedCast { span, name, in_ty, in_elem, ret_ty, out_elem }
++            );
++        }
++
++        sym::simd_add
++        | sym::simd_sub
++        | sym::simd_mul
++        | sym::simd_div
++        | sym::simd_rem
++        | sym::simd_shl
++        | sym::simd_shr
++        | sym::simd_and
++        | sym::simd_or
++        | sym::simd_xor
++        | sym::simd_maximum_number_nsz
++        | sym::simd_minimum_number_nsz
++        | sym::simd_neg
++        | sym::simd_bswap
++        | sym::simd_bitreverse
++        | sym::simd_ctlz
++        | sym::simd_ctpop
++        | sym::simd_cttz
++        | sym::simd_carryless_mul
++        | sym::simd_funnel_shl
++        | sym::simd_funnel_shr => {
++            let (int, uint, float) = match name {
++                sym::simd_add | sym::simd_sub | sym::simd_mul | sym::simd_div | sym::simd_rem => (true, true, true),
++                sym::simd_maximum_number_nsz | sym::simd_minimum_number_nsz => (false, false, true),
++                sym::simd_neg => (true, false, true),
++                _ => (true, true, false),
++            };
++            let supported = match in_elem.kind() {
++                ty::Int(_) => int,
++                ty::Uint(_) => uint,
++                ty::Float(_) => float,
++                _ => false,
++            };
++            require!(supported, InvalidMonomorphization::UnsupportedOperation { span, name, in_ty, in_elem });
++        }
++
++        sym::simd_saturating_add | sym::simd_saturating_sub => {
++            require!(
++                is_int(in_elem),
++                InvalidMonomorphization::ExpectedVectorElementType {
++                    span,
++                    name,
++                    expected_element: in_elem,
++                    vector_type: in_ty
++                }
++            );
++        }
++
++        _ => {}
++    }
++
++    Ok(())
++}
++
++/// The value of a constant index operand, or `None` when it is not a constant (lowering reports that).
++fn constant_index<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>) -> Option<u128> {
++    let constant = operand.constant()?;
++    let value = crate::constant::eval_mir_constant(fx, constant).0.try_to_scalar_int()?;
++    Some(value.to_bits_unchecked())
++}
++
++/// The `n` lanes of a constant `simd_shuffle` index vector, read as lowering reads them.
++fn shuffle_indices<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, operand: &mir::Operand<'tcx>, n: u64) -> Option<Vec<u128>> {
++    let constant = operand.constant()?;
++    let ConstValue::Indirect { alloc_id, offset } = crate::constant::eval_mir_constant(fx, constant).0 else {
++        return None;
++    };
++    let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
++    let bytes = alloc.inner().get_bytes_strip_provenance(fx, alloc_range(offset, Size::from_bytes(4 * n))).ok()?;
++    let endian = fx.tcx.data_layout.endian;
++    bytes.chunks_exact(4).map(|lane| read_target_uint(endian, lane).ok()).collect()
++}
