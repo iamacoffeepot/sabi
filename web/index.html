@@ -29,6 +29,14 @@
           <option value="s">-Os</option>
         </select>
       </label>
+      <label class="select-group" title="Control -C strip passed to link.wasm (libwild)">
+        <span>Strip</span>
+        <select id="strip-select">
+          <option value="debuginfo" selected>debuginfo</option>
+          <option value="symbols">symbols</option>
+          <option value="none">none</option>
+        </select>
+      </label>
       <button id="run-btn" class="btn btn-run" disabled>
         <span class="btn-icon">▶</span>
         <span id="run-btn-label">Loading…</span>

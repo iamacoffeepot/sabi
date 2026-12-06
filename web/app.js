@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 
 const presetSelect = $('preset-select');
 const optSelect = $('opt-select');
+const stripSelect = $('strip-select');
 const runBtn = $('run-btn');
 const runBtnLabel = $('run-btn-label');
 const downloadBtn = $('download-btn');
@@ -805,6 +806,7 @@ function triggerCompile() {
     root: rootFile,
     crateName,
     optLevel: optSelect.value,
+    strip: stripSelect.value,
   });
 }
 
@@ -817,6 +819,12 @@ for (const [key, preset] of Object.entries(PRESETS)) {
 }
 
 presetSelect.addEventListener('change', () => loadPreset(presetSelect.value, true));
+optSelect.addEventListener('change', () => {
+  if (compilerReady && !compiling) triggerCompile();
+});
+stripSelect.addEventListener('change', () => {
+  if (compilerReady && !compiling) triggerCompile();
+});
 runBtn.addEventListener('click', triggerCompile);
 bootLoadBtn.addEventListener('click', startCompilerDownload);
 clearConsoleBtn.addEventListener('click', clearConsole);
