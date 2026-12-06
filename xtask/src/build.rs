@@ -65,11 +65,17 @@ pub fn run(target: BuildTarget) -> Result<(), String> {
     }
 }
 
+/// The WebAssembly features every program is compiled with beyond the target's defaults: simd128, so that the
+/// compiler may vectorize (and hashbrown may probe a group of 16 tags with one vector compare). Integer lanes are
+/// exact; float lanes are under the runner's NaN canonicalization. The unwinding sysroot analyse links
+/// (`sysroot/unwind-seed/Cargo.toml`) states the same flag.
+pub const PROGRAM_TARGET_FEATURES: &str = "-Ctarget-feature=+simd128";
+
 fn build_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstream>) -> Result<(), String> {
     prepare::prepare_emit(root, upstream_base, pinned)?;
     let emit_dir = root.join("programs/emit");
     let target_dir = emit_dir.join("target");
-    let rustflags = deterministic_rustflags(root, &emit_dir, &target_dir)?;
+    let rustflags = format!("{} {PROGRAM_TARGET_FEATURES}", deterministic_rustflags(root, &emit_dir, &target_dir)?);
 
     run_wasm_cargo(
         &emit_dir,
@@ -85,7 +91,7 @@ fn build_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     prepare::prepare_link(root, upstream_base, pinned)?;
     let link_dir = root.join("programs/link");
     let target_dir = link_dir.join("target");
-    let rustflags = deterministic_rustflags(root, &link_dir, &target_dir)?;
+    let rustflags = format!("{} {PROGRAM_TARGET_FEATURES}", deterministic_rustflags(root, &link_dir, &target_dir)?);
 
     run_wasm_cargo(
         &link_dir,

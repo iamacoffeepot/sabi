@@ -52,3 +52,7 @@ rustc_session = { path = "../../../factory/rust/compiler/rustc_session" }
 rustc_span = { path = "../../../factory/rust/compiler/rustc_span" }
 rustc_structures = { path = "../../../factory/rust/compiler/rustc_structures" }
 rustc_target = { path = "../../../factory/rust/compiler/rustc_target" }
+# Not used here: named only to turn on its `std` feature for the whole module. miniz_oxide (the compiler's zlib) asks
+# for simd-adler32 with no features, and with simd128 (xtask/src/build.rs, PROGRAM_TARGET_FEATURES) simd-adler32
+# 0.3.7 compiles its wasm32 vector code, which names `std::mem::transmute` and does not build without `std`.
+simd-adler32 = { version = "0.3.7", default-features = false, features = ["std"] }

@@ -35,6 +35,8 @@ rustflags = [
     # library included (teams/analyse-host/experiments/does-not-finish/README.md).
     # bin/unwinding-sysroot stops when this list and that setting disagree.
     "-Cllvm-args=-phi-elim-split-all-critical-edges",
+    # PROGRAM_TARGET_FEATURES of xtask/src/build.rs: std's hashbrown picks its group at its own compile.
+    "-Ctarget-feature=+simd128",
 ]
 
 # One intrinsic per object file, as upstream does.
@@ -64,4 +66,6 @@ rustflags = [
     "-Zunstable-options",
     "-Cforce-frame-pointers=non-leaf",
     "-Cllvm-args=-phi-elim-split-all-critical-edges",
+    # PROGRAM_TARGET_FEATURES of xtask/src/build.rs: std's hashbrown picks its group at its own compile.
+    "-Ctarget-feature=+simd128",
 ]
