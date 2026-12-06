@@ -2,13 +2,15 @@
 
 use super::EmitError;
 use super::inline::Inlinable;
+use super::loop_idiom;
 use super::promote;
 use super::symbols::{Declared, Symbols};
 use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
 use clif_to_wasm::object_module::WasmObjectModule;
 use cranelift_codegen::Context;
-use cranelift_codegen::ir::{self, ExternalName, UserExternalName, UserFuncName};
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::{self, ExternalName, LibCall, Type, UserExternalName, UserFuncName};
 use cranelift_module::{FuncId, Module};
 use std::collections::BTreeMap;
 
@@ -60,9 +62,9 @@ pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function)
 pub(super) enum Optimisation {
     /// The unit is compiled without optimisation: every body is compiled as read.
     Off,
-    /// The unit is optimised: each body takes in its small callees among these (`inline.rs`), then its confined frame
-    /// slots become SSA values (`promote.rs`), and then the mid-end runs.
-    On(Inlinable),
+    /// The unit is optimised: each body takes in its small callees (`inline.rs`), promotes confined frame slots
+    /// (`promote.rs`), runs Cranelift's mid-end, then recognises loop idioms (`loop_idiom.rs`).
+    On { inlinable: Inlinable, pointer_type: Type, memset_id: Option<FuncId> },
 }
 
 /// Compiles one prepared function, rewritten first as `optimisation` says.
@@ -77,14 +79,30 @@ pub(super) fn define(
     let Prepared { name, id, body, .. } = prepared;
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
     let mut context = Context::for_function(body);
-    if let Optimisation::On(inlinable) = optimisation {
+    if let Optimisation::On { inlinable, pointer_type, memset_id } = optimisation {
         let inlined =
             inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
         let promoted = promote::promote(&mut context.func);
-        let rewritten = inlined || promoted.slots > 0;
-        if rewritten {
+        if inlined || promoted.slots > 0 {
             cranelift_codegen::verify_function(&context.func, module.isa())
                 .map_err(|errors| failed(format!("inlining and slot promotion left an invalid function: {errors}")))?;
+        }
+        context
+            .optimize(module.isa(), &mut ControlPlane::default())
+            .map_err(|error| failed(format!("mid-end before loop idioms: {error}")))?;
+        let memset_name = match memset_id {
+            Some(func_id) => {
+                let reference = context
+                    .func
+                    .declare_imported_user_function(UserExternalName::new(FUNCTION_NAMESPACE, func_id.as_u32()));
+                ExternalName::user(reference)
+            }
+            None => ExternalName::LibCall(LibCall::Memset),
+        };
+        let loops = loop_idiom::rewrite(&mut context.func, *pointer_type, &memset_name);
+        if loops.any() {
+            cranelift_codegen::verify_function(&context.func, module.isa())
+                .map_err(|errors| failed(format!("loop idiom rewrite left an invalid function: {errors}")))?;
         }
     }
     module.define_function(id, &mut context).map_err(|error| failed(describe(&error)))
@@ -103,7 +121,8 @@ pub(super) struct Run {
 /// For each function of the unit, in the unit's order, where the code of each of its instructions landed. The
 /// lowering reports this (patch 0003 to it); a function it did not define has no runs.
 pub(super) fn runs(module: &WasmObjectModule, unit: &UnitIr, symbols: &Symbols<'_>) -> Vec<Vec<Run>> {
-    let reported: BTreeMap<u32, &[BodySrcLoc]> = module.function_srclocs().iter().map(|(id, runs)| (id.as_u32(), runs.as_slice())).collect();
+    let reported: BTreeMap<u32, &[BodySrcLoc]> =
+        module.function_srclocs().iter().map(|(id, runs)| (id.as_u32(), runs.as_slice())).collect();
 
     let mut all = Vec::with_capacity(unit.functions.len());
     for function in &unit.functions {
@@ -113,7 +132,11 @@ pub(super) fn runs(module: &WasmObjectModule, unit: &UnitIr, symbols: &Symbols<'
         };
         let of_function = id.and_then(|id| reported.get(&id)).copied().unwrap_or_default();
         let runs = of_function.iter().map(|run| {
-            let location = if run.srcloc.is_default() { None } else { Some(run.srcloc.bits()) };
+            let location = if run.srcloc.is_default() {
+                None
+            } else {
+                Some(run.srcloc.bits())
+            };
             Run { offset_bytes: run.offset, location }
         });
         all.push(runs.collect());
@@ -147,9 +170,13 @@ fn bind_library_calls(symbol: &str, symbols: &Symbols<'_>, body: &mut ir::Functi
 
     let mut bound = Vec::new();
     for (reference, external) in body.dfg.ext_funcs.iter() {
-        let ExternalName::LibCall(libcall) = external.name else { continue };
+        let ExternalName::LibCall(libcall) = external.name else {
+            continue;
+        };
         let callee = library_names(libcall);
-        let Some((index, declared)) = symbols.global_function(&callee) else { continue };
+        let Some((index, declared)) = symbols.global_function(&callee) else {
+            continue;
+        };
         let called_as = &body.dfg.signatures[external.signature];
         let same_types = same_value_types(called_as, declared);
         if !same_types {
@@ -183,7 +210,8 @@ fn same_value_types(one: &ir::Signature, other: &ir::Signature) -> bool {
 /// The names move through a parked namespace first: a unit index and a module id are different numberings of the
 /// same namespace, so rewriting in place could give two names the same value halfway through.
 fn renumber_names(symbol: &str, symbols: &Symbols<'_>, body: &mut ir::Function) -> Result<(), EmitError> {
-    let references: Vec<_> = body.params.user_named_funcs().iter().map(|(reference, name)| (reference, name.clone())).collect();
+    let references: Vec<_> =
+        body.params.user_named_funcs().iter().map(|(reference, name)| (reference, name.clone())).collect();
 
     let mut renumbered = Vec::with_capacity(references.len());
     for (reference, name) in &references {

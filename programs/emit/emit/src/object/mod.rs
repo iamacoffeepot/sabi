@@ -15,6 +15,7 @@ mod function;
 mod initialisers;
 mod inline;
 mod leb;
+mod loop_idiom;
 mod promote;
 mod sections;
 mod settings;
@@ -79,8 +80,16 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
             Err(error) => refusals.push(refusal(Some(function.symbol), &error)),
         }
     }
+    let pointer_type = match address_type {
+        AddressType::I32 => cranelift_codegen::ir::types::I32,
+        AddressType::I64 => cranelift_codegen::ir::types::I64,
+    };
     let optimisation = match optimising {
-        true => Optimisation::On(Inlinable::of(prepared.iter().map(|(_, one)| one), module.isa().flags())),
+        true => Optimisation::On {
+            inlinable: Inlinable::of(prepared.iter().map(|(_, one)| one), module.isa().flags()),
+            pointer_type,
+            memset_id: symbols.global_function_id("memset"),
+        },
         false => Optimisation::Off,
     };
     for (symbol, one) in prepared {

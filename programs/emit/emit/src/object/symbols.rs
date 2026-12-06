@@ -43,6 +43,19 @@ impl Symbols<'_> {
     }
 
     /// The unit index and signature of the function symbol of this name whose linkage is not local, if there is one.
+    pub(super) fn global_function_id(&self, name: &str) -> Option<FuncId> {
+        for (symbol, declared) in self.unit.symbols.iter().zip(&self.declared) {
+            let local = symbol.linkage == unit_ir::Linkage::Local;
+            if let Declared::Function { id, .. } = declared
+                && symbol.name == name
+                && !local
+            {
+                return Some(*id);
+            }
+        }
+        None
+    }
+
     pub(super) fn global_function(&self, name: &str) -> Option<(u32, &Signature)> {
         for (index, (symbol, declared)) in self.unit.symbols.iter().zip(&self.declared).enumerate() {
             let local = symbol.linkage == unit_ir::Linkage::Local;
