@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The simd128 proc macro case (corpus/macro-simd): `rp_simd_macro` built as a macro program by the pipeline alone
 # (tools/pipeline-macro-program.sh), whose expansion runs simd128 code in the in-guest interpreter (the macro's
-# `core::arch::wasm32` lanes, and the sysroot's vector code it calls), and natively as the proc macro library native
+# `core::arch::wasm32` lanes, and the sysroot's vector code it calls) and relaxed SIMD code (`relaxed.rs`, an object
+# native rustc compiles with relaxed-simd and the macro program links), and natively as the proc macro library native
 # rustc loads. The user program is compiled by each side against
 # its own macro and run in Wasmtime; standard output and exit status must be equal.
 #
@@ -29,9 +30,11 @@ rustc --crate-name rp_simd_macro --crate-type proc-macro --edition 2021 -C opt-l
 (cd "$work/user" && rustc --crate-name rp_simd_user --crate-type bin --edition 2021 --target "$wasm_target" \
   -C opt-level=2 --extern "rp_simd_macro=$(ls "$work"/native/librp_simd_macro*.so)" main.rs -o "$work/native/user.wasm")
 
-# Pipeline: the macro program, then the user program against it.
+# Pipeline: the relaxed SIMD object, the macro program that links it, then the user program against it.
+rustc --crate-name rp_simd_relaxed --crate-type lib --emit obj --edition 2021 --target "$wasm_target" -C opt-level=2 \
+  -C codegen-units=1 -C target-feature=+simd128,+relaxed-simd "$case_dir/macro/relaxed.rs" -o "$work/relaxed.o"
 built=$(WASM_RUSTC_MACRO_WORK="$work/macro" "$repo_root/tools/pipeline-macro-program.sh" rp_simd_macro \
-  "$case_dir/macro/lib.rs" 2021 --programs "$programs" 2>"$work/macro-program.log")
+  "$case_dir/macro/lib.rs" 2021 --programs "$programs" --link-object "$work/relaxed.o" 2>"$work/macro-program.log")
 macro_program=$(sed -n 's/^built macro-program=\(\S*\) .*/\1/p' <<<"$built")
 metadata=$(sed -n 's/^built macro-program=.* metadata=\(\S*\).*/\1/p' <<<"$built")
 if [ -z "$macro_program" ] || [ -z "$metadata" ]; then

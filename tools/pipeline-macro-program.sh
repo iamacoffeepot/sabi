@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: tools/pipeline-macro-program.sh <crate> <root.rs> <edition> [--programs FILE] [--work DIR] [--libraries-of WORKSPACE PACKAGE]... [--entry-extern CRATE]... [--env NAME=VALUE]... [--panic abort|unwind] [--source-dir DIR] [--rustc-arg WORD]..." >&2
+  echo "usage: tools/pipeline-macro-program.sh <crate> <root.rs> <edition> [--programs FILE] [--work DIR] [--libraries-of WORKSPACE PACKAGE]... [--entry-extern CRATE]... [--env NAME=VALUE]... [--panic abort|unwind] [--source-dir DIR] [--rustc-arg WORD]... [--link-object FILE]..." >&2
   exit 2
 }
 
@@ -27,6 +27,7 @@ entry_externs=()
 environment=()
 source_dir=""
 rustc_arguments=()
+link_objects=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,6 +39,7 @@ while [ $# -gt 0 ]; do
     --env) environment+=(--env "$2"); shift 2 ;;
     --source-dir) source_dir=$(readlink -f "$2"); shift 2 ;;
     --rustc-arg) rustc_arguments+=("$2"); shift 2 ;;
+    --link-object) link_objects+=(--start-object "$(readlink -f "$2")"); shift 2 ;;
     *) usage ;;
   esac
 done
@@ -173,7 +175,8 @@ done
 log="$work/entry.log"
 "$pipe" compile --programs "$programs" --source "$work/entry" --root src/main.rs --libraries "$libraries" \
   "${entry_options[@]}" --allow-unstable-features --scratch "$work/entry-run" \
-  --start-object "$self_contained/crt1-command.o" "${start_objects[@]}" --native-library "c=$self_contained/libc.a" \
+  --start-object "$self_contained/crt1-command.o" "${start_objects[@]}" ${link_objects[@]+"${link_objects[@]}"} \
+  --native-library "c=$self_contained/libc.a" \
   --out-module "$work/$crate.wasm" --out-diagnostics "$work/entry.diagnostics" -- \
   --crate-name "${crate}_program" --crate-type bin --edition 2024 \
   --target "$wasm_target" -C "panic=$guest_panic" -C opt-level=2 >"$log" 2>&1 || true
