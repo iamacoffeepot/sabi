@@ -89,8 +89,12 @@ impl Inline for UnitInliner<'_> {
         callee: ir::FuncRef,
         _arguments: &[ir::Value],
     ) -> InlineCommand<'_> {
-        let Some(index) = unit_callee(caller, callee) else { return InlineCommand::KeepCall };
-        let Some((body, size)) = self.bodies.get(&index) else { return InlineCommand::KeepCall };
+        let Some(index) = unit_callee(caller, callee) else {
+            return InlineCommand::KeepCall;
+        };
+        let Some((body, size)) = self.bodies.get(&index) else {
+            return InlineCommand::KeepCall;
+        };
 
         let plain_call = opcode == Opcode::Call;
         let recursive = index == self.caller;
@@ -108,7 +112,9 @@ impl Inline for UnitInliner<'_> {
 
 /// The module function id a call names, when it names a function by the module's numbering.
 fn unit_callee(caller: &ir::Function, callee: ir::FuncRef) -> Option<u32> {
-    let ExternalName::User(reference) = caller.dfg.ext_funcs[callee].name else { return None };
+    let ExternalName::User(reference) = caller.dfg.ext_funcs[callee].name else {
+        return None;
+    };
     let name = &caller.params.user_named_funcs()[reference];
     let function_name = name.namespace == FUNCTION_NAMESPACE;
     function_name.then_some(name.index)
@@ -141,8 +147,9 @@ mod tests {
     fn unit(caller_text: &str) -> (ir::Function, ir::Function) {
         let callee = "function u0:1(i32) -> i32 system_v {
             block0(v0: i32):
-                v1 = iadd_imm v0, 1
-                return v1
+                v1 = iconst.i32 1
+                v2 = iadd v0, v1
+                return v2
             }";
         let mut functions = cranelift_reader::parse_functions(&format!("{callee}\n{caller_text}")).unwrap();
         let caller = functions.pop().unwrap();

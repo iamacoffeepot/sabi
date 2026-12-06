@@ -64,7 +64,8 @@ pub(super) fn define(module: &mut WasmObjectModule, prepared: Prepared, inlining
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
     let mut context = Context::for_function(body);
     if let Inlining::Within(inlinable) = inlining {
-        let inlined = context.inline(inlinable.for_caller(id.as_u32())).map_err(|error| failed(format!("inlining: {error}")))?;
+        let inlined =
+            context.inline(inlinable.for_caller(id.as_u32())).map_err(|error| failed(format!("inlining: {error}")))?;
         if inlined {
             cranelift_codegen::verify_function(&context.func, module.isa())
                 .map_err(|errors| failed(format!("inlining left an invalid function: {errors}")))?;

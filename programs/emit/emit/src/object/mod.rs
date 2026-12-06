@@ -21,13 +21,13 @@ mod symbols;
 pub use error::EmitError;
 
 use crate::result::Refusal;
-use data::Placed;
 use crate::unit_ir::{SymbolKind, UnitIr};
 use clif_to_wasm::AddressType;
-use std::collections::BTreeMap;
 use clif_to_wasm::object_module::{ObjectOptions, WasmObjectModule, frontend_isa};
 use cranelift_codegen::settings::OptLevel;
+use data::Placed;
 use inline::{Inlinable, Inlining};
+use std::collections::BTreeMap;
 
 /// The WASM features the object declares in its `target_features` section: the ones the lowering may use, which
 /// are also the ones LLVM declares for the generic WASM processor.
