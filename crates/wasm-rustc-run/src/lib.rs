@@ -154,6 +154,17 @@ pub(crate) struct Ran {
     pub memory_bytes: u64,
     /// How the program's compiled form was come by.
     pub load: Load,
+    /// How the program's state was come by.
+    pub start: Start,
+}
+
+/// How a run's program state began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// A fresh instance, from `_start`.
+    Fresh,
+    /// The snapshot of the named library set, from its second step.
+    Snapshot(Digest),
 }
 
 /// Runs `request` against `store` and records how it ended.
@@ -258,9 +269,9 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
 
     let started = Instant::now();
     let snapshot = snapshot::for_run(store, &engine, &module, request.program, request.input, limits);
-    let (stop, mut wasi, memory_bytes) = match snapshot {
-        Some(snapshot) => snapshot::run(&engine, &module, snapshot, wasi, limits)?,
-        None => engine::run(&engine, &module, wasi, limits)?,
+    let (start, (stop, mut wasi, memory_bytes)) = match snapshot {
+        Some(snapshot) => (Start::Snapshot(snapshot.set()), snapshot::run(&engine, &module, snapshot, wasi, limits)?),
+        None => (Start::Fresh, engine::run(&engine, &module, wasi, limits)?),
     };
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
@@ -269,7 +280,7 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
-    Ok(Ran { result, wall_millis, memory_bytes, load })
+    Ok(Ran { result, wall_millis, memory_bytes, load, start })
 }
 
 /// A store error while fetching the program or the input: missing as the contract names it, else the runner's own.

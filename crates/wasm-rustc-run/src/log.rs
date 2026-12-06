@@ -1,7 +1,7 @@
 //! The run log: `<store>/runs.jsonl`, one JSON object per line, appended under a lock. It stands in for the journal
 //! of the owner's runtime, and its events take their names from there.
 
-use crate::{Fault, Ran, Request};
+use crate::{Fault, Ran, Request, Start};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -70,10 +70,15 @@ impl RunLog {
 
     pub(crate) fn transition(&self, request: &Request, ran: &Ran) -> io::Result<()> {
         let (program, input) = (request.program, request.input);
-        let Ran { result, wall_millis, memory_bytes, load } = ran;
+        let Ran { result, wall_millis, memory_bytes, load, start } = ran;
         let (load_millis, compiled) = (load.millis, load.compiled);
+        // A run started from a library-set snapshot names the set; a fresh run says nothing more than it did.
+        let snapshot = match start {
+            Start::Fresh => String::new(),
+            Start::Snapshot(set) => format!(r#""snapshot":"{set}","#),
+        };
         self.append(&format!(
-            r#"{{"event":"transition","program":"{program}","input":"{input}","result":"{result}","wall_millis":{wall_millis},"memory_bytes":{memory_bytes},"load_millis":{load_millis},"compiled":{compiled},"at":"{}"}}"#,
+            r#"{{"event":"transition","program":"{program}","input":"{input}","result":"{result}","wall_millis":{wall_millis},"memory_bytes":{memory_bytes},"load_millis":{load_millis},"compiled":{compiled},{snapshot}"at":"{}"}}"#,
             now()
         ))
     }

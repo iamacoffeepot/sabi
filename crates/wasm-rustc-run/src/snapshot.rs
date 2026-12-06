@@ -63,6 +63,7 @@ pub enum Kept {
 /// A kept state: what a fresh instance is given before its second step.
 pub struct Snapshot {
     path: PathBuf,
+    set: Digest,
     memory_bytes: u64,
     fuel_burned: u64,
     globals: Vec<(String, Kept)>,
@@ -324,6 +325,12 @@ fn write(path: &Path, program: Digest, set: Digest, made: &Made) -> io::Result<(
 }
 
 impl Snapshot {
+    /// The library set whose state this is.
+    #[must_use]
+    pub const fn set(&self) -> Digest {
+        self.set
+    }
+
     /// The header of a snapshot file; its pages are read straight into an instance's memory by [`Snapshot::give`].
     fn read(path: &Path, program: Digest, set: Digest) -> io::Result<Self> {
         let mut file = io::BufReader::new(fs::File::open(path)?);
@@ -365,7 +372,7 @@ impl Snapshot {
         if fs::metadata(path)?.len() != expected {
             return Err(io::Error::other("the snapshot's length is not the one its header states"));
         }
-        Ok(Self { path: path.to_path_buf(), memory_bytes, fuel_burned, globals, runs, data_offset })
+        Ok(Self { path: path.to_path_buf(), set, memory_bytes, fuel_burned, globals, runs, data_offset })
     }
 
     /// Gives a fresh instance the kept state: its memory grown to the kept size and the kept pages written, its
