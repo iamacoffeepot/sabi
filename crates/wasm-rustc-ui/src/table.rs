@@ -66,7 +66,6 @@ pub fn render(results: &str, causes: &str) -> Result<String, String> {
     let causes = parse_causes(causes)?;
     let mut same = 0;
     let mut same_but_unexpected = 0;
-    let mut same_as_the_build = 0;
     let mut checked_natively = 0;
     let mut same_after_the_path = 0;
     let mut differing = 0;
@@ -94,9 +93,8 @@ pub fn render(results: &str, causes: &str) -> Result<String, String> {
                 if value_of(line, "expectation") == "unmet" {
                     same_but_unexpected += 1;
                 }
-                match value_of(line, "native-mode") {
-                    "build" => same_as_the_build += 1,
-                    _ => checked_natively += 1,
+                if value_of(line, "native-mode") == "check" {
+                    checked_natively += 1;
                 }
                 if value_of(line, "library-path") == "replaced" {
                     same_after_the_path += 1;
@@ -193,8 +191,8 @@ pub fn render(results: &str, causes: &str) -> Result<String, String> {
     } else {
         let _ = writeln!(
             out,
-            "In {same_as_the_build} of the equal cases the programs said more than native rustc's check (`--emit=metadata`) and exactly \
-             what its full build says: analyse always lowers, so it also reports what only code generation finds."
+            "Both sides checked every case (`--emit=metadata` after the case's own flags), as upstream's test tool checks a \
+             test it does not build."
         );
     }
     let _ = writeln!(

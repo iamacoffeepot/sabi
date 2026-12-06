@@ -340,7 +340,7 @@ compile-flags/invalid/codegen-option-without-group	check-fail	flag-not-carried	-
 compile-flags/invalid/crate-type-flag#dylib	check-pass	needs-another-target	needs-crate-type dylib
 compile-flags/invalid/crate-type-flag#proc_dash_macro	check-pass	needs-another-target	needs-crate-type proc-macro
 compile-flags/invalid/debug-option-without-group	check-fail	flag-not-carried	--unpretty
-compile-flags/invalid/emit-output-types-without-args	check-fail	flag-not-carried	--emit
+compile-flags/invalid/emit-output-types-without-args	check-fail	flag-not-carried	--emit without a value
 compile-flags/invalid/function-return/requires-x86-or-x86_64#x86	check-pass	needs-llvm	needs-llvm-components x86
 compile-flags/invalid/function-return/requires-x86-or-x86_64#x86_64	check-pass	needs-llvm	needs-llvm-components x86
 compile-flags/invalid/function-return/requires-x86-or-x86_64#aarch64	check-fail	needs-llvm	needs-llvm-components aarch64
@@ -403,7 +403,6 @@ compiletest-self-test/meta-expected-error-wrong-rev#a	check-fail	not-a-test	shou
 compiletest-self-test/minicore-smoke-test	check-pass	needs-llvm	needs-llvm-components x86
 compiletest-self-test/ui-test-missing-annotations-detection	check-fail	not-a-test	should-fail
 compiletest-self-test/ui-testing-optout	check-fail	flag-not-carried	--diagnostic-width
-comptime/emit-mir	check-pass	flag-not-carried	--emit
 conditional-compilation/module_with_cfg	check-fail	not-a-test	ignore-auxiliary
 const-generics/bad-subst-const-kind	check-fail	needs-incremental-state	incremental
 const-generics/generic_const_exprs/cannot-convert-erased-region-vid-ice-125564	check-fail	needs-incremental-state	incremental
@@ -411,23 +410,17 @@ const-generics/invalid-rustc_legacy_const_generics-issue-123077	check-fail	needs
 const-generics/issues/issue-74950#full	build-pass	not-front-end	build-pass
 const-generics/mgca/cyclic-type-const-151251	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 const-generics/mgca/type-const-assoc-const-without-body	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
-const-generics/mgca/type-const-free-value-used-in-body	check-fail	flag-not-carried	--emit
 const-generics/mgca/type-const-inherent-assoc-const-without-body	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 const-generics/mgca/type_const-mismatched-type-incremental	check-fail	needs-incremental-state	incremental
 const-generics/mistyped_const_in_pat	check-fail	needs-another-target	only-x86_64
 const-generics/type-dependent/issue-71348#full	run-pass	not-front-end	run-pass
-const_prop/ice-assert-fail-div-by-zero	check-pass	flag-not-carried	--emit
 consts/const-eval/const-pointer-values-in-various-types	check-fail	needs-another-target	only-x86_64
 consts/const-eval/const_fn_target_feature	check-pass	needs-another-target	only-x86_64
 consts/const-eval/union-ice	check-fail	needs-another-target	only-x86_64
-consts/const-eval/unused-broken-const	check-fail	flag-not-carried	--emit
 consts/inline_asm	check-fail	needs-another-target	needs-asm-support
 consts/issue-66342	check-pass	needs-another-target	only-x86_64
 consts/issue-66397	check-pass	needs-another-target	only-x86_64
-consts/issue-67696-const-prop-ice	check-pass	flag-not-carried	--emit
-consts/issue-68264-overflow	check-pass	flag-not-carried	--emit
 consts/issue-79690	check-fail	needs-another-target	ignore-32bit
-consts/issue-96169	check-pass	flag-not-carried	--emit
 consts/large_const_alloc	check-fail	needs-another-target	only-64bit
 consts/miri_unleashed/inline_asm	check-fail	needs-another-target	only-x86_64
 consts/missing_span_in_backtrace	check-fail	flag-not-carried	--diagnostic-width
@@ -438,13 +431,11 @@ coroutine/clone-impl-static	check-fail	flag-not-carried	--diagnostic-width
 coroutine/clone-impl	check-fail	flag-not-carried	--diagnostic-width
 coroutine/gen_block_is_coro	check-fail	flag-not-carried	--diagnostic-width
 coroutine/issue-105084	check-fail	flag-not-carried	--diagnostic-width
-coroutine/metadata-sufficient-for-layout	check-pass	flag-not-carried	--emit
 coroutine/static-not-unpin#current	check-fail	flag-not-carried	--diagnostic-width
 coroutine/static-not-unpin#next	check-fail	flag-not-carried	--diagnostic-width
 coroutine/unresolved-ct-var	check-fail	needs-incremental-state	incremental
 coverage-attr/bad-attr-ice#feat	check-fail	needs-llvm	needs-profiler-runtime
 coverage-attr/bad-attr-ice#nofeat	check-fail	needs-llvm	needs-profiler-runtime
-crate-loading/crateresolve2	check-fail	flag-not-carried	--emit
 crate-loading/cross-compiled-proc-macro	check-pass	flag-not-carried	wasm-rustc-pipe: --extern reproduction: the crate `reproduction` is already given as `proc_macro`
 crate-loading/invalid-rlib	check-fail	flag-not-carried	--extern
 crate-loading/missing-std-tier-3	check-fail	needs-llvm	needs-llvm-components m68k
@@ -529,8 +520,6 @@ diagnostic-width/tabs-trimming	check-fail	flag-not-carried	--diagnostic-width
 diagnostic_namespace/on_unmatched_args/disabled-feature-issue-159886	check-pass	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 directory_ownership/macro_expanded_mod_helper/foo/bar	check-fail	not-a-test	ignore-auxiliary
 directory_ownership/macro_expanded_mod_helper/foo/mod	check-fail	not-a-test	ignore-auxiliary
-drop/drop_elaboration_with_errors	check-fail	flag-not-carried	--emit
-drop/recursion-check-on-erroneous-impl	check-fail	flag-not-carried	--emit
 duplicate/multiple-types-with-same-name-and-derive-default-133965	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 eii/duplicate/duplicate1#dylib	check-fail	needs-another-target	needs-crate-type dylib
 eii/duplicate/dylib_default_duplicate	check-fail	needs-another-target	needs-crate-type dylib
@@ -666,9 +655,6 @@ layout/thumb-enum	check-fail	needs-llvm	needs-llvm-components arm
 layout/unsafe-cell-hides-niche	check-pass	needs-another-target	only-x86
 lifetimes/shorter-tail-expr-lifetime#edition2024	run-pass	not-front-end	run-pass
 limits/huge-static	check-fail	needs-another-target	only-64bit
-limits/vtable-try-as-dyn#no-debuginfo	check-fail	flag-not-carried	--emit
-limits/vtable-try-as-dyn#full-debuginfo	check-fail	flag-not-carried	--emit
-limits/vtable	check-fail	flag-not-carried	--emit
 link-native-libs/manual-link-bad-search-path	check-fail	flag-not-carried	-L
 linkage-attr/incompatible-flavor	check-fail	needs-llvm	needs-llvm-components x86
 linkage-attr/link-section-macho	check-fail	needs-llvm	needs-llvm-components aarch64
@@ -716,7 +702,6 @@ lint/lint-invalid-atomic-ordering-uint	check-fail	needs-another-target	only-x86_
 lint/lint-invalid-atomic-ordering-update	check-fail	needs-another-target	only-x86_64
 lint/lint-missing-doc-expect#test_	check-pass	flag-not-carried	--test
 lint/lint-missing-doc-test	check-pass	flag-not-carried	--test
-lint/lint-type-overflow3	check-fail	flag-not-carried	--emit
 lint/lint-unsafe-code	check-fail	needs-another-target	only-x86_64
 lint/lint_pre_expansion_extern_module_aux	check-fail	not-a-test	ignore-auxiliary
 lint/non-snake-case/lint-non-snake-case-crate#cdylib_	check-fail	needs-another-target	needs-dynamic-linking
@@ -749,8 +734,6 @@ macros/unreachable-arg#edition_2015	run-fail	not-front-end	run-fail
 macros/unreachable-arg#edition_2021	check-fail	needs-a-process	needs-subprocess
 macros/unreachable-format-args#edition_2015	check-fail	needs-a-process	needs-subprocess
 macros/unreachable-format-args#edition_2021	run-fail	not-front-end	run-fail
-mir/issue-60390	check-pass	flag-not-carried	--emit
-mir/issue-66930	check-pass	flag-not-carried	--emit
 mir/static-by-value-dyn	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 modules/issue-107649	check-fail	flag-not-carried	--diagnostic-width
 modules/missing_mod	check-fail	not-a-test	ignore-auxiliary
@@ -767,7 +750,6 @@ modules/path-no-file-name#u	check-fail	needs-another-target	only-unix
 modules/path-no-file-name#w	check-fail	needs-another-target	only-windows
 move-expr/name-resolution	check-pass	not-a-test	ignore-test
 mut-restriction/mut-restriction-check-asm	check-fail	needs-llvm	needs-llvm-components x86
-no_std/no-std-no-start-binary	check-fail	flag-not-carried	--emit
 no_std/no-std-unwind-binary	check-fail	needs-unwinding	needs-unwind
 non_modrs_mods/foors_mod	check-fail	not-a-test	ignore-auxiliary
 non_modrs_mods_and_inline_mods/x	check-fail	not-a-test	ignore-auxiliary
@@ -877,8 +859,6 @@ rfcs/rfc-2396-target_feature-11/issue-108645-target-feature-on-main	check-fail	n
 rfcs/rfc-2396-target_feature-11/issue-108655-inline-always-closure	check-pass	needs-another-target	only-x86_64
 rfcs/rfc-2396-target_feature-11/safe-calls	check-fail	needs-another-target	only-x86_64
 rfcs/rfc-2396-target_feature-11/trait-impl	check-fail	needs-another-target	only-x86_64
-rmeta/rmeta	check-fail	flag-not-carried	--emit
-rmeta/rmeta_meta_main	check-fail	flag-not-carried	--emit
 runtime/backtrace-debuginfo-aux	check-fail	not-a-test	ignore-auxiliary
 rust-2018/uniform-paths/deadlock	check-fail	flag-not-carried	--extern foo
 rust-2024/unsafe-before_exec-suggestion	check-fail	needs-another-target	only-unix
@@ -1062,7 +1042,6 @@ traits/on_unimplemented_long_types	check-fail	flag-not-carried	--diagnostic-widt
 traits/vtable/empty-supertrait-with-nonempty-supersupertrait#run	run-pass	not-front-end	run-pass
 traits/vtable/issue-91807	check-pass	needs-incremental-state	incremental
 transmute/unnecessary-transmute-path-remap-ice-140277	check-pass	flag-not-carried	--remap-path-prefix
-trivial-bounds/trivial-bounds-inconsistent-associated-functions	check-pass	flag-not-carried	--emit
 type/pattern_types/non_null	check-fail	needs-another-target	only-64bit
 type/type-unsatisfiable#lib	build-pass	not-front-end	build-pass
 typeck/issue-104510-ice	check-fail	needs-another-target	needs-asm-support
@@ -1070,8 +1049,6 @@ unpretty/avoid-crash	check-fail	flag-not-carried	-o.
 unpretty/exhaustive-asm#expanded	check-pass	needs-another-target	only-x86_64
 unpretty/exhaustive-asm#hir	check-pass	needs-another-target	only-x86_64
 unsafe/inline_asm	check-fail	needs-another-target	needs-asm-support
-unsized/issue-115203	check-fail	flag-not-carried	--emit
-unsized/issue-115809	check-fail	flag-not-carried	--emit
 unused-crate-deps/deny-cmdline-json-silent	check-pass	flag-not-carried	--json
 unused-crate-deps/deny-cmdline-json	check-fail	flag-not-carried	--json
 unused-crate-deps/ignore-pathless-extern	check-pass	flag-not-carried	--extern proc_macro

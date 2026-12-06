@@ -1,4 +1,4 @@
-//! Native rustc on a case: `--emit=metadata` for a check, a full build otherwise, the module kept for a run.
+//! Native rustc on a case: `--emit=metadata` for a check, a full build with its module kept for a run.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,8 +38,6 @@ impl Native {
 pub enum NativeMode {
     /// `--emit=metadata`: what upstream's test tool asks for a test it checks and does not build.
     Check,
-    /// The default: a full build, which also reports what only code generation finds.
-    Build,
     /// A full build whose module is kept, to be run.
     Run,
 }
@@ -59,7 +57,6 @@ pub fn native(
     fs::create_dir_all(&output_directory).map_err(|error| format!("{}: {error}", output_directory.display()))?;
     let (emit, name): (&[&str], &str) = match mode {
         NativeMode::Check => (&["--emit=metadata"], "native"),
-        NativeMode::Build => (&[], "native-build"),
         NativeMode::Run => (&[], "native"),
     };
     let standard_output = case_directory.join(format!("{name}.stdout"));
@@ -86,7 +83,7 @@ pub fn native(
     )?;
     let module = match mode {
         NativeMode::Run => keep_module(&output_directory, &case_directory.join("run-native"))?,
-        NativeMode::Check | NativeMode::Build => None,
+        NativeMode::Check => None,
     };
     let _ = fs::remove_dir_all(&output_directory);
     let as_printed = lines_of(&standard_error);
