@@ -4,7 +4,8 @@
 //! `cranelift_module::Module`: every symbol is declared, then data objects and functions are defined. That module
 //! runs Cranelift's verifier and mid-end as the unit's flags ask, lowers each function to WASM and writes the object.
 //! When the flags ask for optimisation, each function first takes in the bodies of the small functions of the unit
-//! it calls directly (`inline.rs`), so that the mid-end works across those calls.
+//! it calls directly (`inline.rs`), so that the mid-end works across those calls, and then its confined frame slots
+//! become SSA values (`promote.rs`), which the mid-end has no pass for.
 
 mod custom_section;
 mod data;
@@ -14,6 +15,7 @@ mod function;
 mod initialisers;
 mod inline;
 mod leb;
+mod promote;
 mod sections;
 mod settings;
 mod symbols;
@@ -26,7 +28,8 @@ use clif_to_wasm::AddressType;
 use clif_to_wasm::object_module::{ObjectOptions, WasmObjectModule, frontend_isa};
 use cranelift_codegen::settings::OptLevel;
 use data::Placed;
-use inline::{Inlinable, Inlining};
+use function::Optimisation;
+use inline::Inlinable;
 use std::collections::BTreeMap;
 
 /// The WASM features the object declares in its `target_features` section: the ones the lowering may use, which
@@ -75,12 +78,12 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
             Err(error) => refusals.push(refusal(Some(function.symbol), &error)),
         }
     }
-    let inlining = match optimising {
-        true => Inlining::Within(Inlinable::of(prepared.iter().map(|(_, one)| one))),
-        false => Inlining::Off,
+    let optimisation = match optimising {
+        true => Optimisation::On(Inlinable::of(prepared.iter().map(|(_, one)| one))),
+        false => Optimisation::Off,
     };
     for (symbol, one) in prepared {
-        if let Err(error) = function::define(&mut module, one, &inlining) {
+        if let Err(error) = function::define(&mut module, one, &optimisation) {
             refusals.push(refusal(Some(symbol), &error));
         }
     }

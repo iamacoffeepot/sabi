@@ -38,14 +38,6 @@ const CALLEE_INSTRUCTIONS: usize = 48;
 /// and any recursion between small functions.
 const GROWTH_INSTRUCTIONS: usize = 1_200;
 
-/// Whether the unit's functions take in their small callees.
-pub(super) enum Inlining {
-    /// The unit is compiled without optimisation: every body is compiled as read.
-    Off,
-    /// The unit is optimised: these are the bodies that may be inlined.
-    Within(Inlinable),
-}
-
 /// The bodies that may be inlined, by module function id, as read (not yet optimised).
 pub(super) struct Inlinable {
     bodies: BTreeMap<u32, (ir::Function, usize)>,

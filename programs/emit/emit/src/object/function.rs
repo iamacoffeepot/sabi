@@ -1,7 +1,8 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
-use super::inline::Inlining;
+use super::inline::Inlinable;
+use super::promote;
 use super::symbols::{Declared, Symbols};
 use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
@@ -55,20 +56,35 @@ pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function)
     Ok(Prepared { name: name.to_owned(), id: *id, overridable, body })
 }
 
-/// Compiles one prepared function, after inlining into it what `inlining` offers.
+/// Whether the unit's functions are rewritten before the lowering.
+pub(super) enum Optimisation {
+    /// The unit is compiled without optimisation: every body is compiled as read.
+    Off,
+    /// The unit is optimised: each body takes in its small callees among these (`inline.rs`), then its confined frame
+    /// slots become SSA values (`promote.rs`), and then the mid-end runs.
+    On(Inlinable),
+}
+
+/// Compiles one prepared function, rewritten first as `optimisation` says.
 ///
-/// A body the inliner changed is checked by Cranelift's verifier before it is compiled, whatever the unit's flags say,
-/// so that a fault in this program's own rewriting is a refusal and never a wrong module.
-pub(super) fn define(module: &mut WasmObjectModule, prepared: Prepared, inlining: &Inlining) -> Result<(), EmitError> {
+/// A body this program rewrote is checked by Cranelift's verifier before it is compiled, whatever the unit's flags say,
+/// so that a fault in the rewriting is a refusal and never a wrong module.
+pub(super) fn define(
+    module: &mut WasmObjectModule,
+    prepared: Prepared,
+    optimisation: &Optimisation,
+) -> Result<(), EmitError> {
     let Prepared { name, id, body, .. } = prepared;
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
     let mut context = Context::for_function(body);
-    if let Inlining::Within(inlinable) = inlining {
+    if let Optimisation::On(inlinable) = optimisation {
         let inlined =
             context.inline(inlinable.for_caller(id.as_u32())).map_err(|error| failed(format!("inlining: {error}")))?;
-        if inlined {
+        let promoted = promote::promote(&mut context.func);
+        let rewritten = inlined || promoted.slots > 0;
+        if rewritten {
             cranelift_codegen::verify_function(&context.func, module.isa())
-                .map_err(|errors| failed(format!("inlining left an invalid function: {errors}")))?;
+                .map_err(|errors| failed(format!("inlining and slot promotion left an invalid function: {errors}")))?;
         }
     }
     module.define_function(id, &mut context).map_err(|error| failed(describe(&error)))
