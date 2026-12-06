@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-use crate::build::{registry_git_ceiling, registry_source_dirs, rustc_stdout, stage_program};
+use crate::build::{PROGRAM_TARGET_FEATURES, registry_git_ceiling, registry_source_dirs, rustc_stdout, stage_program};
 use crate::build_sysroot;
 use crate::prepare_rust;
 use crate::upstreams::Upstream;
@@ -47,6 +47,7 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
         "-Cpanic=unwind".to_owned(),
         format!("-Clink-arg=-zstack-size={COMPILER_STACK_BYTES}"),
         MODULE_CODEGEN_FLAG.to_owned(),
+        PROGRAM_TARGET_FEATURES.to_owned(),
         format!("-Ccodegen-units={MODULE_CODEGEN_UNITS}"),
         "-Cmetadata=wasm-rustc-1".to_owned(),
         format!("--remap-path-prefix=rust/=/rustc-dev/{commit}/"),

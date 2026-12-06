@@ -26,9 +26,13 @@ pub mod op {
     pub const I32_CONST: u8 = 0x41;
     pub const I32_ADD: u8 = 0x6a;
     pub const I32_MUL: u8 = 0x6c;
+    /// The prefix of the SIMD opcodes, each followed by its number: `i8x16.splat` 0x0f, `i8x16.extract_lane_s`
+    /// 0x15 (and its lane), `i8x16.add` 0x6e.
+    pub const SIMD: u8 = 0xfd;
 
     pub const I32: u8 = 0x7f;
     pub const I64: u8 = 0x7e;
+    pub const V128: u8 = 0x7b;
     pub const EXNREF: u8 = 0x69;
     pub const EMPTY: u8 = 0x40;
 

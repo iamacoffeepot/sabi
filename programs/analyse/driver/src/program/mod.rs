@@ -92,5 +92,5 @@ fn compile_holding_streams(request: Request, scratch: &Path) -> Result<(Outcome,
     let held = Held::take(scratch).map_err(Fault::Streams)?;
     let outcome = compile(request, backend::lowering());
     let texts = held.give_back().map_err(Fault::Streams)?;
-    Ok((outcome, texts))
+    Ok((outcome?, texts))
 }

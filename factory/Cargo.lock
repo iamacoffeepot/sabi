@@ -3436,6 +3436,8 @@ dependencies = [
  "rustc_session",
  "rustc_span",
  "rustc_structures",
+ "rustc_target",
+ "simd-adler32",
  "wasm-rustc-analyse-lower",
  "wasm-rustc-contracts",
  "wasm-rustc-macro-bridge",

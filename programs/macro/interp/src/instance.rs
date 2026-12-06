@@ -27,6 +27,10 @@ pub const EXPANSION_FUEL: u64 = 10_000_000_000;
 pub fn engine() -> Engine {
     let mut config = wasmi::Config::default();
     config.set_max_recursion_depth(MAX_RECURSION_DEPTH).set_max_stack_height(MAX_STACK_HEIGHT_BYTES).consume_fuel(true);
+    // simd128 on, relaxed-simd off: wasmi's `simd` feature turns both on, and relaxed-simd's results are
+    // implementation-defined by its proposal. No program is compiled with relaxed-simd; a module that uses it is
+    // refused at validation.
+    config.wasm_simd(true).wasm_relaxed_simd(false);
 
     Engine::new(&config)
 }

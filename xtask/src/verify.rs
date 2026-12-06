@@ -21,6 +21,8 @@ pub enum VerifyTarget {
     BrowserSurface,
     Corpus,
     Tree,
+    /// The simd128 proc macro case (`corpus/macro-simd`).
+    MacroSimd,
     Speed,
     Repro,
     ReproFull,
@@ -41,6 +43,7 @@ impl VerifyTarget {
             [arg] if arg == "browser-surface" => Ok(Self::BrowserSurface),
             [arg] if arg == "corpus" => Ok(Self::Corpus),
             [arg] if arg == "tree" => Ok(Self::Tree),
+            [arg] if arg == "macro-simd" => Ok(Self::MacroSimd),
             [arg] if arg == "speed" => Ok(Self::Speed),
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
@@ -49,7 +52,7 @@ impl VerifyTarget {
                 Ok(Self::DigestIdentity { old: PathBuf::from(old) })
             }
             _ => Err(format!(
-                "unknown verify target `{}` (expected browser-surface, corpus, tree, speed, repro [--full], \
+                "unknown verify target `{}` (expected browser-surface, corpus, tree, macro-simd, speed, repro [--full], \
                  digest-identity --old ROOT, ui, or all)",
                 args.join(" ")
             )),
@@ -63,6 +66,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::BrowserSurface => wasm_inspect::check_all(&root),
         VerifyTarget::Corpus => verify_corpus(&root),
         VerifyTarget::Tree => verify_tree(&root),
+        VerifyTarget::MacroSimd => verify_macro_simd(&root),
         VerifyTarget::Speed => verify_speed(&root),
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
@@ -72,6 +76,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
             wasm_inspect::check_all(&root)?;
             verify_corpus(&root)?;
             verify_tree(&root)?;
+            verify_macro_simd(&root)?;
             Ok(())
         }
     }
@@ -188,6 +193,31 @@ fn verify_tree(root: &Path) -> Result<(), String> {
             .arg(&programs_file)
             .args(["--times", "rp-tree-large", "rp-tree-serde-user", "rp-tree-hashbrown-user"]),
         "tools/tree-verify.py",
+    )
+}
+
+/// A proc macro whose expansion is computed with simd128 lanes, built as a macro program by the pipeline and run in
+/// the in-guest interpreter, against the same macro loaded by native rustc (`tools/macro-simd-verify.sh`). Its store
+/// is its own, so `verify digest-identity` compares the corpus and the tree alone.
+fn verify_macro_simd(root: &Path) -> Result<(), String> {
+    build_host_tools(root)?;
+    let verify_dir = root.join("build/verify");
+    let work = verify_dir.join("macro-simd");
+    let store_dir = verify_dir.join("macro-simd-store");
+    let programs_dir = verify_dir.join("macro-simd-programs");
+    for dir in [&store_dir, &programs_dir] {
+        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+
+    let programs_file = prepare_programs_file(root, &store_dir, &programs_dir, "wasm32-wasip1")?;
+    let _ = writeln!(io::stdout(), "==> verifying a simd128 proc macro against native (corpus/macro-simd)");
+    run_checked(
+        Command::new(root.join("tools/macro-simd-verify.sh"))
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .arg(&programs_file)
+            .arg(&work),
+        "tools/macro-simd-verify.sh",
     )
 }
 

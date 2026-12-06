@@ -8,12 +8,15 @@ use wasm_rustc_contracts::{LinkerLint, NamedNativeLibrary, UnitIr};
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
+use rustc_metadata::creader::MetadataLoaderDyn;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OutputFilenames, OutputType};
 use rustc_session::{IncrCompSession, Session};
 
 use wasm_rustc_analyse_lower::backend::BackendSession;
+
+use crate::metadata_loader::StoreLibraries;
 
 /// What the link program needs to know about the crate, beyond its objects.
 #[derive(Clone, Debug, Default)]
@@ -48,12 +51,19 @@ pub struct Collected {
 }
 
 /// Shared between the driver and the backend it creates. The backend fills it during `link`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Sink {
     collected: Arc<Mutex<Collected>>,
+    /// Where the backend's metadata loader reads the libraries' metadata.
+    libraries: StoreLibraries,
 }
 
 impl Sink {
+    #[must_use]
+    pub fn new(libraries: StoreLibraries) -> Self {
+        Self { collected: Arc::default(), libraries }
+    }
+
     pub fn set_metadata(&self, metadata: &EncodedMetadata) {
         let bytes = metadata.full();
         if !bytes.is_empty() {
@@ -147,6 +157,10 @@ impl wasm_rustc_analyse_lower::Deliver for Sink {
         self.set_metadata(metadata);
         self.set_link(sess, crate_info);
     }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.libraries.loader()
+    }
 }
 
 /// A backend for runs that stop after analysis and metadata. It carries no lowering at all, so
@@ -168,6 +182,10 @@ impl CodegenBackend for FrontOnly {
 
     fn target_cpu(&self, sess: &Session) -> String {
         sess.target.cpu.as_ref().to_owned()
+    }
+
+    fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
+        self.sink.libraries.loader()
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
