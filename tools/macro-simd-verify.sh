@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The simd128 proc macro case (corpus/macro-simd): `rp_simd_macro` built as a macro program by the pipeline alone
-# (tools/pipeline-macro-program.sh), whose expansion is computed with simd128 lanes in the in-guest interpreter,
-# and natively as the proc macro library native rustc loads. The user program is compiled by each side against
+# (tools/pipeline-macro-program.sh), whose expansion runs simd128 code in the in-guest interpreter (the macro's
+# `core::arch::wasm32` lanes, and the sysroot's vector code it calls), and natively as the proc macro library native
+# rustc loads. The user program is compiled by each side against
 # its own macro and run in Wasmtime; standard output and exit status must be equal.
 #
 # usage: tools/macro-simd-verify.sh <programs file> <work dir>     (WASM_RUSTC_STORE names the store)

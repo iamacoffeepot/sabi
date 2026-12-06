@@ -5,4 +5,5 @@ rp_simd_macro::lanes!();
 fn main() {
     println!("lanes={LANES:?}");
     println!("float_bits={FLOAT_BITS:x?}");
+    println!("chars={CHARS:?}");
 }

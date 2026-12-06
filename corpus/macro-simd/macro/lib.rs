@@ -1,6 +1,11 @@
 //! A proc macro that computes its expansion with simd128 lanes when it runs as a wasm32 macro program (in the
 //! in-guest interpreter), and with the same arithmetic lane by lane when native rustc loads it (the reference).
-//! `lanes!()` expands to two constants; the user program prints them, and the two sides must print the same.
+//! `lanes!()` expands to three constants; the user program prints them, and the two sides must print the same.
+//!
+//! The pipeline's emit does not yet compile simd128 code to vector instructions (it lowers the intrinsics lane by
+//! lane), so `compute` alone may run no SIMD instruction in the interpreter. `CHARS` makes sure some do: counting
+//! the characters of a string of 32 bytes or more runs core's `do_count_chars`, which the unwinding sysroot compiles
+//! with simd128 to vector code, and which the macro program calls rather than inlines.
 
 extern crate proc_macro;
 
@@ -15,9 +20,9 @@ pub fn lanes(_input: TokenStream) -> TokenStream {
     let (bytes, floats) = compute();
     let bytes: Vec<String> = bytes.iter().map(i8::to_string).collect();
     let floats: Vec<String> = floats.iter().map(|value| format!("{:#010x}", value.to_bits())).collect();
-    format!("pub const LANES: [i8; 16] = [{}]; pub const FLOAT_BITS: [u32; 4] = [{}];", bytes.join(", "), floats.join(", "))
-        .parse()
-        .expect("the expansion is Rust")
+    let constants = format!("pub const LANES: [i8; 16] = [{}]; pub const FLOAT_BITS: [u32; 4] = [{}];", bytes.join(", "), floats.join(", "));
+    let text = constants.repeat(3) + "ä€𝄞 lanes, floats and the rest";
+    format!("{constants} pub const CHARS: [usize; 2] = [{}, {}];", text.len(), text.chars().count()).parse().expect("the expansion is Rust")
 }
 
 /// Wrapping add, saturating add, their lane-wise minimum, the lanes reversed, then xor `0x55`; and for the floats
