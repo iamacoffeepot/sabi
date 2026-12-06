@@ -23,6 +23,9 @@ pub enum VerifyTarget {
     Tree,
     /// The simd128 proc macro case (`corpus/macro-simd`).
     MacroSimd,
+    /// The checked-library case (`corpus/metadata-library`): crates compiled against a library checked with
+    /// `--emit=metadata`.
+    MetadataLibrary,
     Speed,
     Repro,
     ReproFull,
@@ -44,6 +47,7 @@ impl VerifyTarget {
             [arg] if arg == "corpus" => Ok(Self::Corpus),
             [arg] if arg == "tree" => Ok(Self::Tree),
             [arg] if arg == "macro-simd" => Ok(Self::MacroSimd),
+            [arg] if arg == "metadata-library" => Ok(Self::MetadataLibrary),
             [arg] if arg == "speed" => Ok(Self::Speed),
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
@@ -52,8 +56,8 @@ impl VerifyTarget {
                 Ok(Self::DigestIdentity { old: PathBuf::from(old) })
             }
             _ => Err(format!(
-                "unknown verify target `{}` (expected browser-surface, corpus, tree, macro-simd, speed, repro [--full], \
-                 digest-identity --old ROOT, ui, or all)",
+                "unknown verify target `{}` (expected browser-surface, corpus, tree, macro-simd, metadata-library, speed, \
+                 repro [--full], digest-identity --old ROOT, ui, or all)",
                 args.join(" ")
             )),
         }
@@ -67,6 +71,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Corpus => verify_corpus(&root),
         VerifyTarget::Tree => verify_tree(&root),
         VerifyTarget::MacroSimd => verify_macro_simd(&root),
+        VerifyTarget::MetadataLibrary => verify_metadata_library(&root),
         VerifyTarget::Speed => verify_speed(&root),
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
@@ -77,6 +82,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
             verify_corpus(&root)?;
             verify_tree(&root)?;
             verify_macro_simd(&root)?;
+            verify_metadata_library(&root)?;
             Ok(())
         }
     }
@@ -218,6 +224,31 @@ fn verify_macro_simd(root: &Path) -> Result<(), String> {
             .arg(&programs_file)
             .arg(&work),
         "tools/macro-simd-verify.sh",
+    )
+}
+
+/// A library checked with `--emit=metadata`, then crates checked and built against it, through the pipeline and
+/// native rustc (`tools/metadata-library-verify.sh`): each must end the same way with the same diagnostics. Its store
+/// is its own, so `verify digest-identity` compares the corpus and the tree alone.
+fn verify_metadata_library(root: &Path) -> Result<(), String> {
+    build_host_tools(root)?;
+    let verify_dir = root.join("build/verify");
+    let work = verify_dir.join("metadata-library");
+    let store_dir = verify_dir.join("metadata-library-store");
+    let programs_dir = verify_dir.join("metadata-library-programs");
+    for dir in [&store_dir, &programs_dir] {
+        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+
+    let programs_file = prepare_programs_file(root, &store_dir, &programs_dir, "wasm32-wasip1")?;
+    let _ = writeln!(io::stdout(), "==> verifying crates against a checked library (corpus/metadata-library)");
+    run_checked(
+        Command::new(root.join("tools/metadata-library-verify.sh"))
+            .current_dir(root)
+            .env("WASM_RUSTC_STORE", &store_dir)
+            .arg(&programs_file)
+            .arg(&work),
+        "tools/metadata-library-verify.sh",
     )
 }
 
