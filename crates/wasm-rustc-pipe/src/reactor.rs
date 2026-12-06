@@ -12,6 +12,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Instant;
 
 use wasm_rustc_contracts::{
     AnalyseInput, AnalyseOutcome, AnalyseResult, CrateMetadata, Diagnostics, EmitOutcome, EmitResult, ErasedRef,
@@ -129,6 +130,9 @@ pub struct UnitObject {
 
 pub struct Report {
     pub runs: Vec<RunRecord>,
+    /// Wall time from the start of the first emit run of each batch to the end of its last, summed over batches:
+    /// the time emit took, where the runs' own `wall_millis` add up to more when they ran in parallel.
+    pub emit_elapsed_millis: u64,
     pub finished: Finished,
     pub analyse_diagnostics: Vec<String>,
     /// What the pipeline itself wrote when it could not pack the crate, in rustc's words (`natives.rs`).
@@ -205,6 +209,7 @@ pub struct Reactor<'a> {
     waiting: VecDeque<ErasedRef>,
     stage: Stage,
     runs: Vec<RunRecord>,
+    emit_elapsed_millis: u64,
     analyse_diagnostics: Vec<String>,
     pack_diagnostics: Vec<String>,
     link_diagnostics: Vec<String>,
@@ -257,6 +262,7 @@ impl<'a> Reactor<'a> {
             waiting: VecDeque::new(),
             stage: Stage::Analysing,
             runs: Vec::new(),
+            emit_elapsed_millis: 0,
             analyse_diagnostics: Vec::new(),
             pack_diagnostics: Vec::new(),
             link_diagnostics: Vec::new(),
@@ -303,6 +309,7 @@ impl<'a> Reactor<'a> {
         match self.stage {
             Stage::Done(finished) => Ok(Report {
                 runs: self.runs,
+                emit_elapsed_millis: self.emit_elapsed_millis,
                 finished,
                 analyse_diagnostics: self.analyse_diagnostics,
                 pack_diagnostics: self.pack_diagnostics,
@@ -317,6 +324,13 @@ impl<'a> Reactor<'a> {
 
     /// Runs a batch of independent `emit` units in parallel, recording results in input order.
     fn run_emit_batch(&mut self, rule: &Rule, units: &[Digest]) -> Result<Vec<(Digest, Digest)>, PipeError> {
+        let started = Instant::now();
+        let results = self.run_emit_units(rule, units);
+        self.emit_elapsed_millis += u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        results
+    }
+
+    fn run_emit_units(&mut self, rule: &Rule, units: &[Digest]) -> Result<Vec<(Digest, Digest)>, PipeError> {
         if units.len() <= 1 {
             let mut out = Vec::with_capacity(units.len());
             for &unit in units {

@@ -77,7 +77,9 @@
 //! Prints `input kind=... source=... options=... libraries=... digest=<the analyse input>` before anything
 //! runs (a run that is stopped from outside has left that much: the program's kept output is found by the
 //! input's digest), then one `ran` line per program run (`wall_millis=`, and `memory_bytes=`: the linear memory
-//! the module had grown to when it ended, 0 for a run that ran no module), then one line for the crate, status first:
+//! the module had grown to when it ended, 0 for a run that ran no module), then `emit-elapsed millis=<n>` (the wall time
+//! emit took, from the first emit run of each batch to the last: the runs' own `wall_millis` add up to more when
+//! they ran in parallel), then one line for the crate, status first:
 //! `linked module=<digest> ...`, `packed ...`, `emitted ...`, `analysed ...`, `analyse-failed ...`,
 //! `stopped ...` (rustc printed and stopped: `--version`, `--print`), `pack-failed ...`,
 //! `emit-refused ...` or `link-failed ...`. Each is a result: exit status 0 for all of them. `emit-refused` follows one `refused` line per thing emit could
@@ -305,6 +307,7 @@ fn print_report(report: &Report) {
             run.memory_bytes
         );
     }
+    println!("emit-elapsed millis={}", report.emit_elapsed_millis);
     let ran = report.runs.iter().filter(|run| run.how != How::Memoized).count();
     let counts = format!(
         "runs={} ran={ran} memoized={} analyse-diagnostics={} link-diagnostics={}",

@@ -493,7 +493,8 @@ class Tree:
         runs = [dict(re.findall(r"(\w+)=(\S+)", line)) for line in finished.stdout.splitlines()
                 if line.startswith("ran ")]
         self.memory_from_run_log(runs)
-        ends = [line for line in finished.stdout.splitlines() if not line.startswith(("ran ", "input "))]
+        ends = [line for line in finished.stdout.splitlines() if not line.startswith(("ran ", "input ", "emit-elapsed "))]
+        elapsed = re.search(r"^emit-elapsed millis=(\d+)", finished.stdout, re.M)
         end = ends[-1] if ends else f"no-crate-line exit={finished.returncode}"
         status = end.split(" ", 1)[0]
         packed = re.match(r"packed library-set=([0-9a-f]{64})", end)
@@ -510,6 +511,7 @@ class Tree:
                 diagnostics = [line for line in file.read().splitlines() if line.strip()]
         compiled = status in ("packed", "linked")
         return {"compiled": compiled, "status": status, "end": end, "runs": runs, "millis": millis,
+                "emit_elapsed": int(elapsed.group(1)) if elapsed else None,
                 "cpu_millis": processor, "spent": spent, "diagnostics": diagnostics, "module": module if status == "linked" else None,
                 "object_bytes": self.object_bytes(runs) if compiled else 0}
 
@@ -656,6 +658,7 @@ class Tree:
             "analyse_memory_bytes": max((int(r.get("memory_bytes", 0)) for r in analyse), default=0),
             "emit_millis_sum": sum(emits),
             "emit_millis_most": max(emits, default=0),
+            "emit_millis_elapsed": pipeline["emit_elapsed"] if pipeline["emit_elapsed"] is not None else sum(emits),
             "emit_memory_bytes_most": max((int(r.get("memory_bytes", 0)) for r in runs if r["program"] == "emit"),
                                           default=0),
             "link_millis": sum(links),
@@ -666,7 +669,7 @@ class Tree:
             "loads_compiled": pipeline["spent"]["loads_compiled"],
             "pipeline_end": pipeline["status"],
         })
-        row["rest_millis"] = (row["pipeline_millis"] - row["load_millis"] - row["analyse_millis"] - row["emit_millis_sum"]
+        row["rest_millis"] = (row["pipeline_millis"] - row["load_millis"] - row["analyse_millis"] - row["emit_millis_elapsed"]
                               - row["link_millis"])
         self.spent["target_pipeline_wall"] += pipeline["millis"]
         self.spent["target_pipeline_cpu"] += pipeline["cpu_millis"]
@@ -706,7 +709,7 @@ class Tree:
 
     def table(self):
         columns = ["crate", "package", "kind", "lines", "units", "analyse_millis", "analyse_memory_bytes",
-                   "emit_millis_sum", "emit_millis_most", "emit_memory_bytes_most", "link_millis", "object_bytes",
+                   "emit_millis_sum", "emit_millis_most", "emit_millis_elapsed", "emit_memory_bytes_most", "link_millis", "object_bytes",
                    "pipeline_millis", "pipeline_cpu_millis", "load_millis", "loads_compiled", "rest_millis",
                    "pipeline_end", "native_millis", "native_cpu_millis", "native_bytes"]
         with open(os.path.join(self.work, "table.tsv"), "w") as file:
