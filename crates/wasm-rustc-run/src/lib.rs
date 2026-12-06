@@ -14,7 +14,7 @@ mod wasi;
 pub use log::{RunLog, json_text};
 
 pub use engine::{Load, command_flags, settings as engine_settings};
-pub use exec::{CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
+pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
 use engine::{Limits, Stop};
 use std::env;
