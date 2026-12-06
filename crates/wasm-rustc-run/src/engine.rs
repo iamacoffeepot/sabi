@@ -23,7 +23,7 @@ const MAX_WASM_STACK_BYTES: usize = 64 << 20;
 const HOST_STACK_MARGIN_BYTES: usize = 16 << 20;
 
 /// Named in every cached compilation. Raise it when a setting below changes what compiled code is valid.
-pub(crate) const SETTINGS_REVISION: u32 = 1;
+pub const SETTINGS_REVISION: u32 = 1;
 
 /// The Wasmtime release the runner embeds, read from this crate's manifest, which pins it: the version is written
 /// in one place.
@@ -250,12 +250,12 @@ impl fmt::Display for MemoryBoundReached {
 impl Error for MemoryBoundReached {}
 
 /// What a program's store holds: its world, the bound on its memory, and the macro sessions it has started.
-pub(crate) struct State {
+pub struct State {
     pub wasi: Wasi,
     memory_limit_bytes: Option<u64>,
     /// The largest size the engine let the program's memory reach. A WASM memory never shrinks, so this is its size
     /// when the program stopped, and the run's peak.
-    pub(crate) memory_bytes: u64,
+    pub memory_bytes: u64,
 }
 
 impl State {
@@ -300,7 +300,7 @@ pub fn run(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> Resu
 }
 
 /// A thread with the stack a program needs, running `body`.
-pub(crate) fn on_thread<T: Send + 'static>(
+pub fn on_thread<T: Send + 'static>(
     engine: &Engine,
     module: &Module,
     body: impl FnOnce(&Engine, &Module) -> T + Send + 'static,
@@ -327,7 +327,7 @@ fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (St
 }
 
 /// How an entry's call ended, as the run's stop.
-pub(crate) fn stopped(started: Result<(), Ended>, wasi: &mut Wasi) -> Stop {
+pub fn stopped(started: Result<(), Ended>, wasi: &mut Wasi) -> Stop {
     match started {
         Ok(()) => Stop::Exited,
         Err(Ended::NeverRan(error)) => {
@@ -347,7 +347,7 @@ pub(crate) fn stopped(started: Result<(), Ended>, wasi: &mut Wasi) -> Stop {
 }
 
 /// Why `start` did not return normally.
-pub(crate) enum Ended {
+pub enum Ended {
     /// The module did not instantiate or has no `_start`.
     NeverRan(wasmtime::Error),
     /// `_start` ran and stopped by an exit, a trap or a bound.
