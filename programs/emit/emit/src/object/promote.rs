@@ -90,7 +90,7 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
         return Promoted::default();
     }
 
-    let (accesses, pieces, escaped) = survey(func);
+    let (accesses, pieces, escaped, derived_addresses) = survey(func);
     let mut promoted: BTreeSet<StackSlot> = pieces.keys().copied().filter(|slot| !escaped.contains(slot)).collect();
     let named: BTreeSet<StackSlot> = named_slots(func);
     for (slot, _) in func.sized_stack_slots.iter() {
@@ -249,7 +249,7 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
             let removed_address = matches!(
                 func.dfg.insts[inst],
                 InstructionData::StackAddr { stack_slot, .. } if promoted.contains(&stack_slot)
-            );
+            ) || derived_addresses.get(&inst).is_some_and(|slot| promoted.contains(slot));
             if removed_address {
                 func.layout.remove_inst(inst);
                 continue;
@@ -271,12 +271,51 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
 }
 
 /// Every plain access through a slot address, the pieces of each slot by offset, and the slots that cannot be promoted.
-fn survey(func: &Function) -> (BTreeMap<Inst, Access>, Pieces, BTreeSet<StackSlot>) {
+fn survey(func: &Function) -> (BTreeMap<Inst, Access>, Pieces, BTreeSet<StackSlot>, BTreeMap<Inst, StackSlot>) {
     let mut address_of: BTreeMap<Value, (StackSlot, i64)> = BTreeMap::new();
+    let mut derived_addresses: BTreeMap<Inst, StackSlot> = BTreeMap::new();
     for block in func.layout.blocks() {
         for inst in func.layout.block_insts(block) {
             if let InstructionData::StackAddr { stack_slot, offset, .. } = func.dfg.insts[inst] {
                 address_of.insert(func.dfg.first_result(inst), (stack_slot, i64::from(offset)));
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                if derived_addresses.contains_key(&inst) {
+                    continue;
+                }
+                let InstructionData::Binary { opcode: Opcode::Iadd, args } = func.dfg.insts[inst] else {
+                    continue;
+                };
+                let a = func.dfg.resolve_aliases(args[0]);
+                let b = func.dfg.resolve_aliases(args[1]);
+                let projected = if let Some(&(slot, base)) = address_of.get(&a)
+                    && let Some(delta) = const_int(func, b)
+                {
+                    Some((slot, base, delta))
+                } else if let Some(&(slot, base)) = address_of.get(&b)
+                    && let Some(delta) = const_int(func, a)
+                {
+                    Some((slot, base, delta))
+                } else {
+                    None
+                };
+                if let Some((slot, base, delta)) = projected {
+                    let size = i64::from(func.sized_stack_slots[slot].size);
+                    if delta >= 0
+                        && let Some(offset) = base.checked_add(delta)
+                        && offset <= size
+                    {
+                        address_of.insert(func.dfg.first_result(inst), (slot, offset));
+                        derived_addresses.insert(inst, slot);
+                        changed = true;
+                    }
+                }
             }
         }
     }
@@ -308,16 +347,20 @@ fn survey(func: &Function) -> (BTreeMap<Inst, Access>, Pieces, BTreeSet<StackSlo
                 }
                 found.push((inst, slot, offset, ty, store));
             }
-            // Any use of a slot address other than as the address operand of a plain access lets the slot escape.
-            let address_operand = through_slot.and(plain).map(|(address, ..)| func.dfg.resolve_aliases(address));
-            let mut operands: Vec<Value> =
-                func.dfg.inst_values(inst).map(|value| func.dfg.resolve_aliases(value)).collect();
-            if let Some(position) = address_operand.and_then(|address| operands.iter().rposition(|&v| v == address)) {
-                operands.remove(position);
-            }
-            for operand in operands {
-                if let Some(&(slot, _)) = address_of.get(&operand) {
-                    escaped.insert(slot);
+            // Any use of a slot address other than as the address operand of a plain access or a constant-offset
+            // projection lets the slot escape.
+            if !derived_addresses.contains_key(&inst) {
+                let address_operand = through_slot.and(plain).map(|(address, ..)| func.dfg.resolve_aliases(address));
+                let mut operands: Vec<Value> =
+                    func.dfg.inst_values(inst).map(|value| func.dfg.resolve_aliases(value)).collect();
+                if let Some(position) = address_operand.and_then(|address| operands.iter().rposition(|&v| v == address))
+                {
+                    operands.remove(position);
+                }
+                for operand in operands {
+                    if let Some(&(slot, _)) = address_of.get(&operand) {
+                        escaped.insert(slot);
+                    }
                 }
             }
         }
@@ -357,7 +400,17 @@ fn survey(func: &Function) -> (BTreeMap<Inst, Access>, Pieces, BTreeSet<StackSlo
             end = offset + i64::from(ty.bytes());
         }
     }
-    (accesses, pieces, escaped)
+    (accesses, pieces, escaped, derived_addresses)
+}
+
+fn const_int(func: &Function, value: Value) -> Option<i64> {
+    let ValueDef::Result(inst, 0) = func.dfg.value_def(func.dfg.resolve_aliases(value)) else {
+        return None;
+    };
+    match func.dfg.insts[inst] {
+        InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
+        _ => None,
+    }
 }
 
 /// How an access of `ty` at `at` bytes into a vector piece of type `vector` sees it: the whole piece at its start,
@@ -882,5 +935,45 @@ mod tests {
             }",
         );
         assert_eq!((promoted.slots, left), (1, 0));
+    }
+
+    #[test]
+    fn chained_iadd_field_projections_promote_the_slot() {
+        let (promoted, left, func) = promoted(
+            "function u0:0(i32, i64) -> i64 system_v {
+                ss0 = explicit_slot 32, align = 8
+            block0(v0: i32, v1: i64):
+                v2 = stack_addr.i32 ss0
+                store notrap v0, v2
+                v3 = iconst.i32 16
+                v4 = iadd v2, v3
+                v5 = iconst.i32 8
+                v6 = iadd v4, v5
+                store notrap v1, v6
+                v7 = load.i64 notrap v6
+                return v7
+            }",
+        );
+        assert_eq!((promoted.slots, left, func.sized_stack_slots.len()), (1, 0, 0));
+    }
+
+    #[test]
+    fn escaped_iadd_projection_keeps_the_slot() {
+        let (promoted, left, _) = promoted(
+            "function u0:0(i32) -> i32 system_v {
+                ss0 = explicit_slot 16, align = 4
+                sig0 = (i32) system_v
+                fn0 = colocated u0:1 sig0
+            block0(v0: i32):
+                v1 = stack_addr.i32 ss0
+                v2 = iconst.i32 8
+                v3 = iadd v1, v2
+                store notrap v0, v3
+                call fn0(v3)
+                v4 = load.i32 notrap v3
+                return v4
+            }",
+        );
+        assert_eq!((promoted.slots, left), (0, 2));
     }
 }

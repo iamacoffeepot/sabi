@@ -29,6 +29,8 @@ pub(super) struct Prepared {
     /// Whether the linker may put another definition in this one's place (`Linkage::Preemptible`, a weak symbol):
     /// such a body is never inlined, since the call may reach another.
     pub(super) overridable: bool,
+    /// Whether the symbol is local to this unit (`Linkage::Local`), so no other unit can call it.
+    pub(super) local: bool,
     pub(super) body: ir::Function,
 }
 
@@ -54,8 +56,10 @@ pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function)
     renumber_names(name, symbols, &mut body)?;
     body.name = UserFuncName::user(FUNCTION_NAMESPACE, id.as_u32());
 
-    let overridable = unit.symbols[function.symbol as usize].linkage == Linkage::Preemptible;
-    Ok(Prepared { name: name.to_owned(), id: *id, overridable, body })
+    let linkage = unit.symbols[function.symbol as usize].linkage;
+    let overridable = linkage == Linkage::Preemptible;
+    let local = linkage == Linkage::Local;
+    Ok(Prepared { name: name.to_owned(), id: *id, overridable, local, body })
 }
 
 /// Whether the unit's functions are rewritten before the lowering.
