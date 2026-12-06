@@ -116,6 +116,14 @@ fn kept_or_made(
     let directory = store.root().join(".snapshots");
     let name = file::name(program, set, limits);
     let path = directory.join(format!("{name}.snapshot"));
+
+    // TRUST: the image is trusted under the rule the compiled cache is (the `SAFETY` comment on
+    // `Module::deserialize_file` in `engine::compiled`): it was written only by this runner, by `file::write` below,
+    // into a directory under the store that only the runner writes, and it is not hashed again when it is loaded.
+    // `Snapshot::read` checks only that its header names this program and set and that the file has the length the
+    // header states. The metadata in its pages passed the program's own digest check in the first step and is not
+    // checked again, so a byte changed in the file between runs would reach the program unchecked; hashing the image
+    // on every load would cost about what the snapshot saves.
     if let Ok(snapshot) = Snapshot::read(&path, program, set) {
         return Ok(snapshot);
     }
