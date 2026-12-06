@@ -119,6 +119,7 @@ fn write_usage() {
          cargo xtask prepare [emit | link | rust | all]\n  \
          cargo xtask build [sysroot | emit | link | analyse | web | all]\n  \
          cargo xtask verify [browser-surface | corpus | tree | speed | repro [--full] | all]\n  \
+         cargo xtask verify digest-identity --old ROOT\n  \
          cargo xtask record corpus"
     );
 }

@@ -218,6 +218,8 @@ class Tree:
         self.self_contained = os.path.join(sysroot, "lib", "rustlib", TARGET, "lib", "self-contained")
         commit = re.search(r"commit-hash: (\S+)", run([self.rustc, "-vV"]).stdout).group(1)
         self.library_prefix = (os.path.join(sysroot, "lib", "rustlib", "src", "rust") + "/", f"/rustc/{commit}/")
+        # Each run stages the packages afresh: a copy left by an earlier run would hide every edit made since.
+        shutil.rmtree(os.path.join(self.work, "stage"), ignore_errors=True)
         for directory in ("stage", "native/deps", "pipeline", "run", "macro"):
             os.makedirs(os.path.join(self.work, directory), exist_ok=True)
         self.metadata = json.loads(cargo(self.workspace, ["metadata", "--format-version", "1", "--locked"]))
@@ -227,6 +229,7 @@ class Tree:
         self.metadata_digests = {}
         # Crates that did not compile on one side or both: a crate that uses one is not compiled.
         self.failed = set()
+        self.native_failed = set()
         self.rows = []
         self.spent = {key: 0 for key in ("target_pipeline_wall", "target_pipeline_cpu", "target_native_wall",
                                          "target_native_cpu", "macro_pipeline_wall", "macro_pipeline_cpu",
@@ -492,7 +495,8 @@ class Tree:
         runs = [dict(re.findall(r"(\w+)=(\S+)", line)) for line in finished.stdout.splitlines()
                 if line.startswith("ran ")]
         self.memory_from_run_log(runs)
-        ends = [line for line in finished.stdout.splitlines() if not line.startswith(("ran ", "input "))]
+        ends = [line for line in finished.stdout.splitlines() if not line.startswith(("ran ", "input ", "emit-elapsed "))]
+        elapsed = re.search(r"^emit-elapsed millis=(\d+)", finished.stdout, re.M)
         end = ends[-1] if ends else f"no-crate-line exit={finished.returncode}"
         status = end.split(" ", 1)[0]
         packed = re.match(r"packed library-set=([0-9a-f]{64})", end)
@@ -509,6 +513,7 @@ class Tree:
                 diagnostics = [line for line in file.read().splitlines() if line.strip()]
         compiled = status in ("packed", "linked")
         return {"compiled": compiled, "status": status, "end": end, "runs": runs, "millis": millis,
+                "emit_elapsed": int(elapsed.group(1)) if elapsed else None,
                 "cpu_millis": processor, "spent": spent, "diagnostics": diagnostics, "module": module if status == "linked" else None,
                 "object_bytes": self.object_bytes(runs) if compiled else 0}
 
@@ -631,6 +636,7 @@ class Tree:
         self.spent["target_native_cpu"] += native["cpu_millis"]
         if not native["compiled"]:
             self.failed.add(index)
+            self.native_failed.add(crate)
         if not self.both:
             status = "compiled" if native["compiled"] else "native-failed"
             print(f"{status} crate={crate} kind={kind} lines={native['lines']} native_millis={native['millis']} "
@@ -654,6 +660,7 @@ class Tree:
             "analyse_memory_bytes": max((int(r.get("memory_bytes", 0)) for r in analyse), default=0),
             "emit_millis_sum": sum(emits),
             "emit_millis_most": max(emits, default=0),
+            "emit_millis_elapsed": pipeline["emit_elapsed"] if pipeline["emit_elapsed"] is not None else sum(emits),
             "emit_memory_bytes_most": max((int(r.get("memory_bytes", 0)) for r in runs if r["program"] == "emit"),
                                           default=0),
             "link_millis": sum(links),
@@ -664,7 +671,7 @@ class Tree:
             "loads_compiled": pipeline["spent"]["loads_compiled"],
             "pipeline_end": pipeline["status"],
         })
-        row["rest_millis"] = (row["pipeline_millis"] - row["load_millis"] - row["analyse_millis"] - row["emit_millis_sum"]
+        row["rest_millis"] = (row["pipeline_millis"] - row["load_millis"] - row["analyse_millis"] - row["emit_millis_elapsed"]
                               - row["link_millis"])
         self.spent["target_pipeline_wall"] += pipeline["millis"]
         self.spent["target_pipeline_cpu"] += pipeline["cpu_millis"]
@@ -704,7 +711,7 @@ class Tree:
 
     def table(self):
         columns = ["crate", "package", "kind", "lines", "units", "analyse_millis", "analyse_memory_bytes",
-                   "emit_millis_sum", "emit_millis_most", "emit_memory_bytes_most", "link_millis", "object_bytes",
+                   "emit_millis_sum", "emit_millis_most", "emit_millis_elapsed", "emit_memory_bytes_most", "link_millis", "object_bytes",
                    "pipeline_millis", "pipeline_cpu_millis", "load_millis", "loads_compiled", "rest_millis",
                    "pipeline_end", "native_millis", "native_cpu_millis", "native_bytes"]
         with open(os.path.join(self.work, "table.tsv"), "w") as file:
@@ -750,7 +757,15 @@ class Tree:
               f"not-compiled={t['not-compiled']} programs={t['programs']} programs-same={t['programs-same']} "
               f"sides={self.arguments.sides} libraries={getattr(self, 'libraries', 'toolchain')} "
               f"table={os.path.join(self.work, 'table.tsv')}", flush=True)
-        whole = t["same"] == t["crates"] and t["programs-same"] == t["programs"]
+        # A floor, so that a tree both sides fail alike is never green: every crate compiled natively, and every
+        # bin target of the tree's members was run on both sides.
+        members_bins = sum(1 for index in self.order if self.graph["units"][index]["pkg_id"] in self.members
+                           and "bin" in self.graph["units"][index]["target"]["crate_types"])
+        floor = not self.native_failed and t["programs"] == members_bins and t["programs"] > 0
+        if not floor:
+            print(f"refused floor native-failed={','.join(sorted(self.native_failed)) or 'none'} "
+                  f"programs={t['programs']} bins={members_bins}", flush=True)
+        whole = floor and t["same"] == t["crates"] and t["programs-same"] == t["programs"]
         return 0 if whole or not self.both else 1
 
 
