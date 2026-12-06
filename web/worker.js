@@ -18,7 +18,6 @@ const storeMap = new Map(); // hexDigest -> Uint8Array (framed artifact bytes)
 
 // Feature-detect modern WebAssembly Exception Handling (exnref / try_table).
 function supportsWasmExceptions() {
-  // Minimal valid module with a tag section (id=13): 1 tag, attr 0, type 0.
   const probe = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
@@ -35,6 +34,43 @@ function bytesToHex(bytes) {
   return out;
 }
 
+async function fetchManifest() {
+  if (manifest) return manifest;
+  const mRes = await fetch('assets/manifest.json');
+  if (!mRes.ok) throw new Error(`Failed to fetch manifest.json: HTTP ${mRes.status}`);
+  manifest = await mRes.json();
+  return manifest;
+}
+
+async function checkCacheStatus() {
+  if (!supportsWasmExceptions()) {
+    postMessage({
+      type: 'error',
+      fatal: true,
+      message:
+        'This browser does not support WebAssembly Exception Handling (exnref / try_table), required by analyse.wasm. Please use Chrome/Edge 137+, Firefox 131+, or Safari 18.4+.',
+    });
+    return;
+  }
+  const m = await fetchManifest();
+  let allCached = false;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const urls = [
+      m.assets.codec.path,
+      m.assets.sysroot.path,
+      m.assets.emit.path,
+      m.assets.link.path,
+      m.assets.analyse.path,
+    ];
+    const matches = await Promise.all(urls.map((u) => cache.match(u)));
+    allCached = matches.every(Boolean);
+  } catch {
+    allCached = false;
+  }
+  postMessage({ type: 'cache-status', cached: allCached });
+}
+
 async function fetchCachedBytes(url, expectedGzipBytes, label, onProgress) {
   let cache = null;
   try {
@@ -43,8 +79,8 @@ async function fetchCachedBytes(url, expectedGzipBytes, label, onProgress) {
     cache = null;
   }
 
-  let response = cache ? await cache.match(url) : null;
-  let fromCache = Boolean(response);
+  const response = cache ? await cache.match(url) : null;
+  const fromCache = Boolean(response);
 
   if (!response) {
     const fetched = await fetch(url);
@@ -184,7 +220,6 @@ function runProgram(wasmModule, inputBytes) {
     throw new Error(`WASM program exited with status ${exitCode}${detail ? `: ${detail}` : ''}`);
   }
 
-  // Ingest staged artifacts and root result into storeMap.
   for (const [name, bytes] of wasi.getStagedEntries()) {
     storeMap.set(name, bytes);
   }
@@ -216,30 +251,26 @@ async function init() {
   }
 
   postMessage({ type: 'status', stage: 'manifest', text: 'Loading compiler manifest…' });
-  const mRes = await fetch('assets/manifest.json');
-  if (!mRes.ok) throw new Error(`Failed to fetch manifest.json: HTTP ${mRes.status}`);
-  manifest = await mRes.json();
+  const m = await fetchManifest();
 
   const onProgress = (label, loaded, total, cached) => {
     postMessage({ type: 'progress', label, loaded, total, cached });
   };
 
-  // 1. Load codec.wasm (~50 KB)
   const codecRes = await fetchCachedBytes(
-    manifest.assets.codec.path,
-    manifest.assets.codec.gzip_bytes,
+    m.assets.codec.path,
+    m.assets.codec.gzip_bytes,
     'codec.wasm',
     onProgress
   );
   const instantiatedCodec = await WebAssembly.instantiate(codecRes.bytes);
   codec = instantiatedCodec.instance;
 
-  // 2. Load & decompress sysroot + emit + link + analyse (parallel fetches!)
   const [sysrootGz, emitGz, linkGz, analyseGz] = await Promise.all([
-    fetchCachedBytes(manifest.assets.sysroot.path, manifest.assets.sysroot.gzip_bytes, 'sysroot (std)', onProgress),
-    fetchCachedBytes(manifest.assets.emit.path, manifest.assets.emit.gzip_bytes, 'emit.wasm', onProgress),
-    fetchCachedBytes(manifest.assets.link.path, manifest.assets.link.gzip_bytes, 'link.wasm', onProgress),
-    fetchCachedBytes(manifest.assets.analyse.path, manifest.assets.analyse.gzip_bytes, 'analyse.wasm', onProgress),
+    fetchCachedBytes(m.assets.sysroot.path, m.assets.sysroot.gzip_bytes, 'sysroot (std)', onProgress),
+    fetchCachedBytes(m.assets.emit.path, m.assets.emit.gzip_bytes, 'emit.wasm', onProgress),
+    fetchCachedBytes(m.assets.link.path, m.assets.link.gzip_bytes, 'link.wasm', onProgress),
+    fetchCachedBytes(m.assets.analyse.path, m.assets.analyse.gzip_bytes, 'analyse.wasm', onProgress),
   ]);
 
   postMessage({ type: 'status', stage: 'compile', text: 'Decompressing & compiling WebAssembly modules…' });
@@ -262,11 +293,177 @@ async function init() {
   const allCached = sysrootGz.fromCache && emitGz.fromCache && linkGz.fromCache && analyseGz.fromCache;
   postMessage({
     type: 'ready',
-    rustVersion: manifest.rust_version,
-    rustCommit: manifest.rust_commit,
-    sysrootArtifacts: manifest.sysroot_artifacts,
+    rustVersion: m.rust_version,
+    rustCommit: m.rust_commit,
+    sysrootArtifacts: m.sysroot_artifacts,
     fromCache: allCached,
   });
+}
+
+// Runtime prelude injected transparently when a crate defines `fn main()` without custom exports.
+function buildPlaygroundRuntimeSource(rootFile, injectedLine) {
+  return `#![allow(dead_code, unused_macros)]
+
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn host_write(stream: u32, ptr: *const u8, len: usize);
+}
+
+pub fn __write(stream: u32, text: &str) {
+    // SAFETY: host_write reads valid UTF-8 from WASM linear memory synchronously.
+    unsafe { host_write(stream, text.as_ptr(), text.len()) };
+}
+
+pub fn __adjust_line(file: &str, line: u32) -> u32 {
+    if file == ${JSON.stringify(rootFile)} && line > ${injectedLine} {
+        line - 1
+    } else {
+        line
+    }
+}
+
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "explicit panic".to_string()
+        };
+        if let Some(loc) = info.location() {
+            let line = __adjust_line(loc.file(), loc.line());
+            __write(2, &format!("panicked at {}:{}:{}: {msg}\\n", loc.file(), line, loc.column()));
+        } else {
+            __write(2, &format!("panicked: {msg}\\n"));
+        }
+    }));
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::__pg_rt::__write(0, &format!($($arg)*)) };
+}
+
+macro_rules! println {
+    () => { $crate::__pg_rt::__write(0, "\\n") };
+    ($($arg:tt)*) => { $crate::__pg_rt::__write(0, &format!("{}\\n", format_args!($($arg)*))) };
+}
+
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::__pg_rt::__write(1, &format!($($arg)*)) };
+}
+
+macro_rules! eprintln {
+    () => { $crate::__pg_rt::__write(1, "\\n") };
+    ($($arg:tt)*) => { $crate::__pg_rt::__write(1, &format!("{}\\n", format_args!($($arg)*))) };
+}
+
+macro_rules! dbg {
+    () => {{
+        let line = $crate::__pg_rt::__adjust_line(file!(), line!());
+        $crate::__pg_rt::__write(1, &format!("[{}:{}:{}]\\n", file!(), line, column!()));
+    }};
+    ($val:expr $(,)?) => {
+        match $val {
+            tmp => {
+                let line = $crate::__pg_rt::__adjust_line(file!(), line!());
+                $crate::__pg_rt::__write(
+                    1,
+                    &format!("[{}:{}:{}] {} = {:#?}\\n", file!(), line, column!(), stringify!($val), &tmp),
+                );
+                tmp
+            }
+        }
+    };
+    ($($val:expr),+ $(,)?) => {
+        ($(dbg!($val)),+,)
+    };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __pg_main() {
+    install_panic_hook();
+    crate::main();
+}
+`;
+}
+
+function findPreludeInsertLine(source) {
+  const lines = source.split('\n');
+  let i = 0;
+  let inBlockComment = false;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (inBlockComment) {
+      if (trimmed.includes('*/')) inBlockComment = false;
+      i += 1;
+      continue;
+    }
+    if (trimmed === '' || trimmed.startsWith('//!')) {
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('/*')) {
+      if (!trimmed.includes('*/')) inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith('#![')) {
+      let depth = 0;
+      while (i < lines.length) {
+        for (const ch of lines[i]) {
+          if (ch === '[') depth += 1;
+          else if (ch === ']') depth -= 1;
+        }
+        i += 1;
+        if (depth <= 0) break;
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function prepareMainWrapper(files, root) {
+  const rootSrc = files[root];
+  if (typeof rootSrc !== 'string') return { files, injectedLine: null };
+  const hasMain = /(?:^|\n)\s*(?:pub\s+)?fn\s+main\s*\(/.test(rootSrc);
+  const hasCustomExports = /\bextern\s+"C"\s+fn\s+(?:main_run|render_frame|__pg_main)\b/.test(rootSrc);
+  if (!hasMain || hasCustomExports) return { files, injectedLine: null };
+
+  const insertIdx = findPreludeInsertLine(rootSrc);
+  const injectedLine = insertIdx + 1; // 1-based line number of the inserted directive
+  const lines = rootSrc.split('\n');
+  lines.splice(insertIdx, 0, '#[macro_use] mod __pg_rt;');
+
+  const dir = root.includes('/') ? root.slice(0, root.lastIndexOf('/') + 1) : '';
+  const rtPath = `${dir}__pg_rt.rs`;
+
+  return {
+    files: {
+      ...files,
+      [root]: lines.join('\n'),
+      [rtPath]: buildPlaygroundRuntimeSource(root, injectedLine),
+    },
+    injectedLine,
+  };
+}
+
+function adjustDiagnosticLines(diagnostics, root, injectedLine) {
+  if (!injectedLine) return diagnostics;
+  const adjustSpan = (span) => {
+    if (!span || span.file_name !== root) return span;
+    const next = { ...span };
+    if (next.line_start > injectedLine) next.line_start -= 1;
+    if (next.line_end > injectedLine) next.line_end -= 1;
+    return next;
+  };
+  return diagnostics.map((diag) => ({
+    ...diag,
+    spans: (diag.spans || []).map(adjustSpan),
+    children: diag.children ? adjustDiagnosticLines(diag.children, root, injectedLine) : diag.children,
+  }));
 }
 
 function readDiagnostics(digestHex) {
@@ -288,8 +485,8 @@ function readDiagnostics(digestHex) {
 
 function compileProject({ files, root, crateName, optLevel }) {
   const tStart = performance.now();
+  const { files: effectiveFiles, injectedLine } = prepareMainWrapper(files, root);
 
-  // 1. Pack AnalyseInput
   const parts = [];
   encodeBinStr(parts, root);
   encodeBinStr(parts, crateName);
@@ -297,7 +494,7 @@ function compileProject({ files, root, crateName, optLevel }) {
   encodeBinStr(parts, '2024');
   encodeBinStr(parts, optLevel);
   parts.push(librarySetDigestBytes);
-  const entries = Object.entries(files).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  const entries = Object.entries(effectiveFiles).sort((a, b) => (a[0] < b[0] ? -1 : 1));
   encodeBinU32(parts, entries.length);
   for (const [path, text] of entries) {
     encodeBinStr(parts, path);
@@ -309,11 +506,10 @@ function compileProject({ files, root, crateName, optLevel }) {
   const optionsDigestBytes = packed.slice(32, 64);
   ingestPackedArtifacts(packed, 64);
 
-  // 2. Run analyse.wasm
   postMessage({ type: 'compile-stage', stage: 'analyse', text: 'Running analyse.wasm (rustc 1.100.1)…' });
   const analyseRun = runProgram(analyseModule, storeMap.get(analyseInputDigestHex));
   const analyseJson = JSON.parse(decoder.decode(callCodec('unpack_analyse_result', analyseRun.resultBytes)));
-  const analyseDiagnostics = readDiagnostics(analyseJson.diagnostics);
+  const analyseDiagnostics = adjustDiagnosticLines(readDiagnostics(analyseJson.diagnostics), root, injectedLine);
 
   if (analyseJson.outcome !== 'compiled') {
     postMessage({
@@ -332,7 +528,6 @@ function compileProject({ files, root, crateName, optLevel }) {
     return;
   }
 
-  // 3. Run emit.wasm on each UnitIr
   const unitDigests = analyseJson.units || [];
   postMessage({
     type: 'compile-stage',
@@ -356,7 +551,6 @@ function compileProject({ files, root, crateName, optLevel }) {
     objectDigestBytesList.push(hexToBytes(emitJson.object));
   }
 
-  // 4. Pack LinkInput and run link.wasm
   postMessage({ type: 'compile-stage', stage: 'link', text: 'Running link.wasm (libwild)…' });
   const linkParts = [];
   encodeBinBytes(linkParts, analyseRun.resultBytes);
@@ -425,7 +619,9 @@ function hexToBytes(hex) {
 self.onmessage = async (event) => {
   const msg = event.data;
   try {
-    if (msg.type === 'init') {
+    if (msg.type === 'check-cache') {
+      await checkCacheStatus();
+    } else if (msg.type === 'init') {
       await init();
     } else if (msg.type === 'compile') {
       compileProject(msg);
@@ -433,7 +629,7 @@ self.onmessage = async (event) => {
   } catch (err) {
     postMessage({
       type: 'error',
-      fatal: msg.type === 'init',
+      fatal: msg.type === 'init' || msg.type === 'check-cache',
       message: err instanceof Error ? err.message : String(err),
     });
   }

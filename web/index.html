@@ -54,7 +54,7 @@
         <div class="meta-row"><span>Frontend</span><code>analyse.wasm</code></div>
         <div class="meta-row"><span>Codegen</span><code>emit.wasm</code></div>
         <div class="meta-row"><span>Linker</span><code>link.wasm</code></div>
-        <div class="meta-row"><span>Runtime</span><code id="cache-badge">Initializing…</code></div>
+        <div class="meta-row"><span>Runtime</span><code id="cache-badge">Waiting…</code></div>
       </div>
     </aside>
 
@@ -62,7 +62,7 @@
     <section class="editor-pane">
       <div class="pane-header">
         <div class="editor-tab" id="active-file-tab">src/lib.rs</div>
-        <div class="stage-pill" id="stage-pill">Booting compiler…</div>
+        <div class="stage-pill" id="stage-pill">Ready to load</div>
       </div>
       <div class="editor-shell">
         <div id="line-numbers" class="line-numbers" aria-hidden="true">1</div>
@@ -79,7 +79,7 @@
       </div>
     </section>
 
-    <!-- Right Pane: Preview Canvas + Console + Waterfall -->
+    <!-- Right Pane: Preview Canvas + Console / WASM Inspector + Waterfall -->
     <section class="output-pane">
       <div id="canvas-section" class="canvas-section hidden">
         <div class="pane-header">
@@ -103,10 +103,20 @@
 
       <div class="console-section">
         <div class="pane-header">
-          <span>CONSOLE &amp; DIAGNOSTICS</span>
+          <div class="pane-tabs" role="tablist">
+            <button id="tab-console" class="pane-tab active" role="tab" aria-selected="true">
+              CONSOLE &amp; DIAGNOSTICS
+            </button>
+            <button id="tab-inspector" class="pane-tab" role="tab" aria-selected="false">
+              WASM INSPECTOR
+            </button>
+          </div>
           <button id="clear-console-btn" class="icon-btn">Clear</button>
         </div>
         <div id="console-output" class="console-output"></div>
+        <div id="inspector-output" class="inspector-output hidden">
+          <div class="inspector-empty">Compile a crate to inspect its WebAssembly sections, imports, and exports.</div>
+        </div>
       </div>
 
       <div class="waterfall-bar" id="waterfall-bar">
@@ -134,19 +144,35 @@
     </section>
   </main>
 
-  <!-- First-load download progress overlay -->
+  <!-- First-load opt-in / progress overlay -->
   <div id="boot-overlay" class="boot-overlay">
     <div class="boot-card">
       <div class="boot-header">
         <div class="logo-dot"></div>
-        <h2>Loading <code>wasm-rustc</code></h2>
+        <h2><code>wasm-rustc</code> Browser Playground</h2>
       </div>
       <p class="boot-sub">
-        Real <code>rustc 1.100.1</code> + Cranelift + Wild linker compiled to pure WebAssembly.
-        Cached locally after the first download.
+        Real <code>rustc 1.100.1</code> + Cranelift + Wild linker running 100% client-side in WebAssembly—no server required.
       </p>
-      <div id="boot-status" class="boot-status">Initializing worker…</div>
-      <div id="boot-bars" class="boot-bars"></div>
+
+      <div id="boot-optin" class="boot-optin hidden">
+        <div class="boot-breakdown">
+          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code>26.9 MB gz</code></div>
+          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code>34.9 MB gz</code></div>
+          <div class="boot-stat"><span>Repeat visits</span><code>0 B (Cache API)</code></div>
+        </div>
+        <button id="boot-load-btn" class="btn btn-run boot-load-btn">
+          ▶ Load Compiler (~62 MB, cached locally)
+        </button>
+        <div class="boot-note">
+          Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+).
+        </div>
+      </div>
+
+      <div id="boot-progress-box">
+        <div id="boot-status" class="boot-status">Checking local cache…</div>
+        <div id="boot-bars" class="boot-bars"></div>
+      </div>
       <div id="boot-error" class="boot-error hidden"></div>
     </div>
   </div>
