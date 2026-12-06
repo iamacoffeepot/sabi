@@ -8,6 +8,9 @@
 //! instantiates the module afresh, gives it that state, and calls [`MAIN`], the program's `main`, which reads the
 //! crate's input as a fresh run does and finds the set's metadata already read.
 //!
+//! The runner keeps a snapshot for each set its environment names (`WASM_RUSTC_SNAPSHOT_SETS`), and starts a run
+//! from one only when that set is wholly within the run's own libraries.
+//!
 //! The state is a function of the program, the set, the runner's preview 1 answers and the engine's settings only,
 //! so the file is named by all of them. It is a cache: a run whose snapshot cannot be made runs fresh.
 //!
@@ -27,7 +30,8 @@ use std::process;
 use std::time::Instant;
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
-use wasm_rustc_contracts::TAG_BYTES;
+use std::collections::BTreeSet;
+use wasm_rustc_contracts::{AnalyseInput, LibrarySet, TAG_BYTES, unframe};
 use wasmtime::{Engine, Instance, Linker, Module, Mutability, Val};
 
 /// The first step's entry.
@@ -36,8 +40,9 @@ pub const PREPARE: &str = "rp_analyse_prepare";
 /// The second step's entry: the program's `main`, as `_start` calls it.
 pub const MAIN: &str = "__main_void";
 
-/// The runner's own environment variable naming the library set to snapshot, by digest.
-const SET_VARIABLE: &str = "WASM_RUSTC_SNAPSHOT_SET";
+/// The runner's own environment variable naming the library sets to keep snapshots of, by digest, separated by
+/// commas: in a pipeline, the sysroot sets its programs files name.
+const SETS_VARIABLE: &str = "WASM_RUSTC_SNAPSHOT_SETS";
 
 /// The unit the memory is compared and kept in.
 const PAGE_BYTES: usize = 4096;
@@ -67,16 +72,29 @@ pub struct Snapshot {
     data_offset: u64,
 }
 
-/// The snapshot for a run of `module`, when the runner's environment names a set and the module has two steps:
-/// read from beside the store, or made now. `None` means the run is fresh: no set named, a module of one step, or a
-/// snapshot that could not be made (said on the runner's standard error).
-pub fn for_run(store: &Store, engine: &Engine, module: &Module, program: Digest, limits: Limits) -> Option<Snapshot> {
+/// The snapshot for a run of `module` on `input`: when the module has two steps and a set the runner's environment
+/// names is wholly within the libraries of the input (an `AnalyseInput`), the largest such set's snapshot, read
+/// from beside the store or made now. `None` means the run is fresh: no set named or none within the input's, a
+/// module of one step, or a snapshot that could not be made (said on the runner's standard error).
+///
+/// Which set is chosen decides only how much of the input's metadata the first step has already read: the program
+/// serves a library from the snapshot only when its metadata digest is one the first step checked.
+pub fn for_run(
+    store: &Store,
+    engine: &Engine,
+    module: &Module,
+    program: Digest,
+    input: Digest,
+    limits: Limits,
+) -> Option<Snapshot> {
     #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
-    let set = env::var(SET_VARIABLE).ok().and_then(|text| Digest::from_hex(text.trim()))?;
+    let named = env::var(SETS_VARIABLE).ok()?;
     let two_steps = module.get_export(PREPARE).is_some() && module.get_export(MAIN).is_some();
     if !two_steps {
         return None;
     }
+    let sets: Vec<Digest> = named.split(',').filter_map(|text| Digest::from_hex(text.trim())).collect();
+    let set = within(store, input, &sets)?;
     match kept_or_made(store, engine, module, program, set, limits) {
         Ok(snapshot) => Some(snapshot),
         Err(fault) => {
@@ -84,6 +102,19 @@ pub fn for_run(store: &Store, engine: &Engine, module: &Module, program: Digest,
             None
         }
     }
+}
+
+/// Of `sets`, the one of most libraries whose every library's metadata is among those of the input's set.
+fn within(store: &Store, input: Digest, sets: &[Digest]) -> Option<Digest> {
+    let metadata_of = |set: Digest| -> Option<BTreeSet<Digest>> {
+        let set: LibrarySet = unframe(&store.get(set).ok()?).ok()?;
+        Some(set.libraries.iter().map(|library| library.metadata.digest()).collect())
+    };
+    let input: AnalyseInput = unframe(&store.get(input).ok()?).ok()?;
+    let available = metadata_of(input.libraries.digest())?;
+    let within = sets.iter().filter_map(|set| Some((*set, metadata_of(*set)?)));
+    let within = within.filter(|(_, wanted)| wanted.is_subset(&available));
+    within.max_by_key(|(_, wanted)| wanted.len()).map(|(set, _)| set)
 }
 
 fn kept_or_made(

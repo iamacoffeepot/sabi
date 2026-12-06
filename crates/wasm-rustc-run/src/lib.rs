@@ -257,7 +257,7 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
     }));
 
     let started = Instant::now();
-    let snapshot = snapshot::for_run(store, &engine, &module, request.program, limits);
+    let snapshot = snapshot::for_run(store, &engine, &module, request.program, request.input, limits);
     let (stop, mut wasi, memory_bytes) = match snapshot {
         Some(snapshot) => snapshot::run(&engine, &module, snapshot, wasi, limits)?,
         None => engine::run(&engine, &module, wasi, limits)?,
