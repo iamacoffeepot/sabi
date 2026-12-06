@@ -3,6 +3,9 @@
 //! Written from the BLAKE3 specification (the tree of 1024-byte chunks over the BLAKE2s-derived compression
 //! function), with no dependencies, so that a `wasm32-wasip1` program and the native harness share one small crate.
 //! It is checked against the official test vectors in `tests`.
+//!
+//! On wasm32 with simd128 (the programs are built with it), `Hasher::update` compresses four whole chunks at once, one
+//! chunk per vector lane (`blake3::simd`); the arithmetic and the digest are the scalar ones.
 
 #![no_std]
 #![forbid(unsafe_code)]
