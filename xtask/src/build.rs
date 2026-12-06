@@ -11,6 +11,7 @@ use wasm_rustc_digest::Digest;
 
 use crate::build_analyse;
 use crate::build_sysroot;
+use crate::build_web;
 use crate::command::workspace_root;
 use crate::prepare;
 use crate::upstreams::{self, Upstream};
@@ -21,6 +22,7 @@ pub enum BuildTarget {
     Emit,
     Link,
     Analyse,
+    Web,
     All,
 }
 
@@ -32,8 +34,9 @@ impl BuildTarget {
             Some("emit") => Ok(Self::Emit),
             Some("link") => Ok(Self::Link),
             Some("analyse") => Ok(Self::Analyse),
+            Some("web") => Ok(Self::Web),
             Some(other) => {
-                Err(format!("unknown build target `{other}` (expected sysroot, emit, link, analyse, or all)"))
+                Err(format!("unknown build target `{other}` (expected sysroot, emit, link, analyse, web, or all)"))
             }
         }
     }
@@ -52,6 +55,7 @@ pub fn run(target: BuildTarget) -> Result<(), String> {
         BuildTarget::Emit => build_emit(&root, &upstream_base, &pinned),
         BuildTarget::Link => build_link(&root, &upstream_base, &pinned),
         BuildTarget::Analyse => build_analyse::build(&root, &upstream_base, &pinned),
+        BuildTarget::Web => build_web::build(&root),
         BuildTarget::All => {
             build_sysroot::ensure(&root)?;
             build_emit(&root, &upstream_base, &pinned)?;

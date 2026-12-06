@@ -3,6 +3,7 @@
 mod build;
 mod build_analyse;
 mod build_sysroot;
+mod build_web;
 mod check;
 mod command;
 mod fetch;
@@ -77,9 +78,8 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
         "-h" | "--help" | "help" => Ok(Action::Help),
         "build" => {
             if rest.len() > 1 {
-                return Err(
-                    "`build` takes at most one target (`sysroot`, `emit`, `link`, `analyse`, or `all`)".to_owned()
-                );
+                return Err("`build` takes at most one target (`sysroot`, `emit`, `link`, `analyse`, `web`, or `all`)"
+                    .to_owned());
             }
             let target = BuildTarget::parse(rest.first().map(String::as_str))?;
             Ok(Action::Build(target))
@@ -117,7 +117,7 @@ fn write_usage() {
          cargo xtask check [fmt | clippy | deny | provenance | test]...\n  \
          cargo xtask fetch [rust | clif-to-wasm | wild]\n  \
          cargo xtask prepare [emit | link | rust | all]\n  \
-         cargo xtask build [sysroot | emit | link | analyse | all]\n  \
+         cargo xtask build [sysroot | emit | link | analyse | web | all]\n  \
          cargo xtask verify [browser-surface | corpus | tree | speed | repro [--full] | all]\n  \
          cargo xtask record corpus"
     );
