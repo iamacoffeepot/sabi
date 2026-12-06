@@ -256,11 +256,14 @@ pub struct State {
     /// The largest size the engine let the program's memory reach. A WASM memory never shrinks, so this is its size
     /// when the program stopped, and the run's peak.
     pub memory_bytes: u64,
+    /// Whether a growth of the program's memory was refused: past the runner's bound, past the memory type's
+    /// maximum, past what the engine's allocator holds for a memory (a pooling allocator's slot), or by the host.
+    pub memory_refused: bool,
 }
 
 impl State {
     pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
-        Self { wasi, memory_limit_bytes, memory_bytes: 0 }
+        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false }
     }
 }
 
@@ -274,6 +277,7 @@ impl ResourceLimiter for State {
     fn memory_growing(&mut self, _current: usize, desired: usize, maximum: Option<usize>) -> wasmtime::Result<bool> {
         match self.memory_limit_bytes {
             Some(limit_bytes) if desired as u64 > limit_bytes => {
+                self.memory_refused = true;
                 Err(wasmtime::Error::new(MemoryBoundReached { wanted_bytes: desired, limit_bytes }))
             }
             _ => {
@@ -285,6 +289,13 @@ impl ResourceLimiter for State {
                 Ok(true)
             }
         }
+    }
+
+    /// The engine refused a growth this limiter let through: past the memory type's maximum or the allocator's
+    /// room, or the host had no memory to give. The program sees `memory.grow` fail and goes on as it chooses.
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.memory_refused = true;
+        Ok(())
     }
 
     fn table_growing(&mut self, _current: usize, _desired: usize, _maximum: Option<usize>) -> wasmtime::Result<bool> {
@@ -316,8 +327,7 @@ pub fn on_thread<T: Send + 'static>(
 
 /// One instance of the program, from instantiation to its stop.
 fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (Stop, Wasi, u64) {
-    let state = State { wasi, memory_limit_bytes: limits.memory_limit_bytes, memory_bytes: 0 };
-    let mut store = wasmtime::Store::new(engine, state);
+    let mut store = wasmtime::Store::new(engine, State::new(wasi, limits.memory_limit_bytes));
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let started = start(engine, module, &mut store, limits);

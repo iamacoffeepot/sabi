@@ -18,6 +18,7 @@ pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
 use engine::{Limits, Stop};
+use snapshot::Second;
 use std::env;
 use std::fmt;
 use std::io;
@@ -239,11 +240,61 @@ fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
     Ok(first)
 }
 
-/// One run from scratch: build the view, run the module, check what it left, and move it into the store. The
-/// program's command line is the one argument the contract gives.
+/// One run from scratch. A run that began from a library-set snapshot and stopped on a bound of fuel or memory is
+/// run again fresh, and the fresh run's outcome is the run's: the snapshot's first step read and checked every
+/// library of the set, where a fresh run reads only those the crate loads, so a bound can fall inside work the fresh
+/// run never does. Every other fault of a run from a snapshot is the run's, and is never run again.
+#[allow(clippy::print_stderr, reason = "the runner's own note of a run begun again, which a reader counts")]
 fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
+    match begun(store, request, Begin::FromSnapshot) {
+        Ok(ran) => Ok(ran),
+        Err(Unfinished::Fault(fault)) => Err(fault),
+        Err(Unfinished::Bound { set, fault }) => {
+            let (program, input, reason) = (request.program, request.input, fault.reason);
+            eprintln!("wasm-rustc-run: retried fresh reason={reason} snapshot={set} program={program} input={input}");
+            RunLog::of(store).retried(request, set, &fault).map_err(Fault::runner)?;
+            begun(store, request, Begin::Fresh).map_err(Unfinished::into_fault)
+        }
+    }
+}
+
+/// Where a run's program state may begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Begin {
+    /// From the snapshot of a library set, when the runner's environment names one within the input's libraries.
+    FromSnapshot,
+    /// From a fresh instance, whatever the environment names.
+    Fresh,
+}
+
+/// A run that produced nothing.
+enum Unfinished {
+    /// The run's fault.
+    Fault(Fault),
+    /// A run from the snapshot of `set` reached a bound of fuel or memory, which a fresh run may not reach.
+    Bound { set: Digest, fault: Fault },
+}
+
+impl From<Fault> for Unfinished {
+    fn from(fault: Fault) -> Self {
+        Self::Fault(fault)
+    }
+}
+
+impl Unfinished {
+    fn into_fault(self) -> Fault {
+        match self {
+            Self::Fault(fault) | Self::Bound { fault, .. } => fault,
+        }
+    }
+}
+
+/// One run from scratch, begun as `begin` allows: build the view, run the module, check what it left, and move it
+/// into the store. The program's command line is the one argument the contract gives.
+fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinished> {
     if !store.has(request.program) {
-        return Err(Fault::new(FaultReason::ProgramMissing, format!("the store does not hold {}", request.program)));
+        let detail = format!("the store does not hold {}", request.program);
+        return Err(Fault::new(FaultReason::ProgramMissing, detail).into());
     }
     let closure = store.closure(request.input).map_err(|error| missing(FaultReason::InputMissing, &error))?;
 
@@ -268,15 +319,24 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
     }));
 
     let started = Instant::now();
-    let snapshot = snapshot::for_run(store, &engine, &module, request.program, request.input, limits);
+    let snapshot = match begin {
+        Begin::FromSnapshot => snapshot::for_run(store, &engine, &module, request.program, request.input, limits),
+        Begin::Fresh => None,
+    };
     let (start, (stop, mut wasi, memory_bytes)) = match snapshot {
-        Some(snapshot) => (Start::Snapshot(snapshot.set()), snapshot::run(&engine, &module, snapshot, wasi, limits)?),
+        Some(snapshot) => {
+            let set = snapshot.set();
+            match snapshot::run(&engine, &module, snapshot, wasi, limits)? {
+                Second::Stopped(stop, wasi, memory_bytes) => (Start::Snapshot(set), (stop, wasi, memory_bytes)),
+                Second::Bound(fault) => return Err(Unfinished::Bound { set, fault }),
+            }
+        }
         None => (Start::Fresh, engine::run(&engine, &module, wasi, limits)?),
     };
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
-        return Err(fault.of_a_program_at(memory_bytes));
+        return Err(fault.of_a_program_at(memory_bytes).into());
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;

@@ -91,6 +91,16 @@ impl RunLog {
         ))
     }
 
+    /// A run from the snapshot of `set` that reached a bound, `fault`, and is run again fresh: the event that comes
+    /// before the fresh run's own.
+    pub(crate) fn retried(&self, request: &Request, set: Digest, fault: &Fault) -> io::Result<()> {
+        let (program, input, reason) = (request.program, request.input, fault.reason);
+        self.append(&format!(
+            r#"{{"event":"retried","program":"{program}","input":"{input}","snapshot":"{set}","reason":"{reason}","at":"{}"}}"#,
+            now()
+        ))
+    }
+
     pub(crate) fn fault(&self, request: &Request, fault: &Fault, wall_millis: u64) -> io::Result<()> {
         let (program, input, reason) = (request.program, request.input, fault.reason);
         let detail = json_text(&fault.detail);

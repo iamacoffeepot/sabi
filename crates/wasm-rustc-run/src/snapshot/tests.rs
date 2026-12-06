@@ -3,9 +3,10 @@
 use super::file::{self, Kept, Snapshot};
 use super::globals::declared_mutable_globals;
 use super::restore::Restore;
-use super::{Made, PAGE_BYTES, instantiate, memory, take};
+use super::{Made, PAGE_BYTES, bound, instantiate, memory, take};
 use crate::engine::{self, Limits};
 use crate::wasi::{Files, Wasi};
+use crate::{Fault, FaultReason};
 use std::env;
 use std::fs;
 use std::io;
@@ -180,4 +181,33 @@ fn every_mutable_global_is_counted_past_a_tag_import() {
     fs::write(&path, [vec![0; TAG_BYTES], module].concat()).unwrap();
 
     assert_eq!(declared_mutable_globals(&path).unwrap(), 3);
+}
+
+#[test]
+fn only_a_bound_of_fuel_or_memory_is_run_again_fresh() {
+    // Catches: a fault of the program's own run again fresh, which would hide what a run from a snapshot found (a
+    // trap with no refused growth, a non-zero exit, a result left wrong) or a fault of the runner; and a refused
+    // growth the runner does not see, so a run from a snapshot that traps at the memory's maximum, a pooling
+    // allocator's slot or the runner's own bound ends there where the fresh run of the crate fits.
+    let module = module(&[section(5, &[1, 0x01, 1, 2]), section(7, &[vec![1], name("memory"), vec![2, 0]].concat())]);
+    for (limit_bytes, grow_pages) in [(None, 2), (Some(65_536), 1)] {
+        let limits = Limits { fuel: None, memory_limit_bytes: limit_bytes };
+        let engine = engine::engine(limits).unwrap();
+        let module = Module::new(&engine, &module).unwrap();
+        let (mut store, instance) = instantiate(&engine, &module, quiet_world(), limits).unwrap();
+        assert!(!store.data().memory_refused);
+        assert!(memory(&mut store, &instance).unwrap().grow(&mut store, grow_pages).is_err());
+        assert!(store.data().memory_refused, "{limit_bytes:?}: a refused growth not seen");
+    }
+
+    let fault = |reason| Fault::new(reason, "");
+    assert!(bound(&fault(FaultReason::Trapped), true));
+    assert!(!bound(&fault(FaultReason::Trapped), false));
+    for reason in [FaultReason::OutOfFuel, FaultReason::OutOfMemory] {
+        assert!(bound(&fault(reason), false), "{reason}");
+    }
+    let own = [FaultReason::Failed, FaultReason::ResultMissing, FaultReason::ResultKind, FaultReason::Runner];
+    for reason in own {
+        assert!(!bound(&fault(reason), true), "{reason}");
+    }
 }

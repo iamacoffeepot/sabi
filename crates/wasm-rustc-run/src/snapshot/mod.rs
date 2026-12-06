@@ -26,10 +26,10 @@ mod tests;
 
 pub use file::{Kept, Snapshot};
 
-use crate::Fault;
 use crate::engine::{self, Ended, Limits, State, Stop};
 use crate::view::{Streams, View};
 use crate::wasi::{self, Files, Wasi};
+use crate::{Fault, FaultReason};
 use restore::Restore;
 use std::collections::BTreeSet;
 use std::env;
@@ -280,14 +280,19 @@ fn memory(store: &mut wasmtime::Store<State>, instance: &Instance) -> Result<was
     instance.get_memory(&mut *store, "memory").ok_or_else(|| Fault::runner("the module exports no memory"))
 }
 
+/// How a run from a snapshot ended.
+#[allow(clippy::large_enum_variant, reason = "one per run, moved once from the program's thread")]
+pub enum Second {
+    /// The program stopped as a fresh run stops: how, the world as it left it, and the size its memory reached.
+    Stopped(Stop, Wasi, u64),
+    /// The run reached a bound of fuel or memory, which the fresh run of the same crate may not reach: the first
+    /// step read and checked every library of the set, and a fresh run reads only those the crate loads. The runner
+    /// runs it again fresh, and the fresh run's outcome is the run's.
+    Bound(Fault),
+}
+
 /// Runs the program's second step in `wasi`'s world from `snapshot`: as [`engine::run`] runs `_start`.
-pub fn run(
-    engine: &Engine,
-    module: &Module,
-    snapshot: Snapshot,
-    wasi: Wasi,
-    limits: Limits,
-) -> Result<(Stop, Wasi, u64), Fault> {
+pub fn run(engine: &Engine, module: &Module, snapshot: Snapshot, wasi: Wasi, limits: Limits) -> Result<Second, Fault> {
     let guest =
         engine::on_thread(engine, module, move |engine, module| second_step(engine, module, &snapshot, wasi, limits))?;
     guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))?
@@ -299,13 +304,33 @@ fn second_step(
     snapshot: &Snapshot,
     wasi: Wasi,
     limits: Limits,
-) -> Result<(Stop, Wasi, u64), Fault> {
+) -> Result<Second, Fault> {
     let (mut store, instance) = instantiate(engine, module, wasi, limits)?;
-    snapshot.give(&mut store, &instance, limits, Restore::of_host())?;
+    if let Err(fault) = snapshot.give(&mut store, &instance, limits, Restore::of_host()) {
+        // The kept memory is itself past the memory's bound.
+        if store.data().memory_refused {
+            return Ok(Second::Bound(fault));
+        }
+        return Err(fault);
+    }
     let started = call_main(&mut store, &instance);
-    let State { mut wasi, memory_bytes, .. } = store.into_data();
-    let stop = engine::stopped(started, &mut wasi);
-    Ok((stop, wasi, memory_bytes))
+    let State { mut wasi, memory_bytes, memory_refused, .. } = store.into_data();
+    match engine::stopped(started, &mut wasi) {
+        Stop::Fault(fault) if bound(&fault, memory_refused) => Ok(Second::Bound(fault.of_a_program_at(memory_bytes))),
+        stop => Ok(Second::Stopped(stop, wasi, memory_bytes)),
+    }
+}
+
+/// Whether `fault` is a bound of fuel or memory: the fuel ran out, the runner's memory bound was reached, or the
+/// program trapped after a growth of its memory was refused (`memory_refused`), which is how a program meets the
+/// memory type's maximum or a pooling allocator's slot. Any other fault, a trap without a refused growth included, is
+/// the program's own and the run's outcome.
+pub const fn bound(fault: &Fault, memory_refused: bool) -> bool {
+    match fault.reason {
+        FaultReason::OutOfFuel | FaultReason::OutOfMemory => true,
+        FaultReason::Trapped => memory_refused,
+        _ => false,
+    }
 }
 
 /// Calls `main` as `_start` does: a status other than 0 is the exit `_start` would make with it.
