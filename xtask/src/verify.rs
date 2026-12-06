@@ -24,7 +24,9 @@ pub enum VerifyTarget {
     Repro,
     ReproFull,
     /// Every result digest this root's last `verify corpus` and `verify tree` wrote, against another root's.
-    DigestIdentity { old: PathBuf },
+    DigestIdentity {
+        old: PathBuf,
+    },
     All,
 }
 
@@ -112,7 +114,8 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
 
     // Every program run is made twice and compared (`wasm-rustc-pipe --twice`), so this comparison is also the
     // purity check, and no result remembered in the store from an earlier run stands in for a run of this one.
-    let _ = writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm, each run twice");
+    let _ =
+        writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm, each run twice");
     let right_side = format!("pipeline-twice {}", programs_file.display());
     run_checked(
         Command::new(&diff)
@@ -126,7 +129,8 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
 
     // The comparison must be able to fail: with the pipeline side broken on purpose, exactly the canaries
     // differ, each in the channel it was written to break, and the control program does not.
-    let _ = writeln!(io::stdout(), "==> verifying the comparison catches a pipeline broken on purpose (--cfg rp_break)");
+    let _ =
+        writeln!(io::stdout(), "==> verifying the comparison catches a pipeline broken on purpose (--cfg rp_break)");
     let broken_side = format!("pipeline {} --cfg rp_break", programs_file.display());
     let break_work = verify_dir.join("corpus-break");
     fs::create_dir_all(&break_work).map_err(|error| format!("cannot create {}: {error}", break_work.display()))?;
@@ -140,7 +144,14 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
             .args(["--expect", "canary_return=return", "--expect", "canary_buffer=buffer"])
             .args(["--expect", "canary_trap=outcome", "--expect", "canary_compile=outcome,diagnostics"])
             .args(["--expect", "canary_warning=diagnostics"])
-            .args(["canary_return", "canary_buffer", "canary_trap", "canary_compile", "canary_warning", "int_wrapping"]),
+            .args([
+                "canary_return",
+                "canary_buffer",
+                "canary_trap",
+                "canary_compile",
+                "canary_warning",
+                "int_wrapping",
+            ]),
         "wasm-rustc-diff break is caught",
     )
 }
@@ -187,7 +198,10 @@ fn verify_digest_identity(root: &Path, old: &Path) -> Result<(), String> {
             .filter(|path| path.is_file())
             .collect();
         if files.is_empty() {
-            return Err(format!("{} holds no programs file (run `cargo xtask verify corpus` there)", verify_dir.display()));
+            return Err(format!(
+                "{} holds no programs file (run `cargo xtask verify corpus` there)",
+                verify_dir.display()
+            ));
         }
         Ok(files)
     };
