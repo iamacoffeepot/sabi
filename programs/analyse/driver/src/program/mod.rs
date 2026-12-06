@@ -18,7 +18,7 @@ mod streams;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
-use wasm_rustc_contracts::AnalyseInput;
+use wasm_rustc_contracts::{AnalyseInput, LibrarySet};
 use wasm_rustc_program::{ProgramError, Run};
 
 pub use self::arguments::{Refused, arguments, format_arguments};
@@ -26,6 +26,7 @@ pub use self::streams::{Held, Texts};
 use self::input::Prepared;
 use crate::backend;
 use crate::compile::{Outcome, compile};
+use crate::metadata_loader::{self, PrepareFault};
 use crate::request::Request;
 
 /// Why a run produced no result. A compile error is not one of these: it is a result.
@@ -84,6 +85,21 @@ pub fn run(run: &Run, scratch: &Path) -> Result<(), Fault> {
     fs::remove_dir_all(scratch).map_err(scratch_fault)?;
 
     result::write(run, outcome, texts, written)
+}
+
+/// The first step of a run from a library-set snapshot: `/in/input` is a `LibrarySet`, and the metadata of each of
+/// its libraries is read, checked against its digest and kept (`metadata_loader::prepare`). Nothing of a crate is
+/// read, and nothing is written. Returns the number of libraries kept.
+///
+/// # Errors
+///
+/// The [`Fault`] of a read that fails, and [`Fault::NotCarried`] for a second preparation.
+pub fn prepare(run: &Run) -> Result<usize, Fault> {
+    let set: LibrarySet = run.input()?;
+    metadata_loader::prepare(run, &set).map_err(|fault| match fault {
+        PrepareFault::Program(error) => Fault::Program(error),
+        PrepareFault::Twice => Fault::NotCarried("a second library-set preparation".to_owned()),
+    })
 }
 
 /// Compiles with the two standard streams held, so what the compiler prints is gathered for the result
