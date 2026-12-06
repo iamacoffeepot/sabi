@@ -37,12 +37,15 @@ use cranelift_codegen::entity::PrimaryMap;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
     Block, ConstantData, Endianness, Function, Inst, InstBuilder, InstructionData, JumpTable, MemFlagsData, Opcode,
-    StackSlot, Type, Value, types,
+    StackSlot, Type, Value, ValueDef, types,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The bytes of a vector piece.
 const VECTOR_BYTES: i64 = 16;
+
+/// The most `insertlane`s a chain is followed through: as many as a 128-bit vector has lanes.
+const LANE_WALK: usize = 16;
 
 /// What one run of the pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +221,8 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
                             let held = current[variable].expect("a lane write reads its piece, which has a zero");
                             let held = cast(&mut cursor, lanes, held);
                             let replaced = cursor.ins().insertlane(held, value, index);
-                            cast(&mut cursor, piece_type, replaced)
+                            let whole = copied_whole(cursor.func, replaced).unwrap_or(replaced);
+                            cast(&mut cursor, piece_type, whole)
                         }
                     };
                     current[variable] = Some(written);
@@ -232,7 +236,7 @@ pub(super) fn promote(func: &mut Function) -> Promoted {
                         View::Cast => cast(&mut cursor, result_type, held),
                         View::Lane { lanes, index } => {
                             let held = cast(&mut cursor, lanes, held);
-                            cursor.ins().extractlane(held, index)
+                            read_lane(&mut cursor, held, index)
                         }
                     };
                     func.dfg.clear_results(inst);
@@ -376,12 +380,112 @@ fn view_of(vector: Type, at: i64, ty: Type) -> Option<View> {
     aligned.then_some(View::Lane { lanes, index })
 }
 
-/// The value as `ty`: itself, or a little-endian `bitcast` of its bytes written at the cursor.
+/// The value as `ty`: itself, the value a `bitcast` made it from when that has the type, or a little-endian `bitcast`
+/// of its bytes written at the cursor.
 fn cast(cursor: &mut FuncCursor<'_>, ty: Type, value: Value) -> Value {
+    let value = cursor.func.dfg.resolve_aliases(value);
     if cursor.func.dfg.value_type(value) == ty {
         return value;
     }
+    let origin = cast_operand(cursor.func, value).filter(|&origin| cursor.func.dfg.value_type(origin) == ty);
+    if let Some(origin) = origin {
+        return origin;
+    }
     cursor.ins().bitcast(ty, MemFlagsData::new().with_endianness(Endianness::Little), value)
+}
+
+/// Lane `index` of a vector value: what the outermost `insertlane` of that lane in the chain that makes the value
+/// wrote, or an `extractlane` written at the cursor from below the chain's writes of other lanes.
+fn read_lane(cursor: &mut FuncCursor<'_>, held: Value, index: u8) -> Value {
+    let mut at = held;
+    for _ in 0..LANE_WALK {
+        let Some((base, lane, written)) = insertion(cursor.func, at) else {
+            break;
+        };
+        if written == index {
+            return lane;
+        }
+        at = base;
+    }
+    cursor.ins().extractlane(at, index)
+}
+
+/// The vector a chain of `insertlane`s that ends in `value` copies whole: when its outermost writes of the lanes cover
+/// every lane, and each is that lane of one vector read with `extractlane`, that vector, as the value's type.
+fn copied_whole(func: &Function, value: Value) -> Option<Value> {
+    let ty = func.dfg.value_type(value);
+    let mut covered: u32 = 0;
+    let mut source: Option<(Value, Value)> = None;
+    let mut at = value;
+    for _ in 0..LANE_WALK {
+        let (base, lane, index) = insertion(func, at)?;
+        let bit = 1u32 << index;
+        let outermost = covered & bit == 0;
+        if outermost {
+            let (from, from_index) = extraction(func, lane)?;
+            let origin = uncast(func, from);
+            let same_lane = from_index == index && func.dfg.value_type(from) == ty;
+            let same_source = source.is_none_or(|(known, _)| known == origin);
+            let copies = same_lane && same_source;
+            if !copies {
+                return None;
+            }
+            source = Some((origin, from));
+            covered |= bit;
+        }
+        let whole = covered.count_ones() == ty.lane_count();
+        if whole {
+            return source.map(|(_, from)| from);
+        }
+        at = base;
+    }
+    None
+}
+
+/// The operand of the `bitcast` that makes the value, when one that keeps the little-endian order of the bytes does.
+fn cast_operand(func: &Function, value: Value) -> Option<Value> {
+    let ValueDef::Result(inst, _) = func.dfg.value_def(func.dfg.resolve_aliases(value)) else {
+        return None;
+    };
+    let InstructionData::LoadNoOffset { opcode: Opcode::Bitcast, arg, .. } = func.dfg.insts[inst] else {
+        return None;
+    };
+    let little_endian = func.dfg.insts[inst]
+        .memflags_data(&func.dfg)
+        .is_none_or(|flags| flags.explicit_endianness() != Some(Endianness::Big));
+    little_endian.then(|| func.dfg.resolve_aliases(arg))
+}
+
+/// The value under any `bitcast`s.
+fn uncast(func: &Function, value: Value) -> Value {
+    let mut value = func.dfg.resolve_aliases(value);
+    while let Some(operand) = cast_operand(func, value) {
+        value = operand;
+    }
+    value
+}
+
+/// The vector, lane value and lane of the `insertlane` that makes the value, when one does.
+fn insertion(func: &Function, value: Value) -> Option<(Value, Value, u8)> {
+    let ValueDef::Result(inst, _) = func.dfg.value_def(func.dfg.resolve_aliases(value)) else {
+        return None;
+    };
+    let InstructionData::TernaryImm8 { opcode: Opcode::Insertlane, args: [base, lane], imm } = func.dfg.insts[inst]
+    else {
+        return None;
+    };
+    Some((func.dfg.resolve_aliases(base), func.dfg.resolve_aliases(lane), imm))
+}
+
+/// The vector and lane of the `extractlane` that makes the value, when one does.
+fn extraction(func: &Function, value: Value) -> Option<(Value, u8)> {
+    let ValueDef::Result(inst, _) = func.dfg.value_def(func.dfg.resolve_aliases(value)) else {
+        return None;
+    };
+    let InstructionData::BinaryImm8 { opcode: Opcode::Extractlane, arg, imm } = func.dfg.insts[inst] else {
+        return None;
+    };
+    Some((func.dfg.resolve_aliases(arg), imm))
 }
 
 /// The address, offset, type and direction of a plain `load` or `store`.
@@ -515,7 +619,6 @@ fn drop_slots(func: &mut Function, promoted: &BTreeSet<StackSlot>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cranelift_codegen::ir::ValueDef;
     use cranelift_codegen::settings;
 
     fn parse(text: &str) -> Function {
@@ -594,18 +697,6 @@ mod tests {
         assert_eq!(func.dfg.insts[first].opcode(), Opcode::Vconst);
     }
 
-    /// The value under any `bitcast`s.
-    fn uncast(func: &Function, value: Value) -> Value {
-        let mut value = func.dfg.resolve_aliases(value);
-        while let ValueDef::Result(inst, _) = func.dfg.value_def(value) {
-            if func.dfg.insts[inst].opcode() != Opcode::Bitcast {
-                break;
-            }
-            value = func.dfg.resolve_aliases(func.dfg.inst_args(inst)[0]);
-        }
-        value
-    }
-
     /// The instruction that makes the value, under any `bitcast`s.
     fn maker(func: &Function, value: Value) -> Inst {
         let ValueDef::Result(inst, _) = func.dfg.value_def(uncast(func, value)) else {
@@ -634,32 +725,74 @@ mod tests {
         (copies, func.dfg.insts[inst].opcode())
     }
 
-    /// Would catch a vector slot that an inlined `v128::as_i8x16` moves as two `i64` halves left in memory, a half
-    /// written to or read from the wrong lane, or a lane write that does not read the rest of its piece (the second
-    /// slot's first write then has no zero to start from).
-    #[test]
-    fn a_vector_moved_as_two_i64_halves_stays_in_vector_values_with_its_lanes_in_order() {
-        let (promoted, left, func) = promoted(
-            "function u0:0(i8x16) -> i8x16 system_v {
+    /// The function `v128::as_i8x16` becomes once inlined: a vector stored, read back as two `i64` halves, and the
+    /// halves written to a second slot that is read as a vector.
+    fn halves_moved(first: &str, second: &str) -> String {
+        format!(
+            "function u0:0(i8x16) -> i8x16 system_v {{
                 ss0 = explicit_slot 16, align = 16
                 ss1 = explicit_slot 16, align = 16
             block0(v0: i8x16):
                 v1 = stack_addr.i32 ss0
                 store notrap v0, v1
-                v2 = load.i64 notrap aligned v1+8
-                v3 = load.i64 notrap aligned v1
+                v2 = load.i64 notrap aligned v1
+                v3 = load.i64 notrap aligned v1+8
                 v4 = stack_addr.i32 ss1
-                store notrap aligned v3, v4
-                store notrap aligned v2, v4+8
+                store notrap aligned {first}, v4
+                store notrap aligned {second}, v4+8
                 v5 = load.i8x16 notrap v4
                 return v5
-            }",
-        );
+            }}"
+        )
+    }
+
+    /// Would catch the move left in memory, or left as lane reads and writes where the vector itself is copied, or a
+    /// lane write that does not read the rest of its piece (the second slot's first write has no zero to start from).
+    #[test]
+    fn a_vector_moved_as_two_i64_halves_is_the_vector_itself() {
+        let (promoted, left, func) = promoted(&halves_moved("v2", "v3"));
+        assert_eq!((promoted.slots, left, func.sized_stack_slots.len()), (2, 0, 0));
+        let entry = func.layout.entry_block().unwrap();
+        let returned = func.dfg.inst_args(func.layout.last_inst(entry).unwrap())[0];
+        assert_eq!(func.dfg.resolve_aliases(returned), func.dfg.block_params(entry)[0]);
+    }
+
+    /// Would catch a half written to or read from the wrong lane, or halves taken for a copy of the whole vector when
+    /// they are swapped.
+    #[test]
+    fn swapped_i64_halves_of_a_vector_land_in_the_lanes_written() {
+        let (promoted, left, func) = promoted(&halves_moved("v3", "v2"));
         assert_eq!((promoted.slots, left, func.sized_stack_slots.len()), (2, 0, 0));
         let entry = func.layout.entry_block().unwrap();
         let source = func.dfg.block_params(entry)[0];
         let returned = func.dfg.inst_args(func.layout.last_inst(entry).unwrap())[0];
-        assert_eq!(lane_copies(&func, returned, source), (vec![(1, 1), (0, 0)], Opcode::Vconst));
+        assert_eq!(lane_copies(&func, returned, source), (vec![(1, 0), (0, 1)], Opcode::Vconst));
+    }
+
+    /// Would catch a lane read after a lane write taken from the wrong lane, or from memory.
+    #[test]
+    fn a_lane_read_after_a_lane_write_is_the_value_written_and_other_lanes_are_the_vectors() {
+        let (promoted, left, func) = promoted(
+            "function u0:0(i8x16, i64) -> i64, i64 system_v {
+                ss0 = explicit_slot 16, align = 16
+            block0(v0: i8x16, v1: i64):
+                v2 = stack_addr.i32 ss0
+                store notrap v0, v2
+                store notrap aligned v1, v2+8
+                v3 = load.i64 notrap aligned v2+8
+                v4 = load.i64 notrap aligned v2
+                return v3, v4
+            }",
+        );
+        assert_eq!((promoted.slots, left), (1, 0));
+        let entry = func.layout.entry_block().unwrap();
+        let [vector, written] = func.dfg.block_params(entry) else {
+            panic!("two parameters")
+        };
+        let returned = func.dfg.inst_args(func.layout.last_inst(entry).unwrap());
+        assert_eq!(func.dfg.resolve_aliases(returned[0]), *written);
+        let (from, lane) = extraction(&func, returned[1]).unwrap();
+        assert_eq!((uncast(&func, from), lane), (*vector, 0));
     }
 
     /// Would catch a scalar that straddles two lanes of a vector piece read as the lane it starts in.
