@@ -8,6 +8,7 @@ mod check;
 mod engine;
 mod exec;
 mod log;
+mod snapshot;
 mod view;
 mod wasi;
 
@@ -256,7 +257,11 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
     }));
 
     let started = Instant::now();
-    let (stop, mut wasi, memory_bytes) = engine::run(&engine, &module, wasi, limits)?;
+    let snapshot = snapshot::for_run(store, &engine, &module, request.program, limits);
+    let (stop, mut wasi, memory_bytes) = match snapshot {
+        Some(snapshot) => snapshot::run(&engine, &module, snapshot, wasi, limits)?,
+        None => engine::run(&engine, &module, wasi, limits)?,
+    };
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
