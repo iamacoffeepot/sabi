@@ -10,6 +10,7 @@
 //! the record are as they are now.
 //!
 //! The record is a line of the run log (`"event":"task"`): the key, the answer's digest, and the dependencies.
+//! The answer is looked up by its key alone ([`crate::remembered`]), never in the log.
 //!
 //! Tasks are run today only where the runner's environment asks (`WASM_RUSTC_PAUSE_TASK`, with
 //! `WASM_RUSTC_PAUSES`). `bodies` gives every paused program of a run in parts that task, twice. `units` lowers
@@ -28,6 +29,7 @@ use crate::engine::{Limits, PROGRAM_STACK_BYTES, Stop, TaskRun};
 use crate::log::RunLog;
 use crate::parts::TASK_RUNS;
 use crate::parts::Tasks;
+use crate::remembered::Remembered;
 use crate::snapshot::{Given, Paused};
 use crate::view::View;
 use crate::wasi::{Files, Wasi};
@@ -362,7 +364,7 @@ fn why_no_answer(world: &mut Wasi) -> String {
 /// # Errors
 ///
 /// The fault `Impure` when two runs of a task from one kept program differ, or an answer differs from the one
-/// remembered; the runner's own [`Fault`] when the log cannot be read or written.
+/// remembered; the runner's own [`Fault`] when the log cannot be written, or what is remembered read or written.
 pub fn settle(
     store: &Store,
     request: &Request,
@@ -390,7 +392,8 @@ pub fn settle(
 
     let key_of = |answered: &Answered| key(request.program, answered.pause, answered.task, &answered.dependencies);
     let keys: BTreeSet<Digest> = answered.iter().map(key_of).collect();
-    let remembered = log.remembered_tasks(&keys).map_err(Fault::runner)?;
+    let kept = Remembered::of(store);
+    let remembered = kept.answers(&keys).map_err(Fault::runner)?;
 
     for same_task in answered.chunk_by(|first, second| (first.pause, first.task) == (second.pause, second.task)) {
         let Answered { pause, task, answer: first, dependencies, .. } = &same_task[0];
@@ -408,6 +411,7 @@ pub fn settle(
                     return Err(Fault::new(FaultReason::Impure, detail));
                 }
                 log.task(request, *pause, *task, key, *answer, dependencies).map_err(Fault::runner)?;
+                kept.keep_answer(key, *answer).map_err(Fault::runner)?;
             }
             Err(fault) => log.task_fault(request, *pause, *task, key, fault).map_err(Fault::runner)?,
         }

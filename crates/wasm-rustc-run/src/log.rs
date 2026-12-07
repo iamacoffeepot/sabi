@@ -1,10 +1,13 @@
 //! The run log: `<store>/runs.jsonl`, one JSON object per line, appended under a lock. It stands in for the journal
 //! of the owner's runtime, and its events take their names from there.
+//!
+//! The runner writes the log and never reads it back. What a later run needs from an earlier one, the result of a
+//! pair and the answer of a task, is kept where it is found by name ([`crate::remembered`]), so a run costs the
+//! same however long the log has grown.
 
 use crate::parts::{Entry, Instances, Parts};
 use crate::task::Dependency;
 use crate::{Fault, Ran, Request, Start};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -41,49 +44,6 @@ impl RunLog {
             OpenOptions::new().append(true).open(path)
         };
         Ok((emptied("stdout")?, emptied("stderr")?))
-    }
-
-    /// The result recorded for the pair by its latest `transition`: none when it has not run to a result.
-    ///
-    /// # Errors
-    ///
-    /// When the log cannot be read.
-    pub fn remembered(&self, program: Digest, input: Digest) -> io::Result<Option<Digest>> {
-        let text = match fs::read_to_string(self.path()) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-
-        let (program, input) = (program.to_string(), input.to_string());
-        let transitions = text.lines().filter(|line| records_transition(line, &program, &input));
-        Ok(transitions.filter_map(|line| field(line, "result")).filter_map(Digest::from_hex).next_back())
-    }
-
-    /// The answer recorded under each of `keys` by its latest `task` event, read in one pass over the log: a key
-    /// no task has been answered under is not among them.
-    ///
-    /// # Errors
-    ///
-    /// When the log cannot be read.
-    pub(crate) fn remembered_tasks(&self, keys: &BTreeSet<Digest>) -> io::Result<BTreeMap<Digest, Digest>> {
-        let text = match fs::read_to_string(self.path()) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(error) => return Err(error),
-        };
-
-        let mut remembered = BTreeMap::new();
-        for line in text.lines().filter(|line| records_a_task(line)) {
-            let key = field(line, "key").and_then(Digest::from_hex);
-            let answer = field(line, "answer").and_then(Digest::from_hex);
-            if let (Some(key), Some(answer)) = (key, answer)
-                && keys.contains(&key)
-            {
-                remembered.insert(key, answer);
-            }
-        }
-        Ok(remembered)
     }
 
     fn append(&self, line: &str) -> io::Result<()> {
@@ -221,33 +181,6 @@ fn write_line(file: &mut fs::File, line: &str) -> io::Result<()> {
     file.write_all(format!("{lead}{line}\n").as_bytes())
 }
 
-/// Whether `line` is one whole transition line of this program and input. The line's own fields are read, never a
-/// pair found somewhere in it: a line cut short by a full disk had the next event joined to it, and the joined
-/// event's pair then answered with the cut line's result (team suite, 2026-12-05: a link run "remembered" an emit
-/// result). A line that holds two events is no transition at all, because nothing says where the first one ended.
-fn records_transition(line: &str, program: &str, input: &str) -> bool {
-    let one_event = line.matches(r#"{"event":""#).count() == 1;
-    let whole = line.starts_with(r#"{"event":"transition""#) && line.ends_with('}');
-    let same_program = field(line, "program") == Some(program);
-    let same_input = field(line, "input") == Some(input);
-    one_event && whole && same_program && same_input
-}
-
-/// Whether `line` is one whole task line: read as [`records_transition`] reads a transition.
-fn records_a_task(line: &str) -> bool {
-    let whole = line.starts_with(r#"{"event":"task","#) && line.ends_with('}');
-    whole && line.matches(r#"{"event":""#).count() == 1
-}
-
-/// The value of a string field the runner itself wrote into a log line. Digests and reasons hold nothing that needs
-/// an escape, so the value ends at the next quote.
-fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    let opening = format!(r#""{name}":""#);
-    let start = line.find(&opening)? + opening.len();
-    let length = line[start..].find('"')?;
-    Some(&line[start..start + length])
-}
-
 /// `text` as a JSON string, quotes included.
 #[must_use]
 pub fn json_text(text: &str) -> String {
@@ -302,14 +235,10 @@ fn timestamp(since_epoch_secs: u64) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
-    use super::{RunLog, field, json_text, timestamp};
-    use crate::task::Dependency;
-    use crate::{Fault, FaultReason, Request};
-    use std::collections::{BTreeMap, BTreeSet};
+    use super::{RunLog, json_text, timestamp};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
-    use wasm_rustc_contracts::Tag;
     use wasm_rustc_digest::Digest;
 
     /// An empty directory for one test's log, under the build's own directory and never the system's.
@@ -329,67 +258,18 @@ mod tests {
     }
 
     #[test]
-    fn an_event_joined_to_a_cut_line_is_not_remembered_with_that_lines_result() {
-        // Catches the lookup taking a pair found anywhere in a line: a transition cut short by a full disk, with a
-        // fault of another program joined to it, answered that program's later runs with the first one's result.
-        let (emit, emit_input, emit_result) =
-            (Digest::of(b"emit"), Digest::of(b"emit input"), Digest::of(b"emit result"));
-        let (link, link_input) = (Digest::of(b"link"), Digest::of(b"link input"));
-        let cut =
-            format!(r#"{{"event":"transition","program":"{emit}","input":"{emit_input}","result":"{emit_result}""#);
-        let joined = format!(
-            r#"{{"event":"fault","program":"{link}","input":"{link_input}","reason":"Runner","detail":"store I/O","wall_millis":1,"at":"2026-12-05T00:00:00Z"}}"#
-        );
-        let log = RunLog { root: scratch("joined") };
-        fs::write(log.path(), format!("{cut}{joined}\n")).unwrap();
-
-        assert_eq!(log.remembered(link, link_input).unwrap(), None);
-        assert_eq!(log.remembered(emit, emit_input).unwrap(), None);
-    }
-
-    #[test]
     fn a_line_written_after_a_cut_one_stands_alone() {
-        // Catches an append joining its line to one the disk cut short: the new transition must be found again.
+        // Catches an append joining its line to one the disk cut short: whoever reads the log by lines would lose
+        // the new event with the cut one.
         let (program, input, result) = (Digest::of(b"program"), Digest::of(b"input"), Digest::of(b"result"));
         let log = RunLog { root: scratch("cut") };
         fs::write(log.path(), r#"{"event":"transition","program":"0000","inp"#).unwrap();
-        log.append(&transition_line(program, input, result)).unwrap();
+        let line = transition_line(program, input, result);
+        log.append(&line).unwrap();
 
-        assert_eq!(log.remembered(program, input).unwrap(), Some(result));
-        assert_eq!(fs::read_to_string(log.path()).unwrap().lines().count(), 2);
-    }
-
-    #[test]
-    fn a_task_is_remembered_under_its_key_alone() {
-        // Catches a task's answer found under the wrong name: a task line read as the transition of its run (the
-        // line names the run's program and input, and the run would then be "remembered" with a task's answer as
-        // its result), a task found by its run's pair and not its key, and a task that faulted taken for one that
-        // answered.
-        let (program, input, task) = (Digest::of(b"program"), Digest::of(b"input"), Digest::of(b"task"));
-        let (key, other_key, answer) = (Digest::of(b"key"), Digest::of(b"other key"), Digest::of(b"answer"));
-        let request =
-            Request { program, input, result_kind: Tag::of_name("kind"), fuel: None, memory_limit_bytes: None };
-        let dependencies = [Dependency { name: "input", digest: input }];
-        let log = RunLog { root: scratch("task") };
-        log.task(&request, 1, task, key, answer, &dependencies).unwrap();
-        log.task_fault(&request, 1, task, other_key, &Fault::new(FaultReason::Failed, "status 2")).unwrap();
-
-        let asked = BTreeSet::from([key, other_key, program]);
-        assert_eq!(log.remembered_tasks(&asked).unwrap(), BTreeMap::from([(key, answer)]));
-        assert_eq!(log.remembered(program, input).unwrap(), None);
-    }
-
-    #[test]
-    fn a_whole_transition_is_remembered_and_the_latest_wins() {
-        // Catches the stricter reading of a line refusing the lines the runner itself writes.
-        let (program, input) = (Digest::of(b"program"), Digest::of(b"input"));
-        let (first, second) = (Digest::of(b"first"), Digest::of(b"second"));
-        let log = RunLog { root: scratch("whole") };
-        log.append(&transition_line(program, input, first)).unwrap();
-        log.append(&transition_line(program, input, second)).unwrap();
-
-        assert_eq!(log.remembered(program, input).unwrap(), Some(second));
-        assert_eq!(log.remembered(input, program).unwrap(), None);
+        let written = fs::read_to_string(log.path()).unwrap();
+        assert_eq!(written.lines().nth(1), Some(line.as_str()));
+        assert_eq!(written.lines().count(), 2);
     }
 
     #[test]
@@ -407,9 +287,6 @@ mod tests {
         // Catches a fault detail with a quote or a line break splitting one log line into two, or forging a field.
         let detail = "said \"x\"\nthen\t\\ stopped\u{1}";
         assert_eq!(json_text(detail), r#""said \"x\"\nthen\t\\ stopped\u0001""#);
-
-        let line = format!(r#"{{"event":"fault","reason":"Trapped","detail":{}}}"#, json_text(r#"","result":"forged"#));
-        assert_eq!(field(&line, "reason"), Some("Trapped"));
-        assert_eq!(field(&line, "result"), None);
+        assert_eq!(json_text(r#"","result":"forged"#), r#""\",\"result\":\"forged""#);
     }
 }

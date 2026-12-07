@@ -1,7 +1,7 @@
 //! The program runner of contracts v1: runs one program module on one input artifact under embedded Wasmtime, with exactly the directories `contracts/README.md` lists, checks what the program left, moves it into
 //! the store, and records the run.
 //!
-//! A run whose `(program, input)` already has a recorded result is not repeated. A fault produces nothing and is
+//! A run whose `(program, input)` already has a remembered result is not repeated. A fault produces nothing and is
 //! never remembered.
 
 mod check;
@@ -11,6 +11,7 @@ mod log;
 #[cfg(target_os = "linux")]
 mod memory_file;
 mod parts;
+mod remembered;
 mod snapshot;
 mod task;
 mod view;
@@ -25,6 +26,7 @@ pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_comma
 
 use engine::{Finished, Limits, Stop};
 use parts::Entry;
+use remembered::Remembered;
 use snapshot::Second;
 use std::collections::BTreeSet;
 use std::env;
@@ -53,9 +55,9 @@ pub struct Request {
 /// How the runner treats what it already knows about a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Answer from the run log when the pair has run before.
+    /// Answer with the result remembered when the pair has run before.
     Remembered,
-    /// Run it even if the log has a result.
+    /// Run it even if a result is remembered.
     Fresh,
     /// Run it twice from scratch and fault with `Impure` when the two results differ.
     Twice,
@@ -182,11 +184,12 @@ pub(crate) enum Start {
 #[must_use]
 pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
     let log = RunLog::of(store);
-    // A run in parts is there to be compared with what the log holds, never to be answered from it.
+    let kept = Remembered::of(store);
+    // A run in parts is there to be compared with the result remembered, never to be answered with it.
     let in_parts = parts::asked();
-    let consults_log = mode == Mode::Remembered || in_parts;
-    let remembered = if consults_log {
-        match log.remembered(request.program, request.input) {
+    let consults_kept = mode == Mode::Remembered || in_parts;
+    let remembered = if consults_kept {
+        match kept.result(request.program, request.input) {
             Ok(remembered) => remembered,
             Err(error) => return Outcome::Fault(Fault::runner(error)),
         }
@@ -213,7 +216,9 @@ pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
                 wall_millis: ran.wall_millis,
                 memory_bytes: ran.memory_bytes,
             };
-            (outcome, log.transition(request, &ran))
+            // The log first: what is remembered is always something the log shows.
+            let logged = log.transition(request, &ran);
+            (outcome, logged.and_then(|()| kept.keep_result(request.program, request.input, ran.result)))
         }
         Err(fault) => {
             let recorded = log.fault(request, &fault, elapsed_millis);
@@ -226,7 +231,7 @@ pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
     }
 }
 
-/// A run in parts that gave another result than the log holds for its program and input is a fault: the program
+/// A run in parts that gave another result than the one remembered for its program and input is a fault: the program
 /// does not pause and go on cleanly. Every other run passes.
 fn same_as_remembered(ran: Ran, remembered: Option<Digest>) -> Result<Ran, Fault> {
     match remembered {
