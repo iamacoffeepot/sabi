@@ -13,6 +13,8 @@ mod library_source;
 mod outputs;
 #[cfg(rp_fills)]
 mod paused;
+#[cfg(rp_fills)]
+mod task;
 mod refusal;
 mod result;
 mod streams;
@@ -26,6 +28,8 @@ use wasm_rustc_program::{ProgramError, Run};
 pub use self::arguments::{Refused, arguments, format_arguments};
 #[cfg(rp_fills)]
 pub use self::paused::{Onward, Progress, resume, run_until, start};
+#[cfg(rp_fills)]
+pub use self::task::task;
 pub use self::streams::{Held, Texts};
 use self::input::Prepared;
 use crate::backend;

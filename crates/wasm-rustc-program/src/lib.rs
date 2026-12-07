@@ -86,6 +86,16 @@ impl Run {
         unframe(&framed).map_err(|error| ProgramError::Decode(path, error))
     }
 
+    /// The framed bytes of the task a runner gave a program that it paused part of the way through its work: what
+    /// the program is to do from where it stopped, in this instance only. Its tag says which task it is.
+    ///
+    /// # Errors
+    ///
+    /// [`ProgramError`] when `/in/task` cannot be read.
+    pub fn task(&self) -> Result<Vec<u8>, ProgramError> {
+        self.read_file("in/task").map(|(_, framed)| framed)
+    }
+
     /// The framed bytes of an artifact in the input's closure, checked against the digest.
     ///
     /// # Errors

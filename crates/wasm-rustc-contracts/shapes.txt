@@ -18,6 +18,8 @@ wasm_rustc.link.input.v1 a2d5e785fd8f5f93 LinkInput{output:LinkOutput[Component=
 wasm_rustc.link.result.v1 5ff0c21ac2a62ffc LinkResult{diagnostics:ref(wasm_rustc.diagnostics.v1),outcome:LinkOutcome[Failed=0{},Linked=1{module:ref(wasm_rustc.module.v1),},],standard_output:ref(wasm_rustc.blob.v1),}
 wasm_rustc.library_set.v2 b741254885f4428b LibrarySet{libraries:seq(Library{crate_name:string,extern_name:option(string),metadata:ref(wasm_rustc.crate_metadata.v1),code:LibraryCode[Objects=0{objects:seq(ref(wasm_rustc.object.v1)),},ProcMacro=1{program:ref(wasm_rustc.module.v1),},Metadata=2{},],source:option(ref(wasm_rustc.source_tree.v1)),}),}
 wasm_rustc.analyse.input.v2 423d3478190d9e07 AnalyseInput{source:ref(wasm_rustc.source_tree.v1),root:string,options:ref(wasm_rustc.options.v1),libraries:ref(wasm_rustc.library_set.v2),}
+wasm_rustc.analyse.task.bodies.v1 4809a20b05650a70 nothing
+wasm_rustc.analyse.bodies.v1 53d6f6d322cd2d4e Bodies{bodies:seq(ItemName{crate_id:u64,path_hash:u64,}),}
 # Superseded kinds: each line above stays as recorded; an artifact of an old name belongs to an earlier revision of
 # the contracts, and a run given one faults (`InputKind`).
 # library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with

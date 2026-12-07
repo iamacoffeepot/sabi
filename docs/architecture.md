@@ -56,5 +56,16 @@ A paused program is the state of its instance and its world, and the runner can 
 
 Setting `WASM_RUSTC_PAUSES_FRESH` beside `WASM_RUSTC_PAUSES` makes the runner do that at every pause: it keeps the paused program, drops the instance and its store, and goes on in a fresh instance given what was kept. The `Impure` check of a run in parts then shows whether that is everything a paused program is. The kept state is held in memory and copied in, because it is given once; a state given to many instances is kept in a file and mapped, as a library-set snapshot is.
 
+### Tasks on a Paused Compilation
+A task is one piece of work the analyse program does on its paused compilation, in an instance of its own. The runner keeps the paused program, gives what it kept to a fresh instance with the task's artifact at `/in/task`, and calls `rp_analyse_task`. The task looks at the compilation without going on with it, writes its answer where a run writes its result, and the instance is dropped. The compilation goes on in another instance, which no task touched. Each task is an artifact kind of its own, and so is its answer, so a new task never changes a kind. The first, `BodiesTask`, names every body of the crate.
+
+Three rules hold for every task, so that an answer can be reused after the crate is edited:
+
+- **An item is named by its def path hash** (`ItemName`), never by an index of one compilation. The name is the same in every compilation of the crate that has the item.
+- **An answer is remembered under an opaque key**: a digest of the program, the pause, the task and the task's dependencies. Nothing reads the key apart.
+- **The dependencies are recorded beside the answer**: a list of names, each with the digest of what the answer depended on. Today the list is one entry, the whole input of the run, so any edit to the crate gives every task a new key. A task that depends on less names less, and neither the key nor the record changes shape.
+
+The record is a line of the run log (`"event":"task"`). Setting `WASM_RUSTC_PAUSE_TASK=bodies` beside `WASM_RUSTC_PAUSES` gives every paused program the task twice: the two answers must be one artifact, and the one remembered under the key, or the run faults with `Impure`. A task that faults has no answer; that is recorded (`"event":"task-fault"`) and does not fail the run.
+
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

@@ -26,9 +26,9 @@ mod restore;
 mod tests;
 
 pub use file::{Kept, Snapshot};
-pub use paused::moved;
+pub use paused::{Paused, TASK};
 
-use crate::engine::{self, Ended, Limits, State, Stop};
+use crate::engine::{self, Ended, Finished, Limits, State, Stop};
 use crate::parts::{self, Entry};
 use crate::view::{Streams, View};
 use crate::wasi::{self, Files, Wasi};
@@ -301,8 +301,8 @@ fn memory(store: &mut wasmtime::Store<State>, instance: &Instance) -> Result<was
 /// How a run from a snapshot ended.
 #[allow(clippy::large_enum_variant, reason = "one per run, moved once from the program's thread")]
 pub enum Second {
-    /// The program stopped as a fresh run stops: how, the world as it left it, and the size its memory reached.
-    Stopped(Stop, Wasi, u64),
+    /// The program stopped as a fresh run stops.
+    Stopped(Finished),
     /// The run reached a bound of fuel or memory, which the fresh run of the same crate may not reach: the first
     /// step read and checked every library of the set, and a fresh run reads only those the crate loads. The runner
     /// runs it again fresh, and the fresh run's outcome is the run's.
@@ -342,16 +342,16 @@ fn second_step(
         return Err(fault);
     }
     let (started, store) = match entry {
-        Entry::Whole => (call_main(&mut store, &instance), store),
+        Entry::Whole => (call_for_status(&mut store, &instance, MAIN), store),
         Entry::InParts(parts) => {
             let (ended, store, _) = parts::call(engine, module, limits, store, instance, parts)?;
             (ended, store)
         }
     };
-    let State { mut wasi, memory_bytes, memory_refused, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, memory_refused, tasks, .. } = store.into_data();
     match engine::stopped(started, &mut wasi) {
         Stop::Fault(fault) if bound(&fault, memory_refused) => Ok(Second::Bound(fault.of_a_program_at(memory_bytes))),
-        stop => Ok(Second::Stopped(stop, wasi, memory_bytes)),
+        stop => Ok(Second::Stopped(Finished { stop, wasi, memory_bytes, tasks })),
     }
 }
 
@@ -367,10 +367,11 @@ pub const fn bound(fault: &Fault, memory_refused: bool) -> bool {
     }
 }
 
-/// Calls `main` as `_start` does: a status other than 0 is the exit `_start` would make with it.
-pub fn call_main(store: &mut wasmtime::Store<State>, instance: &Instance) -> Result<(), Ended> {
-    let main = instance.get_typed_func::<(), i32>(&mut *store, MAIN).map_err(Ended::NeverRan)?;
-    match main.call(&mut *store, ()) {
+/// Calls the entry `name`, which takes nothing and answers a status, as `_start` calls `main`: a status other than
+/// 0 is the exit `_start` would make with it.
+pub fn call_for_status(store: &mut wasmtime::Store<State>, instance: &Instance, name: &str) -> Result<(), Ended> {
+    let entry = instance.get_typed_func::<(), i32>(&mut *store, name).map_err(Ended::NeverRan)?;
+    match entry.call(&mut *store, ()) {
         Ok(0) => Ok(()),
         Ok(status) => Err(Ended::Stopped(wasmtime::Error::new(wasi::Exit(status.cast_unsigned())))),
         Err(error) => Err(Ended::Stopped(error)),

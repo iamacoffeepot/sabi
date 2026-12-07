@@ -11,6 +11,9 @@
 //! A runner may also take the compilation in parts: [`rp_analyse_run_until`] in place of `main`, which runs `main`
 //! up to a callback of upstream's driver and returns with the compilation paused there and nothing on the program's
 //! stack, then [`rp_analyse_resume_until`], as often as it pauses again. The result is the one `main` writes.
+//!
+//! And a runner may give an instance that holds a paused compilation a task in place of going on
+//! ([`rp_analyse_task`]): the instance answers the task and is dropped, and the compilation goes on elsewhere.
 
 // The crates this links are the compiler's own.
 #![feature(rustc_private)]
@@ -131,4 +134,19 @@ pub extern "C" fn rp_analyse_resume_until(pause: u32) -> i32 {
         }
     };
     i32::from(status(program::resume(&Run::contract(), onward)))
+}
+
+/// Does the task `/in/task` names on the paused compilation, and writes the task's answer where `main` writes a
+/// run's result. [`FINISHED`] when the answer is written, and [`FAULT`] when no compilation is paused or the task
+/// failed. The instance has then done its work: its compilation is not gone on with.
+#[cfg(rp_fills)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rp_analyse_task() -> i32 {
+    match program::task(&Run::contract()) {
+        Ok(()) => i32::from(FINISHED),
+        Err(fault) => {
+            eprintln!("analyse: {fault}");
+            i32::from(FAULT)
+        }
+    }
 }

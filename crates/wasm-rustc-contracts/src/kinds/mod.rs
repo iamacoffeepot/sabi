@@ -7,6 +7,7 @@ pub mod library;
 pub mod link;
 pub mod options;
 pub mod source;
+pub mod task;
 pub mod tokens;
 pub mod unit;
 
