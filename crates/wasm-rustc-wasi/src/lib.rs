@@ -88,6 +88,39 @@ pub struct World {
     random: Random,
 }
 
+impl World {
+    /// A world of copies of these parts, which shares nothing with them that a program can change: its own bytes
+    /// for every file a program wrote, and its own descriptor at every open number.
+    fn of(
+        files: &Files,
+        descriptors: &[Descriptor],
+        arguments: &[Vec<u8>],
+        environment: &[Vec<u8>],
+        clock: &Clock,
+        random: &Random,
+    ) -> Result<Self, Errno> {
+        let copied: Result<Vec<Descriptor>, Errno> =
+            descriptors.iter().map(|descriptor| descriptor.copy(files)).collect();
+        Ok(Self {
+            files: files.clone(),
+            descriptors: copied?,
+            arguments: arguments.to_vec(),
+            environment: environment.to_vec(),
+            clock: clock.clone(),
+            random: random.clone(),
+        })
+    }
+
+    /// A second world like this one, for a kept world that is given to more than one instance.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wasi::world`].
+    pub fn copy(&self) -> Result<Self, Errno> {
+        Self::of(&self.files, &self.descriptors, &self.arguments, &self.environment, &self.clock, &self.random)
+    }
+}
+
 /// What a traced run's calls came to: for finding the calls a real program makes and the ones it is refused.
 #[derive(Default)]
 struct Trace {
@@ -203,16 +236,7 @@ impl Wasi {
     ///
     /// The error number an artifact answers when it is opened again for a descriptor that was reading it.
     pub fn world(&self) -> Result<World, Errno> {
-        let copied: Result<Vec<Descriptor>, Errno> =
-            self.descriptors.iter().map(|descriptor| descriptor.copy(&self.files)).collect();
-        Ok(World {
-            files: self.files.clone(),
-            descriptors: copied?,
-            arguments: self.arguments.clone(),
-            environment: self.environment.clone(),
-            clock: self.clock.clone(),
-            random: self.random.clone(),
-        })
+        World::of(&self.files, &self.descriptors, &self.arguments, &self.environment, &self.clock, &self.random)
     }
 
     /// Makes `world` this program's world, in place of the one it had. The standard streams, the trace and the
@@ -225,6 +249,12 @@ impl Wasi {
         self.environment = environment;
         self.clock = clock;
         self.random = random;
+    }
+
+    /// The tree, for whoever lays out the program's world to add to it: a runner that gives a paused program a
+    /// task places the task beside the program's input.
+    pub const fn files_mut(&mut self) -> &mut Files {
+        &mut self.files
     }
 
     /// Hands the program the directory `node` under `name`, such as `/`.

@@ -38,6 +38,7 @@ pub use kinds::link::{
 };
 pub use kinds::options::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
 pub use kinds::source::{Diagnostics, SourceTree};
+pub use kinds::task::{Bodies, BodiesTask, ItemName};
 pub use kinds::tokens::{MACRO_FRAME_MARKER, MacroStep, TokensReply, TokensRequest, macro_frame};
 pub use kinds::unit::{
     DataContents, DataObject, DataRelocation, DebugUnit, Function, FunctionEncoding, Linkage, SourceLocation, Symbol,

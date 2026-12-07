@@ -10,6 +10,7 @@ mod exec;
 mod log;
 mod parts;
 mod snapshot;
+mod task;
 mod view;
 mod wasi;
 #[cfg(test)]
@@ -20,7 +21,7 @@ pub use log::{RunLog, json_text};
 pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
-use engine::{Limits, Stop};
+use engine::{Finished, Limits, Stop};
 use parts::Entry;
 use snapshot::Second;
 use std::env;
@@ -328,8 +329,9 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let engine = engine::engine(limits)?;
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
-    let entry = parts::entry_for(&module)?;
-    if entry.moves() {
+    let asked = task::asked()?;
+    let entry = parts::entry_for(&module, asked.tasks())?;
+    if entry.keeps() {
         snapshot::keeps_every_global(store, &module, request.program)?;
     }
 
@@ -353,16 +355,17 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
         Begin::FromSnapshot => snapshot::for_run(store, &engine, &module, request.program, request.input, limits),
         Begin::Fresh => None,
     };
-    let (start, (stop, mut wasi, memory_bytes)) = match snapshot {
+    let (start, finished) = match snapshot {
         Some(snapshot) => {
             let set = snapshot.set();
             match snapshot::run(&engine, &module, snapshot, wasi, limits, entry.clone())? {
-                Second::Stopped(stop, wasi, memory_bytes) => (Start::Snapshot(set), (stop, wasi, memory_bytes)),
+                Second::Stopped(finished) => (Start::Snapshot(set), finished),
                 Second::Bound(fault) => return Err(Unfinished::Bound { set, fault }),
             }
         }
         None => (Start::Fresh, engine::run(&engine, &module, wasi, limits, entry.clone())?),
     };
+    let Finished { stop, mut wasi, memory_bytes, tasks } = finished;
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
@@ -370,6 +373,9 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
+    if let task::Asked::Task(named) = &asked {
+        task::settle(store, request, &view, &closure, named, tasks)?;
+    }
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 

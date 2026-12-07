@@ -2,6 +2,7 @@
 //! of the owner's runtime, and its events take their names from there.
 
 use crate::parts::{Entry, Instances, Parts};
+use crate::task::Dependency;
 use crate::{Fault, Ran, Request, Start};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -58,6 +59,23 @@ impl RunLog {
         Ok(transitions.filter_map(|line| field(line, "result")).filter_map(Digest::from_hex).next_back())
     }
 
+    /// The answer recorded under `key` by the latest `task` event: none when no task has been answered under it.
+    ///
+    /// # Errors
+    ///
+    /// When the log cannot be read.
+    pub(crate) fn remembered_task(&self, key: Digest) -> io::Result<Option<Digest>> {
+        let text = match fs::read_to_string(self.path()) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+
+        let key = key.to_string();
+        let answers = text.lines().filter(|line| records_task(line, &key));
+        Ok(answers.filter_map(|line| field(line, "answer")).filter_map(Digest::from_hex).next_back())
+    }
+
     fn append(&self, line: &str) -> io::Result<()> {
         fs::create_dir_all(&self.root)?;
         let mut file = OpenOptions::new().create(true).read(true).append(true).open(self.path())?;
@@ -81,7 +99,7 @@ impl RunLog {
         // A run taken in parts names its pauses; a whole run says nothing more than it did.
         let pauses = match entry {
             Entry::Whole => String::new(),
-            Entry::InParts(Parts { pauses, instances }) => {
+            Entry::InParts(Parts { pauses, instances, .. }) => {
                 let numbers: Vec<String> = pauses.iter().map(ToString::to_string).collect();
                 let instances = match instances {
                     Instances::Same => "",
@@ -100,6 +118,46 @@ impl RunLog {
         let (program, input) = (request.program, request.input);
         self.append(&format!(
             r#"{{"event":"memoized","program":"{program}","input":"{input}","result":"{result}","at":"{}"}}"#,
+            now()
+        ))
+    }
+
+    /// A task answered: `task`, given to the program of `request` paused at `pause`, answered `answer`, which is
+    /// remembered under `key` and depended on `dependencies`.
+    pub(crate) fn task(
+        &self,
+        request: &Request,
+        pause: i32,
+        task: Digest,
+        key: Digest,
+        answer: Digest,
+        dependencies: &[Dependency],
+    ) -> io::Result<()> {
+        let (program, input) = (request.program, request.input);
+        let listed: Vec<String> = dependencies
+            .iter()
+            .map(|dependency| format!(r#"{{"name":"{}","digest":"{}"}}"#, dependency.name, dependency.digest))
+            .collect();
+        let dependencies = listed.join(",");
+        self.append(&format!(
+            r#"{{"event":"task","key":"{key}","answer":"{answer}","program":"{program}","input":"{input}","pause":{pause},"task":"{task}","dependencies":[{dependencies}],"at":"{}"}}"#,
+            now()
+        ))
+    }
+
+    /// A task that has no answer: its instance stopped with `fault`.
+    pub(crate) fn task_fault(
+        &self,
+        request: &Request,
+        pause: i32,
+        task: Digest,
+        key: Digest,
+        fault: &Fault,
+    ) -> io::Result<()> {
+        let (program, input, reason) = (request.program, request.input, fault.reason);
+        let detail = json_text(&fault.detail);
+        self.append(&format!(
+            r#"{{"event":"task-fault","key":"{key}","program":"{program}","input":"{input}","pause":{pause},"task":"{task}","reason":"{reason}","detail":{detail},"at":"{}"}}"#,
             now()
         ))
     }
@@ -153,6 +211,14 @@ fn records_transition(line: &str, program: &str, input: &str) -> bool {
     let same_program = field(line, "program") == Some(program);
     let same_input = field(line, "input") == Some(input);
     one_event && whole && same_program && same_input
+}
+
+/// Whether `line` is one whole task line under this key: read as [`records_transition`] reads a transition.
+fn records_task(line: &str, key: &str) -> bool {
+    let one_event = line.matches(r#"{"event":""#).count() == 1;
+    let whole = line.starts_with(r#"{"event":"task","#) && line.ends_with('}');
+    let same_key = field(line, "key") == Some(key);
+    one_event && whole && same_key
 }
 
 /// The value of a string field the runner itself wrote into a log line. Digests and reasons hold nothing that needs
@@ -219,9 +285,12 @@ fn timestamp(since_epoch_secs: u64) -> String {
 #[allow(clippy::unwrap_used, reason = "test assertions")]
 mod tests {
     use super::{RunLog, field, json_text, timestamp};
+    use crate::task::Dependency;
+    use crate::{Fault, FaultReason, Request};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
+    use wasm_rustc_contracts::Tag;
     use wasm_rustc_digest::Digest;
 
     /// An empty directory for one test's log, under the build's own directory and never the system's.
@@ -269,6 +338,27 @@ mod tests {
 
         assert_eq!(log.remembered(program, input).unwrap(), Some(result));
         assert_eq!(fs::read_to_string(log.path()).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_task_is_remembered_under_its_key_alone() {
+        // Catches a task's answer found under the wrong name: a task line read as the transition of its run (the
+        // line names the run's program and input, and the run would then be "remembered" with a task's answer as
+        // its result), a task found by its run's pair and not its key, and a task that faulted taken for one that
+        // answered.
+        let (program, input, task) = (Digest::of(b"program"), Digest::of(b"input"), Digest::of(b"task"));
+        let (key, other_key, answer) = (Digest::of(b"key"), Digest::of(b"other key"), Digest::of(b"answer"));
+        let request =
+            Request { program, input, result_kind: Tag::of_name("kind"), fuel: None, memory_limit_bytes: None };
+        let dependencies = [Dependency { name: "input", digest: input }];
+        let log = RunLog { root: scratch("task") };
+        log.task(&request, 1, task, key, answer, &dependencies).unwrap();
+        log.task_fault(&request, 1, task, other_key, &Fault::new(FaultReason::Failed, "status 2")).unwrap();
+
+        assert_eq!(log.remembered_task(key).unwrap(), Some(answer));
+        assert_eq!(log.remembered_task(other_key).unwrap(), None);
+        assert_eq!(log.remembered_task(program).unwrap(), None);
+        assert_eq!(log.remembered(program, input).unwrap(), None);
     }
 
     #[test]

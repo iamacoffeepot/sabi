@@ -260,18 +260,43 @@ pub struct State {
     /// Whether a growth of the program's memory was refused: past the runner's bound, past the memory type's
     /// maximum, past what the engine's allocator holds for a memory (a pooling allocator's slot), or by the host.
     pub memory_refused: bool,
+    /// What each task left that the runner gave this program while it was paused, in the order they were run.
+    pub tasks: Vec<TaskRun>,
+}
+
+/// A task as it ended: a paused program was kept, and an instance given what was kept did the task and stopped.
+pub struct TaskRun {
+    /// The pause the program was kept at.
+    pub pause: i32,
+    /// How the task's instance stopped.
+    pub stop: Stop,
+    /// The task's world as it left it, its answer under `/out` as a run's result is.
+    pub wasi: Wasi,
 }
 
 impl State {
     pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
-        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false }
+        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false, tasks: Vec::new() }
     }
 
     /// Takes on what the instance this program ran in before had come to: a growth of its memory refused there is
-    /// one refused to the program.
-    pub const fn carry_on_from(&mut self, memory_refused: bool) {
+    /// one refused to the program, and the tasks run from it are the run's.
+    pub fn carry_on_from(&mut self, memory_refused: bool, tasks: Vec<TaskRun>) {
         self.memory_refused = self.memory_refused || memory_refused;
+        self.tasks = tasks;
     }
+}
+
+/// A program's run as it ended.
+pub struct Finished {
+    /// How the engine stopped.
+    pub stop: Stop,
+    /// The world as the program left it.
+    pub wasi: Wasi,
+    /// The size in bytes the program's memory had reached.
+    pub memory_bytes: u64,
+    /// What each task left that the program was given while paused.
+    pub tasks: Vec<TaskRun>,
 }
 
 impl AsMut<Wasi> for State {
@@ -310,15 +335,8 @@ impl ResourceLimiter for State {
     }
 }
 
-/// Runs the program in `wasi`'s world, with nothing else in reach: how it stopped, the world as it left it, and the
-/// size in bytes its memory had reached.
-pub fn run(
-    engine: &Engine,
-    module: &Module,
-    wasi: Wasi,
-    limits: Limits,
-    entry: Entry,
-) -> Result<(Stop, Wasi, u64), Fault> {
+/// Runs the program in `wasi`'s world, with nothing else in reach.
+pub fn run(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry: Entry) -> Result<Finished, Fault> {
     let guest = on_thread(engine, module, move |engine, module| instance(engine, module, wasi, limits, &entry))?;
     guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))?
 }
@@ -340,20 +358,14 @@ pub fn on_thread<T: Send + 'static>(
 
 /// The program from instantiation to its stop: in one instance, or in one to each part of a run in parts that asks
 /// for them.
-fn instance(
-    engine: &Engine,
-    module: &Module,
-    wasi: Wasi,
-    limits: Limits,
-    entry: &Entry,
-) -> Result<(Stop, Wasi, u64), Fault> {
+fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry: &Entry) -> Result<Finished, Fault> {
     let mut store = wasmtime::Store::new(engine, State::new(wasi, limits.memory_limit_bytes));
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let (started, store) = start(engine, module, store, limits, entry)?;
-    let State { mut wasi, memory_bytes, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, tasks, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
-    Ok((stop, wasi, memory_bytes))
+    Ok(Finished { stop, wasi, memory_bytes, tasks })
 }
 
 /// How an entry's call ended, as the run's stop.

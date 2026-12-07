@@ -14,15 +14,21 @@
 //!
 //! Between two parts the same instance is called again, unless the environment also asks for an instance to each
 //! part (`WASM_RUSTC_PAUSES_FRESH`, set to anything). Then the runner keeps the paused program whole, drops its
-//! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::moved`]): the same check
+//! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::Paused`]): the same check
 //! then shows whether everything a paused program is was kept.
+//!
+//! The environment may also name a task for every paused program (`WASM_RUSTC_PAUSE_TASK`, [`crate::task`]). The
+//! runner then keeps the program at each pause and gives what it kept to two more instances, each of which does
+//! the task and is dropped, before the run goes on.
 
 use std::env;
+use std::sync::Arc;
 
 use wasmtime::{Engine, Instance, Module};
 
-use crate::engine::{Ended, Limits, State};
-use crate::{Fault, snapshot, wasi};
+use crate::engine::{Ended, Limits, State, TaskRun};
+use crate::snapshot::{Paused, TASK};
+use crate::{Fault, wasi};
 
 /// The entry that starts a run and stops at a pause.
 pub const RUN_UNTIL: &str = "rp_analyse_run_until";
@@ -54,11 +60,26 @@ pub enum Entry {
     InParts(Parts),
 }
 
-/// A run in parts: the pauses it stops at in turn, and the instances its parts run in.
+/// A run in parts: the pauses it stops at in turn, the instances its parts run in, and the task its paused program
+/// is given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parts {
     pub pauses: Vec<i32>,
     pub instances: Instances,
+    pub tasks: Tasks,
+}
+
+/// How often a paused program's task is run, each time in an instance of its own given the same kept program: a
+/// task whose answers differ is not a function of the program it was given.
+pub const TASK_RUNS: usize = 2;
+
+/// The task the program is given at each pause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tasks {
+    /// None: the run only pauses and goes on.
+    NoTask,
+    /// This one, as the framed bytes of its artifact, [`TASK_RUNS`] times at each pause.
+    Each(Arc<[u8]>),
 }
 
 /// The instances the parts of a run are called in.
@@ -76,9 +97,12 @@ impl Entry {
         matches!(self, Self::InParts(_))
     }
 
-    /// Whether the run's program is kept and given to a fresh instance at a pause.
-    pub const fn moves(&self) -> bool {
-        matches!(self, Self::InParts(Parts { instances: Instances::Fresh, .. }))
+    /// Whether the run's program is kept at a pause, to go on in a fresh instance or to be given a task.
+    pub const fn keeps(&self) -> bool {
+        match self {
+            Self::InParts(Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_), .. }) => true,
+            Self::Whole | Self::InParts(Parts { instances: Instances::Same, tasks: Tasks::NoTask, .. }) => false,
+        }
     }
 }
 
@@ -89,12 +113,13 @@ pub fn asked() -> bool {
 }
 
 /// How a run of `module` is driven: in parts when the runner's environment names pauses and the module has the
-/// two entries, and whole otherwise.
+/// two entries, and whole otherwise. A run in parts gives its paused program `tasks` when the module has the
+/// entry for one.
 ///
 /// # Errors
 ///
 /// A [`Fault`] of the runner's when the environment names something that is not a list of pause numbers.
-pub fn entry_for(module: &Module) -> Result<Entry, Fault> {
+pub fn entry_for(module: &Module, tasks: Tasks) -> Result<Entry, Fault> {
     #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
     let Ok(named) = env::var(PAUSES_VARIABLE) else {
         return Ok(Entry::Whole);
@@ -109,10 +134,14 @@ pub fn entry_for(module: &Module) -> Result<Entry, Fault> {
         Some(_) => Instances::Fresh,
         None => Instances::Same,
     };
+    let tasks = match module.get_export(TASK) {
+        Some(_) => tasks,
+        None => Tasks::NoTask,
+    };
     let pauses: Result<Vec<i32>, _> = named.split(',').map(|number| number.trim().parse::<i32>()).collect();
     match pauses {
         Ok(pauses) if !pauses.is_empty() && pauses.iter().all(|pause| *pause != TO_THE_END) => {
-            Ok(Entry::InParts(Parts { pauses, instances }))
+            Ok(Entry::InParts(Parts { pauses, instances, tasks }))
         }
         _ => Err(Fault::runner(format!("{PAUSES_VARIABLE}={named} is not a list of pause numbers"))),
     }
@@ -142,16 +171,16 @@ pub fn call(
         return Err(Fault::runner("a run in parts names at least one pause"));
     };
 
-    let mut called = entry(&mut store, &instance, RUN_UNTIL, *first);
+    let mut at = *first;
+    let mut called = entry(&mut store, &instance, RUN_UNTIL, at);
     for next in later.iter().copied().chain([TO_THE_END]) {
         let paused = matches!(called, Ok(PAUSED));
         if !paused {
             break;
         }
-        if parts.instances == Instances::Fresh {
-            (store, instance) = snapshot::moved(engine, module, store, &instance, limits)?;
-        }
+        (store, instance) = between(engine, module, limits, store, instance, parts, at)?;
         called = entry(&mut store, &instance, RESUME_UNTIL, next);
+        at = next;
     }
 
     let ended = match called {
@@ -160,6 +189,40 @@ pub fn call(
         Err(ended) => Err(ended),
     };
     Ok((ended, store, instance))
+}
+
+/// What the runner does with the program paused at `at` before the run goes on: the store and the instance the
+/// run goes on in. The program is kept when it is given a task or goes on in a fresh instance. Each task is run
+/// from what was kept, in an instance of its own, and what it left is added to the run's; then the run goes on in
+/// the instance that paused, which no task touched, or in a fresh one given what was kept.
+fn between(
+    engine: &Engine,
+    module: &Module,
+    limits: Limits,
+    mut store: wasmtime::Store<State>,
+    instance: Instance,
+    parts: &Parts,
+    at: i32,
+) -> Result<(wasmtime::Store<State>, Instance), Fault> {
+    let goes_on_fresh = parts.instances == Instances::Fresh;
+    let has_task = parts.tasks != Tasks::NoTask;
+    let keeps = goes_on_fresh || has_task;
+    if !keeps {
+        return Ok((store, instance));
+    }
+
+    let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
+    if let Tasks::Each(task) = &parts.tasks {
+        for _ in 0..TASK_RUNS {
+            let error = store.data().wasi.error_for_session();
+            let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
+            store.data_mut().tasks.push(TaskRun { pause: at, stop, wasi });
+        }
+    }
+    match parts.instances {
+        Instances::Same => Ok((store, instance)),
+        Instances::Fresh => kept.replace(engine, module, store, limits),
+    }
 }
 
 /// Calls the entry `name` of `instance` with `pause`: the status it answers.
@@ -172,28 +235,44 @@ fn entry(store: &mut wasmtime::Store<State>, instance: &Instance, name: &str, pa
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
-    use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, call};
-    use crate::engine::{self, Ended, Limits, State};
-    use crate::wasi::Exit;
-    use crate::wasm_bytes::{module, name, quiet_world, section, unsigned};
+    use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
+    use crate::engine::{self, Ended, Limits, State, Stop, TaskRun};
+    use crate::snapshot::TASK;
+    use crate::wasi::{Exit, Files, Wasi};
+    use crate::wasm_bytes::{module, name, section, unsigned};
+    use std::io;
+    use std::sync::Arc;
     use wasmtime::{Instance, Module, Val};
 
     /// What marks a call of [`RESUME_UNTIL`] in the test module's record of its calls.
     const RESUMED: u8 = 0x80;
+
+    /// What the test module's task entry records.
+    const TASKED: u8 = 0x40;
+
+    /// A world with nothing in it but `/in`, where a task is placed.
+    fn world() -> Wasi {
+        let mut files = Files::new();
+        files.place_directory(Files::ROOT, "in", false);
+        Wasi::new(files, Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()))
+    }
 
     /// A program of two entries that records each call in its memory, one byte a call from byte 0 on: the pause it
     /// was given, with [`RESUMED`] set for [`RESUME_UNTIL`]. Each call answers the value of the exported global
     /// `answer` when it is given a pause, and 0 when it is told to go on to the end. Where the next call is
     /// recorded is the exported global `count`, so everything the program is lies in its memory and its two
     /// globals.
+    ///
+    /// Its task entry records a call of its own ([`TASKED`]) and answers 0 when the first byte of the record is
+    /// the pause the run began with, 1, which it is only in a program that has been called once.
     fn recording_module() -> Vec<u8> {
-        let types = vec![1, 0x60, 1, 0x7f, 1, 0x7f];
-        let functions = vec![2, 0, 0];
+        let types = vec![2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f];
+        let functions = vec![3, 0, 0, 1];
         let memories = [vec![1, 0x00], unsigned(1)].concat();
         // The count of calls so far, and the answer.
         let globals = vec![2, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x01, 0x41, 0x01, 0x0b];
         let exports = [
-            vec![5],
+            vec![6],
             name("memory"),
             vec![2, 0],
             name("count"),
@@ -204,6 +283,8 @@ mod tests {
             vec![0, 0],
             name(RESUME_UNTIL),
             vec![0, 1],
+            name(TASK),
+            vec![0, 2],
         ]
         .concat();
 
@@ -221,7 +302,14 @@ mod tests {
         };
         let run_until = body(&[0x20, 0x00]);
         let resume_until = body(&[0x20, 0x00, 0x41, 0x80, 0x01, 0x72]);
-        let code = [vec![2], run_until, resume_until].concat();
+        let task = [
+            &[0x00, 0x23, 0x00, 0x41, 0xc0, 0x00, 0x3a, 0x00, 0x00][..], // no locals; the record takes `TASKED`
+            &[0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00],                 // the count goes up by one
+            &[0x41, 0x00, 0x2d, 0x00, 0x00, 0x41, 0x01, 0x47, 0x0b],     // the first byte recorded is not 1; end
+        ]
+        .concat();
+        let task = [unsigned(task.len() as u64), task].concat();
+        let code = [vec![3], run_until, resume_until, task].concat();
 
         module(&[
             section(1, &types),
@@ -233,21 +321,26 @@ mod tests {
         ])
     }
 
-    /// Runs the recording program in parts with `answer` as its answer to a pause: how the run ended, and the
-    /// calls it recorded.
-    fn calls(pauses: &[i32], instances: Instances, answer: i32) -> (Result<(), Ended>, Vec<u8>) {
+    /// Runs the recording program in parts with `answer` as its answer to a pause: how the run ended, the calls
+    /// the run's own program recorded, and what its tasks left.
+    fn calls(
+        pauses: &[i32],
+        instances: Instances,
+        tasks: Tasks,
+        answer: i32,
+    ) -> (Result<(), Ended>, Vec<u8>, Vec<TaskRun>) {
         let limits = Limits { fuel: None, memory_limit_bytes: None };
         let engine = engine::engine(limits).unwrap();
         let module = Module::new(&engine, recording_module()).unwrap();
-        let mut store = wasmtime::Store::new(&engine, State::new(quiet_world(), None));
+        let mut store = wasmtime::Store::new(&engine, State::new(world(), None));
         let instance = Instance::new(&mut store, &module, &[]).unwrap();
         instance.get_global(&mut store, "answer").unwrap().set(&mut store, Val::I32(answer)).unwrap();
 
-        let parts = Parts { pauses: pauses.to_vec(), instances };
+        let parts = Parts { pauses: pauses.to_vec(), instances, tasks };
         let (ended, mut store, instance) = call(&engine, &module, limits, store, instance, &parts).unwrap();
         let memory = instance.get_memory(&mut store, "memory").unwrap();
         let recorded = memory.data(&store).iter().copied().take_while(|byte| *byte != 0).collect();
-        (ended, recorded)
+        (ended, recorded, store.into_data().tasks)
     }
 
     #[test]
@@ -256,15 +349,15 @@ mod tests {
         // never written and the run looks like one that wrote none); a pause asked for out of turn or twice; a run
         // that ended early called again (the program has nothing paused, and faults); and a failing status taken
         // for the end of the run.
-        let (ended, recorded) = calls(&[1, 2], Instances::Same, PAUSED);
+        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, PAUSED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
 
-        let (ended, recorded) = calls(&[1, 2], Instances::Same, FINISHED);
+        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, FINISHED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1]);
 
-        let (ended, recorded) = calls(&[1, 2], Instances::Same, 2);
+        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, 2);
         let Err(Ended::Stopped(error)) = ended else {
             panic!("a failing status is the run's exit")
         };
@@ -277,8 +370,31 @@ mod tests {
         // Catches a paused program given to its next instance without its memory (the calls recorded so far are
         // gone, and the record starts at the part that went on) or without its globals (the count starts over and
         // each later call is recorded over the first).
-        let (ended, recorded) = calls(&[1, 2], Instances::Fresh, PAUSED);
+        let (ended, recorded, _) = calls(&[1, 2], Instances::Fresh, Tasks::NoTask, PAUSED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
+    }
+
+    #[test]
+    fn a_task_is_done_on_what_was_kept_and_leaves_the_run_as_it_was() {
+        // Catches a task done in the instance the run goes on in (its call shows in the run's record, or the run
+        // goes on from where the task left the program), a task given a fresh program in place of the kept one (it
+        // does not find the call recorded before the pause, and answers a failing status), a task whose world lacks
+        // its `/in/task`, and a pause whose task is done once or not at all.
+        for instances in [Instances::Same, Instances::Fresh] {
+            let task: Arc<[u8]> = Arc::from(&b"the framed bytes of a task"[..]);
+            let (ended, recorded, tasks) = calls(&[1, 2], instances, Tasks::Each(task), PAUSED);
+            assert!(ended.is_ok());
+            assert_eq!(recorded, [1, 2 | RESUMED, RESUMED], "{instances:?}");
+            assert!(!recorded.contains(&TASKED));
+
+            let at: Vec<i32> = tasks.iter().map(|task| task.pause).collect();
+            let expected: Vec<i32> = [1, 2].into_iter().flat_map(|pause| [pause; TASK_RUNS]).collect();
+            assert_eq!(at, expected, "{instances:?}");
+            for task in tasks {
+                assert!(matches!(task.stop, Stop::Exited), "{instances:?}: a task at pause {}", task.pause);
+                assert!(task.wasi.into_files().find(Files::ROOT, "in/task").is_ok());
+            }
+        }
     }
 }
