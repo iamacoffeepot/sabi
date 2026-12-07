@@ -49,5 +49,7 @@ Going on enters the kept state again and runs upstream's own code from that call
 
 The program exports `rp_analyse_run_until` and `rp_analyse_resume_until` beside its `main`. The first runs `main` itself up to the pause, so the standard library's runtime is as a whole run has it. Setting `WASM_RUSTC_PAUSES` (for example `1,2`) in the runner's environment makes it take every `analyse` run in parts, never answer one from the run log, and fault with `Impure` when the result differs from the one the log holds for the whole run, so every verification command doubles as a check of the pause. The run log is where those faults are counted: the UI suite compares with native rustc, and a file that already differs from native stays in its row whatever the fault.
 
+A result must not depend on where the compiler's allocations fall, since a compilation in parts allocates differently from a whole one. Upstream named the file it writes a long type to by the type's address (`patches/rust/0008-long-type-file-named-by-content.patch` names it by what the type prints as).
+
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.
