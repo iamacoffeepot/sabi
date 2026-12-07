@@ -21,7 +21,7 @@ use rustc_middle::ty::TyCtxt;
 /// A place a compilation can pause at: a callback of upstream's driver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pause {
-    /// The crate is parsed, expanded and resolved. Nothing has been lowered or checked.
+    /// The crate is parsed, expanded and resolved, and lowered to HIR. Nothing has been checked.
     AfterExpansion,
     /// The crate passed analysis. Nothing has been handed to the backend.
     AfterAnalysis,
@@ -67,6 +67,15 @@ impl Pauses {
             let asked = self.0 == Plan::At(reached);
             let keepable = tcx.sess.opts.incremental.is_none();
             if asked && keepable {
+                // Lowering a crate to HIR makes definitions and expansions, and what tells two like expansions
+                // apart is the order they were made in. Upstream lowers an item when something first asks for
+                // it, and the first thing its analysis asks for is every item of the crate, in the crate's
+                // order. A compilation kept after expansion is given to instances that would each ask for
+                // something else first, so the crate is lowered here, as the analysis is about to lower it:
+                // every instance then holds the definitions and expansions the whole compilation has.
+                if reached == Pause::AfterExpansion {
+                    tcx.ensure_done().hir_crate_items(());
+                }
                 rustc_interface::pause::request();
                 return Compilation::Stop;
             }

@@ -9,6 +9,7 @@
 
 use super::{ascends, require};
 use crate::artifact::{Kind, plain_kind};
+use crate::kinds::leaf::CheckedBodies;
 use crate::kinds::unit::UnitIr;
 use crate::plain::{DecodeError, Reader, plain_struct};
 use crate::reference::{ErasedRef, Ref};
@@ -121,3 +122,46 @@ plain_struct! {
 }
 
 plain_kind!(LoweredUnits, "wasm_rustc.analyse.lowered_units.v1");
+
+plain_struct! {
+    /// The task that checks some bodies of the crate (their types, their borrows, their MIR) and writes what it
+    /// worked out. The answer is a `CheckedBodies`.
+    pub struct CheckBodiesTask {
+        /// The bodies, as a `Bodies` names them, in ascending order of crate id and then path hash, none twice.
+        pub bodies: Vec<ItemName>,
+    }
+}
+
+impl CheckBodiesTask {
+    /// The task's own rule: the names ascend.
+    fn check(&self) -> Result<(), DecodeError> {
+        let before = |first: &ItemName, second: &ItemName| {
+            (first.crate_id, first.path_hash) < (second.crate_id, second.path_hash)
+        };
+        require(ascends(&self.bodies, before), "bodies ascend by crate id and path hash, none twice")
+    }
+}
+
+plain_kind!(CheckBodiesTask, "wasm_rustc.analyse.task.check_bodies.v1", CheckBodiesTask::check);
+
+plain_struct! {
+    /// The task that reads a `CheckedBodies` another instance wrote, checks the same bodies itself, and compares
+    /// the two. The runner gives the `CheckedBodies` at `/in/checked`. The answer is a `ComparedChecked`; a
+    /// difference has no answer.
+    pub struct CompareCheckedTask {
+        /// What to read and compare.
+        pub checked: Ref<CheckedBodies>,
+    }
+}
+
+plain_kind!(CompareCheckedTask, "wasm_rustc.analyse.task.compare_checked.v1");
+
+plain_struct! {
+    /// The answer to a `CompareCheckedTask`: every body read was the body this instance worked out.
+    pub struct ComparedChecked {
+        /// How many bodies were compared.
+        pub bodies: u64,
+    }
+}
+
+plain_kind!(ComparedChecked, "wasm_rustc.analyse.compared_checked.v1");

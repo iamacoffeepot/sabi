@@ -17,14 +17,18 @@ extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver_impl;
 extern crate rustc_errors;
+extern crate rustc_hir;
+extern crate rustc_index;
 extern crate rustc_interface;
 extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
+extern crate rustc_serialize;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
 extern crate rustc_target;
+extern crate rustc_type_ir;
 
 // "The library the compiler lives in". In the factory workspace the name is given to the crate that completes the
 // compiler crates at the proc macro hole (see Cargo.toml); no item of it is named here.
@@ -32,6 +36,7 @@ extern crate rustc_target;
 extern crate rustc_driver;
 
 pub mod backend;
+mod checked;
 pub mod compile;
 pub mod diagnostics;
 mod ice_file;
@@ -42,6 +47,7 @@ pub mod metadata_loader;
 mod native_libraries;
 pub mod pause;
 pub mod program;
+mod relocate;
 pub mod request;
 pub mod source;
 

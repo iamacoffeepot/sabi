@@ -44,14 +44,18 @@ rustc_data_structures = { path = "../../../factory/rust/compiler/rustc_data_stru
 # the feature unless it is asked for debug logging), so `RUSTC_LOG` means what it means natively (src/logger.rs).
 rustc_driver_impl = { path = "../../../factory/rust/compiler/rustc_driver_impl", features = ["max_level_info"] }
 rustc_errors = { path = "../../../factory/rust/compiler/rustc_errors" }
+rustc_hir = { path = "../../../factory/rust/compiler/rustc_hir" }
+rustc_index = { path = "../../../factory/rust/compiler/rustc_index" }
 rustc_interface = { path = "../../../factory/rust/compiler/rustc_interface" }
 rustc_lint_defs = { path = "../../../factory/rust/compiler/rustc_lint_defs" }
 rustc_metadata = { path = "../../../factory/rust/compiler/rustc_metadata" }
 rustc_middle = { path = "../../../factory/rust/compiler/rustc_middle" }
+rustc_serialize = { path = "../../../factory/rust/compiler/rustc_serialize" }
 rustc_session = { path = "../../../factory/rust/compiler/rustc_session" }
 rustc_span = { path = "../../../factory/rust/compiler/rustc_span" }
 rustc_structures = { path = "../../../factory/rust/compiler/rustc_structures" }
 rustc_target = { path = "../../../factory/rust/compiler/rustc_target" }
+rustc_type_ir = { path = "../../../factory/rust/compiler/rustc_type_ir" }
 # Not used here: named only to turn on its `std` feature for the whole module. miniz_oxide (the compiler's zlib) asks
 # for simd-adler32 with no features, and with simd128 (xtask/src/build.rs, PROGRAM_TARGET_FEATURES) simd-adler32
 # 0.3.7 compiles its wasm32 vector code, which names `std::mem::transmute` and does not build without `std`.

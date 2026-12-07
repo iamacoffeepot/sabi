@@ -4,6 +4,7 @@
 #[cfg(target_os = "linux")]
 use crate::memory_file::{FileMemories, Lends, Lent};
 use crate::parts::{self, Entry};
+use crate::task::Dependency;
 use crate::wasi::{self, Exit, Wasi};
 use crate::{Fault, FaultReason};
 use std::error::Error;
@@ -312,6 +313,8 @@ pub struct TaskRun {
     pub stop: Stop,
     /// The task's world as it left it, its answer under `/out` as a run's result is.
     pub wasi: Wasi,
+    /// What the task's answer depended on beside the input of the run it was forked from.
+    pub dependencies: Vec<Dependency>,
 }
 
 impl State {

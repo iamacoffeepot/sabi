@@ -4,16 +4,19 @@
 //! A task's answer is remembered under a key, as a run's result is remembered under its program and input. The
 //! key is a digest of the program, the pause, the task, and the task's dependencies: a list of names, each with
 //! the digest of what the answer depended on under that name. Nothing reads the key apart: it is found or it is
-//! not. Today a task has one dependency, the whole input of the run it was forked from, so any change to the crate
-//! gives every task of it a new key. A task that depends on less (the crate's interface and one body, say) names
-//! those in the same list, and the key and the record are as they are now.
+//! not. Today every task depends on the whole input of the run it was forked from, so any change to the crate
+//! gives every task of it a new key, and a task given another task's answer depends on that answer too. A task
+//! that depends on less (the crate's interface and one body, say) names those in the same list, and the key and
+//! the record are as they are now.
 //!
 //! The record is a line of the run log (`"event":"task"`): the key, the answer's digest, and the dependencies.
 //!
 //! Tasks are run today only where the runner's environment asks (`WASM_RUSTC_PAUSE_TASK`, with
 //! `WASM_RUSTC_PAUSES`). `bodies` gives every paused program of a run in parts that task, twice. `units` lowers
 //! the units a program paused with code generation started says it owes, each unit a task, and hands them to the
-//! run, which lists them and lowers none ([`owed_units`], [`units`]).
+//! run, which lists them and lowers none ([`owed_units`], [`units`]). `checked` has tasks check the bodies of a
+//! program paused after expansion and write what they worked out, and more tasks read that back against what
+//! they work out themselves ([`checked`]).
 //!
 //! The answers of one task at one pause must be the same artifact, and the same as the one remembered under the
 //! key: a difference is the fault `Impure`. A task that faults has no answer, which is recorded
@@ -23,8 +26,9 @@
 
 use crate::engine::{Limits, PROGRAM_STACK_BYTES, Stop, TaskRun};
 use crate::log::RunLog;
+use crate::parts::TASK_RUNS;
 use crate::parts::Tasks;
-use crate::snapshot::Paused;
+use crate::snapshot::{Given, Paused};
 use crate::view::View;
 use crate::wasi::{Files, Wasi};
 use crate::{Fault, FaultReason, Request, check};
@@ -35,11 +39,15 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use wasm_rustc_contracts::{
-    Bodies, BodiesTask, Kind, LowerUnitTask, LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
+    Blob, Bodies, BodiesTask, CheckBodiesTask, CheckedBodies, CompareCheckedTask, ComparedChecked, Kind, LowerUnitTask,
+    LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
 };
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
 use wasmtime::{Engine, Module};
+
+/// The number the analyse program gives its pause after expansion, where no body has been checked.
+const AFTER_EXPANSION: i32 = 1;
 
 /// The number the analyse program gives its pause with code generation started, where the crate is split into
 /// units and none is lowered.
@@ -89,6 +97,7 @@ pub fn asked() -> Result<Tasks, Fault> {
     match named.as_str() {
         "bodies" => Ok(Tasks::Each(framed(&BodiesTask)?)),
         "units" => Ok(Tasks::UnitsAt(CODE_STARTED)),
+        "checked" => Ok(Tasks::CheckedAt(AFTER_EXPANSION)),
         _ => Err(Fault::runner(format!("{TASK_VARIABLE}={named} names no task"))),
     }
 }
@@ -101,7 +110,12 @@ fn framed<K: Kind>(task: &K) -> Result<Arc<[u8]>, Fault> {
 /// The kind the answer of `task` must be: none for a task these contracts do not have.
 fn answer_kind(task: &[u8]) -> Option<Tag> {
     let kind = tag_of(task).ok()?;
-    let answers = [(BodiesTask::TAG, Bodies::TAG), (LowerUnitTask::TAG, UnitIr::TAG)];
+    let answers = [
+        (BodiesTask::TAG, Bodies::TAG),
+        (LowerUnitTask::TAG, UnitIr::TAG),
+        (CheckBodiesTask::TAG, CheckedBodies::TAG),
+        (CompareCheckedTask::TAG, ComparedChecked::TAG),
+    ];
     answers.into_iter().find(|(task, _)| *task == kind).map(|(_, answer)| answer)
 }
 
@@ -143,7 +157,7 @@ pub fn units(
 ) -> Result<(Vec<Ran>, Lowered), Fault> {
     let mut jobs = Vec::new();
     for name in names {
-        jobs.push((framed(&LowerUnitTask { name })?, error()));
+        jobs.push((framed(&LowerUnitTask { name })?, Vec::new(), error()));
     }
     // A unit's reference is the digest of the artifact its task wrote, taken on the thread that ran the task. A
     // task that wrote none leaves the run to lower its units itself.
@@ -164,6 +178,84 @@ pub fn units(
     Ok((lowered, handed))
 }
 
+/// The most groups the bodies of a crate are checked in.
+const CHECKED_GROUPS: usize = 16;
+
+/// The name, under `/in`, of the checked bodies a task that compares them is given.
+const GIVEN_CHECKED: &str = "checked";
+
+/// Checks the bodies of the crate `kept` has paused, in groups, and reads each group back. One task lists the
+/// bodies. Each group of them is then checked by a task, as often as any task is run to see that its answers
+/// agree, and what the first of those wrote is given to a task that reads it and compares it with what it works
+/// out itself. Each task's instance gets a standard error from `error`. Every task as it ended, with what its
+/// answer depended on beside the run's input: the listing, then each group's checks followed by its comparison.
+/// A group whose check wrote nothing has no comparison.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when the kept program could not be given to an instance.
+pub fn checked(
+    engine: &Engine,
+    module: &Module,
+    kept: &Paused,
+    limits: Limits,
+    error: impl Fn() -> Box<dyn Write + Send>,
+) -> Result<Vec<(Ran, Vec<Dependency>)>, Fault> {
+    let listing = framed(&BodiesTask)?;
+    let (stop, mut world) = kept.task(engine, module, &listing, &[], limits, error())?;
+    let listed = answer_written(&stop, &mut world).and_then(|listed| unframe::<Bodies>(&listed).ok());
+    let bodies = listed.map_or_else(Vec::new, |listed| listed.bodies);
+    let mut ran = vec![((listing, stop, world), Vec::new())];
+    if bodies.is_empty() {
+        return Ok(ran);
+    }
+
+    let mut checks = Vec::new();
+    for group in bodies.chunks(bodies.len().div_ceil(CHECKED_GROUPS)) {
+        let task = framed(&CheckBodiesTask { bodies: group.to_vec() })?;
+        for _ in 0..TASK_RUNS {
+            checks.push((Arc::clone(&task), Vec::new(), error()));
+        }
+    }
+    let with_answer = |(task, stop, mut world): Ran| {
+        let answer = answer_written(&stop, &mut world);
+        ((task, stop, world), answer)
+    };
+    let checks = each_on_threads(engine, module, kept, limits, checks, with_answer)?;
+
+    // What a group's first check wrote is what its comparison reads; the runs of one check agree or the run of
+    // the program faults when its tasks are settled.
+    let mut comparisons = Vec::new();
+    let mut compared = Vec::new();
+    for (group, runs) in checks.chunks(TASK_RUNS).enumerate() {
+        let Some(checked) = &runs[0].1 else {
+            continue;
+        };
+        let digest = Digest::of(checked);
+        let task = framed(&CompareCheckedTask { checked: Ref::new(digest) })?;
+        comparisons.push((task, vec![(GIVEN_CHECKED, Arc::clone(checked))], error()));
+        compared.push((group, Dependency { name: GIVEN_CHECKED, digest }));
+    }
+    let comparisons = each_on_threads(engine, module, kept, limits, comparisons, |ran| ran)?;
+
+    let groups = checks.len() / TASK_RUNS;
+    let mut checks = checks.into_iter().map(|(ran, _)| (ran, Vec::new()));
+    let mut comparisons = compared.into_iter().zip(comparisons).peekable();
+    for group in 0..groups {
+        ran.extend(checks.by_ref().take(TASK_RUNS));
+        let of_group = comparisons.next_if(|((of, _), _)| *of == group);
+        ran.extend(of_group.map(|((_, checked), comparison)| (comparison, vec![checked])));
+    }
+    Ok(ran)
+}
+
+/// The framed bytes of the answer a task that stopped as `stop` says wrote in `world`: none when it did not
+/// exit cleanly or wrote none.
+fn answer_written(stop: &Stop, world: &mut Wasi) -> Option<Arc<[u8]>> {
+    let exited = matches!(stop, Stop::Exited);
+    written(world, "out/result").filter(|_| exited).map(Arc::from)
+}
+
 /// The runner's own environment variable giving the most threads tasks are run on at once.
 const THREADS_VARIABLE: &str = "WASM_RUSTC_TASK_THREADS";
 
@@ -179,8 +271,8 @@ fn threads_for(tasks: usize) -> usize {
     allowed.unwrap_or(DEFAULT_THREADS).min(host).min(tasks).max(1)
 }
 
-/// A task to run: its artifact's framed bytes, and its instance's standard error.
-type Job = (Arc<[u8]>, Box<dyn Write + Send>);
+/// A task to run: its artifact's framed bytes, what it is given beside them, and its instance's standard error.
+type Job = (Arc<[u8]>, Vec<Given>, Box<dyn Write + Send>);
 
 /// Runs each of `jobs` on the program `kept`, each in an instance of its own, several at once: what `finish` makes
 /// of every task as it ended, on the thread that ran it, in the order of `jobs`. An instance shares nothing with
@@ -206,10 +298,11 @@ fn each_on_threads<T: Send>(
     let work = || {
         loop {
             let next = waiting.lock().map_or(None, |mut waiting| waiting.pop());
-            let Some((index, (task, error))) = next else {
+            let Some((index, (task, given, error))) = next else {
                 return;
             };
-            let ran = kept.task(engine, module, &task, limits, error).map(|(stop, world)| finish((task, stop, world)));
+            let ran = kept.task(engine, module, &task, &given, limits, error);
+            let ran = ran.map(|(stop, world)| finish((task, stop, world)));
             if let Ok(mut done) = done.lock() {
                 done.push((index, ran));
             }
@@ -248,6 +341,20 @@ fn digest_of_written(world: &mut Wasi, path: &str) -> Option<Digest> {
     files.written(node).ok().map(|bytes| Digest::of(bytes))
 }
 
+/// What a task that has no answer said of why, at `/out/fault` in `world` (text, as a `Blob`), to follow a fault's
+/// detail: nothing when it left none.
+fn why_no_answer(world: &mut Wasi) -> String {
+    /// The most of it that a line of the run log keeps.
+    const KEPT_CHARACTERS: usize = 1600;
+    let said = written(world, "out/fault").and_then(|framed| unframe::<Blob>(&framed).ok());
+    let Some(Blob(said)) = said else {
+        return String::new();
+    };
+    let said = String::from_utf8_lossy(&said);
+    let line: String = said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(KEPT_CHARACTERS).collect();
+    format!(": {line}")
+}
+
 /// Checks and records what the tasks of one run left, which waited `tasks_millis` for them. The answers of one
 /// task at one pause must be one artifact, and the one remembered under the task's key if one is. Every answer,
 /// which the run's own result may refer to.
@@ -268,25 +375,25 @@ pub fn settle(
         return Ok(BTreeSet::new());
     }
     let log = RunLog::of(store);
-    let dependencies = dependencies_of(request);
-
     let mut answered: Vec<Answered> = Vec::new();
-    for TaskRun { pause, task, stop, wasi } in runs {
+    for TaskRun { pause, task, stop, mut wasi, dependencies: beside_input } in runs {
+        let why = why_no_answer(&mut wasi);
         let answer = match (stop, answer_kind(&task)) {
             (Stop::Exited, Some(kind)) => check::accept(store, view.left(wasi.into_files()), closure, kind),
             (Stop::Exited, None) => Err(Fault::runner("a task of a kind the runner does not know the answer of")),
-            (Stop::Fault(fault), _) => Err(fault),
+            (Stop::Fault(fault), _) => Err(Fault::new(fault.reason, format!("{}{why}", fault.detail))),
         };
         let lowers = tag_of(&task).is_ok_and(|kind| kind == LowerUnitTask::TAG);
-        answered.push(Answered { pause, task: Digest::of(&task), lowers, answer });
+        let dependencies = dependencies_of(request).into_iter().chain(beside_input).collect();
+        answered.push(Answered { pause, task: Digest::of(&task), lowers, answer, dependencies });
     }
 
-    let key_of = |answered: &Answered| key(request.program, answered.pause, answered.task, &dependencies);
+    let key_of = |answered: &Answered| key(request.program, answered.pause, answered.task, &answered.dependencies);
     let keys: BTreeSet<Digest> = answered.iter().map(key_of).collect();
     let remembered = log.remembered_tasks(&keys).map_err(Fault::runner)?;
 
     for same_task in answered.chunk_by(|first, second| (first.pause, first.task) == (second.pause, second.task)) {
-        let Answered { pause, task, answer: first, .. } = &same_task[0];
+        let Answered { pause, task, answer: first, dependencies, .. } = &same_task[0];
         let key = key_of(&same_task[0]);
         if let Some(other) = same_task.iter().find(|other| !same_answer(first, &other.answer)) {
             let detail = format!("the task at pause {pause} gave {} and then {}", said(first), said(&other.answer));
@@ -300,7 +407,7 @@ pub fn settle(
                         format!("the task at pause {pause} gave {answer} and the answer remembered is {remembered}");
                     return Err(Fault::new(FaultReason::Impure, detail));
                 }
-                log.task(request, *pause, *task, key, *answer, &dependencies).map_err(Fault::runner)?;
+                log.task(request, *pause, *task, key, *answer, dependencies).map_err(Fault::runner)?;
             }
             Err(fault) => log.task_fault(request, *pause, *task, key, fault).map_err(Fault::runner)?,
         }
@@ -323,6 +430,8 @@ struct Answered {
     /// Whether the task lowers a unit.
     lowers: bool,
     answer: Result<Digest, Fault>,
+    /// What the answer depended on: the run's input, and whatever else the task was given.
+    dependencies: Vec<Dependency>,
 }
 
 /// Whether two runs of a task ended alike: in the same answer, or both in a fault of the same reason.

@@ -24,6 +24,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use wasm_rustc_analyse_driver::program;
+#[cfg(rp_fills)]
+use wasm_rustc_contracts::Blob;
 use wasm_rustc_program::Run;
 
 /// Where the compiler may write its intermediate files: inside the one directory a program can write to. It is
@@ -148,7 +150,27 @@ pub extern "C" fn rp_analyse_task() -> i32 {
         Ok(()) => i32::from(FINISHED),
         Err(fault) => {
             eprintln!("analyse: {fault}");
+            // The standard error of an instance that holds a paused compilation is that compilation's, kept for
+            // its result, and is dropped with the instance. A task says why it has no answer where its runner
+            // looks for that.
+            let why = format!("{fault}\n{}", last_said());
+            let _ = Run::contract().leave(NO_ANSWER, &Blob(why.into_bytes()));
             i32::from(FAULT)
         }
     }
 }
+
+/// The end of what the paused compilation's standard error holds: where a panic of the compiler in a task said
+/// what it was.
+#[cfg(rp_fills)]
+fn last_said() -> String {
+    /// As much as a few lines of a panic take.
+    const LAST_BYTES: usize = 1500;
+    let said = std::fs::read(Path::new(SCRATCH).with_extension("standard-error")).unwrap_or_default();
+    let from = said.len().saturating_sub(LAST_BYTES);
+    String::from_utf8_lossy(&said[from..]).into_owned()
+}
+
+/// The name, under `/out`, of what a task that has no answer leaves: why, as text.
+#[cfg(rp_fills)]
+const NO_ANSWER: &str = "fault";
