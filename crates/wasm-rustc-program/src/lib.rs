@@ -96,6 +96,49 @@ impl Run {
         self.read_file("in/task").map(|(_, framed)| framed)
     }
 
+    /// What a runner gave a program beside its input, under `/in/<name>`, as kind `K`: none when the runner gave
+    /// nothing of that name.
+    ///
+    /// # Errors
+    ///
+    /// [`ProgramError`] when the file cannot be read or is not a `K`.
+    pub fn given<K: Kind>(&self, name: &str) -> Result<Option<K>, ProgramError> {
+        let path = self.root.join("in").join(name);
+        let framed = match fs::read(&path) {
+            Ok(framed) => framed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(ProgramError::Io(path, error)),
+        };
+        unframe(&framed).map(Some).map_err(|error| ProgramError::Decode(path, error))
+    }
+
+    /// Leaves `value` at `/out/<name>` for the runner to read while the program is paused. The program takes it
+    /// away again before it goes on ([`Run::take_away`]): nothing but the result and what it refers to is under
+    /// `/out` when a run ends.
+    ///
+    /// # Errors
+    ///
+    /// [`ProgramError`] when the value breaks a rule of its kind or the file cannot be written.
+    pub fn leave<K: Kind>(&self, name: &str, value: &K) -> Result<(), ProgramError> {
+        let relative = format!("out/{name}");
+        let framed = frame(value).map_err(|error| ProgramError::Decode(self.root.join(&relative), error))?;
+        self.write_file(&relative, &framed)
+    }
+
+    /// Takes away what [`Run::leave`] left at `/out/<name>`, if anything was.
+    ///
+    /// # Errors
+    ///
+    /// [`ProgramError`] when the file is there and cannot be removed.
+    pub fn take_away(&self, name: &str) -> Result<(), ProgramError> {
+        let path = self.root.join("out").join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ProgramError::Io(path, error)),
+        }
+    }
+
     /// The framed bytes of an artifact in the input's closure, checked against the digest.
     ///
     /// # Errors

@@ -8,6 +8,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use wasm_rustc_contracts::{LoweredUnits, Units};
 use wasm_rustc_program::{ProgramError, Run};
 
 use super::input::Prepared;
@@ -46,6 +47,10 @@ struct PausedRun {
     held: Held,
     scratch: PathBuf,
 }
+
+/// The name, under `/out` and under `/in`, of what a paused run and its runner say about the units the run owes:
+/// the run leaves their names at `/out/units`, and the runner hands them lowered at `/in/units`.
+const OWED_UNITS: &str = "units";
 
 /// The run this program has paused, when it has.
 enum Kept {
@@ -92,11 +97,28 @@ pub fn resume(run: &Run, onward: Onward) -> Result<Progress, Fault> {
         return Err(Fault::NotCarried("going on with a run that is not paused".to_owned()));
     };
 
+    // A compilation that owes its units takes them from the runner when it was given them (`/in/units`: tasks
+    // lowered them), and lowers them itself when it was not.
+    run.take_away(OWED_UNITS)?;
+    if compilation.owes_units()
+        && let Some(lowered) = run.given::<LoweredUnits>(OWED_UNITS)?
+    {
+        compilation.take_units_by_tasks(lowered.units);
+    }
+
     let reached = match onward {
         Onward::ToTheEnd => compilation.resume().map(Reached::End),
         Onward::Until(pause) => compilation.resume_until(pause),
     };
     settle(run, scratch, held, reached)
+}
+
+/// Looks at the compilation this program has paused: none when it has paused none.
+pub(super) fn paused<T>(look: impl FnOnce(&pause::Paused) -> T) -> Option<T> {
+    match &*KEPT.lock().unwrap() {
+        Kept::Run(run) => Some(look(&run.compilation)),
+        Kept::Nothing => None,
+    }
 }
 
 /// Keeps a run whose compilation paused, and finishes one whose compilation ended, as a whole run finishes: the
@@ -109,6 +131,11 @@ fn settle(
 ) -> Result<Progress, Fault> {
     let ended: Result<Outcome, ProgramError> = match reached {
         Ok(Reached::Paused(compilation)) => {
+            // A compilation that owes its units says which, for a runner that has tasks lower them.
+            let owed = compilation.owed_units();
+            if !owed.is_empty() {
+                run.leave(OWED_UNITS, &Units { names: owed })?;
+            }
             *KEPT.lock().unwrap() = Kept::Run(PausedRun { compilation, held, scratch });
             return Ok(Progress::Paused);
         }

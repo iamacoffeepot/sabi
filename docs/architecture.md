@@ -54,7 +54,7 @@ A result must not depend on where the compiler's allocations fall, since a compi
 ### Moving a Paused Compilation
 A paused program is the state of its instance and its world, and the runner can keep both and give them to another instance. The state is what a library-set snapshot keeps: the pages of the memory that differ from a fresh instance's, the mutable globals, and the fuel burned. The world is what the program has made of the runner's side: the files it wrote, what each descriptor is open on and where it has reached, and how far the clock and the random bytes have run (`wasm_rustc_wasi::World`). The standard streams are the run's and stay with it.
 
-Setting `WASM_RUSTC_PAUSES_FRESH` beside `WASM_RUSTC_PAUSES` makes the runner do that at every pause: it keeps the paused program, drops the instance and its store, and goes on in a fresh instance given what was kept. The `Impure` check of a run in parts then shows whether that is everything a paused program is. The kept state is held in memory and copied in, because it is given once; a state given to many instances is kept in a file and mapped, as a library-set snapshot is.
+Setting `WASM_RUSTC_PAUSES_FRESH` beside `WASM_RUSTC_PAUSES` makes the runner do that at every pause: it keeps the paused program, drops the instance and its store, and goes on in a fresh instance given what was kept. The `Impure` check of a run in parts then shows whether that is everything a paused program is. On Linux the kept memory is an image the kernel holds (an anonymous file in memory), written once when the program is kept and mapped private and copy-on-write into every instance the program is given to, so giving costs a page fault for each page an instance touches. Elsewhere the pages that differ from a fresh instance's are held by the runner and copied in.
 
 ### Tasks on a Paused Compilation
 A task is one piece of work the analyse program does on its paused compilation, in an instance of its own. The runner keeps the paused program, gives what it kept to a fresh instance with the task's artifact at `/in/task`, and calls `rp_analyse_task`. The task looks at the compilation without going on with it, writes its answer where a run writes its result, and the instance is dropped. The compilation goes on in another instance, which no task touched. Each task is an artifact kind of its own, and so is its answer, so a new task never changes a kind. The first, `BodiesTask`, names every body of the crate.
@@ -66,6 +66,20 @@ Three rules hold for every task, so that an answer can be reused after the crate
 - **The dependencies are recorded beside the answer**: a list of names, each with the digest of what the answer depended on. Today the list is one entry, the whole input of the run, so any edit to the crate gives every task a new key. A task that depends on less names less, and neither the key nor the record changes shape.
 
 The record is a line of the run log (`"event":"task"`). Setting `WASM_RUSTC_PAUSE_TASK=bodies` beside `WASM_RUSTC_PAUSES` gives every paused program the task twice: the two answers must be one artifact, and the one remembered under the key, or the run faults with `Impure`. A task that faults has no answer; that is recorded (`"event":"task-fault"`) and does not fail the run.
+
+### Lowering Units as Tasks
+A compilation can pause a third time, once code generation has been started (pause 3). On the way there the backend splits the crate into units where upstream asks it for the crate's code, as it always does, and lowers none of them: the units are owed. Upstream's own code then runs on to the end of what it does inside the global context (the metadata is encoded, the linker is built), and the driver pauses before the context is left. No step of upstream's is restated or reordered; going on from the pause leaves the context and links, as upstream's driver does next.
+
+Whoever goes on with the compilation says where the owed units come from:
+
+- **Tasks lowered them.** The paused program leaves the names of the units it owes at `/out/units` (`Units`), and takes the list away again when it goes on. One `LowerUnitTask` for each name answers that unit's `UnitIr`, each in an instance of its own, several at once on threads (`WASM_RUSTC_TASK_THREADS`, 16 unless it says otherwise). The runner hands the run the lowered units as a `LoweredUnits` at `/in/units`, and the run lists them in its result. A crate of one unit is not given tasks: one unit gains nothing from an instance of its own.
+- **Nobody did.** The run lowers its units itself before it leaves the global context, through the function the backend lowers them with (`wasm_rustc_analyse_lower::units::all`).
+
+A lowering task that fails, or whose lowering emits a diagnostic, has no answer: the diagnostic would be lost with its instance. The run is then handed nothing and lowers every unit itself, so the plain compiler is the fallback for anything a task cannot carry.
+
+Setting `WASM_RUSTC_PAUSES=2,3` takes every run through the third pause, and `WASM_RUSTC_PAUSE_TASK=units` beside it has tasks lower the units. The check is the one every run in parts has: the result must be the artifact the whole run gave, or the run faults with `Impure`. A run that took its units from tasks leaves a line in the run log (`"event":"units-by-tasks"`) with how many and how long it waited for them.
+
+A unit is named by the name rustc's partitioning gives it, which holds within one compilation. Naming units so that they survive an edit belongs with the keys that follow what a task read.
 
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

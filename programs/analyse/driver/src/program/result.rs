@@ -25,7 +25,10 @@ pub fn write(run: &Run, outcome: Outcome, texts: Texts, written: Vec<Written>) -
             // A crate type without metadata (`cdylib`, `bin`) has an empty metadata artifact: the contract's
             // field is not optional, and rustc's own encoding of "none" is no bytes.
             let metadata = run.stage(&CrateMetadata(outcome.metadata.unwrap_or_default()))?;
-            let units = outcome.units.iter().map(|unit| run.stage(unit)).collect::<Result<_, _>>()?;
+            // The units this compilation lowered are staged; the ones tasks lowered are artifacts already, and
+            // the compilation holds one kind or the other.
+            let mut units = outcome.units.iter().map(|unit| run.stage(unit)).collect::<Result<Vec<_>, _>>()?;
+            units.extend(outcome.units_by_tasks);
             let link = LinkDirectives {
                 exported_symbols: outcome.link.exported_symbols,
                 link_args: outcome.link.link_args,

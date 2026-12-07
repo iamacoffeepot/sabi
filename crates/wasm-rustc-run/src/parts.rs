@@ -17,18 +17,20 @@
 //! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::Paused`]): the same check
 //! then shows whether everything a paused program is was kept.
 //!
-//! The environment may also name a task for every paused program (`WASM_RUSTC_PAUSE_TASK`, [`crate::task`]). The
-//! runner then keeps the program at each pause and gives what it kept to two more instances, each of which does
-//! the task and is dropped, before the run goes on.
+//! The environment may also name tasks for the paused program (`WASM_RUSTC_PAUSE_TASK`, [`crate::task`]). The
+//! runner then keeps the program at a pause and gives what it kept to more instances, each of which does a task
+//! and is dropped, before the run goes on.
 
 use std::env;
 use std::sync::Arc;
+use std::time::Instant;
 
 use wasmtime::{Engine, Instance, Module};
 
 use crate::engine::{Ended, Limits, State, TaskRun};
-use crate::snapshot::{Paused, TASK};
-use crate::{Fault, wasi};
+use crate::snapshot::{Paused, TASK, place_beside_input};
+use crate::task::Lowered;
+use crate::{Fault, task, wasi};
 
 /// The entry that starts a run and stops at a pause.
 pub const RUN_UNTIL: &str = "rp_analyse_run_until";
@@ -80,6 +82,9 @@ pub enum Tasks {
     NoTask,
     /// This one, as the framed bytes of its artifact, [`TASK_RUNS`] times at each pause.
     Each(Arc<[u8]>),
+    /// At this pause, the crate's units ([`crate::task::units`]): one task for each unit the paused program
+    /// says it owes lowers it, and the run is handed the lowered units before it goes on.
+    UnitsAt(i32),
 }
 
 /// The instances the parts of a run are called in.
@@ -100,7 +105,9 @@ impl Entry {
     /// Whether the run's program is kept at a pause, to go on in a fresh instance or to be given a task.
     pub const fn keeps(&self) -> bool {
         match self {
-            Self::InParts(Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_), .. }) => true,
+            Self::InParts(
+                Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_), .. },
+            ) => true,
             Self::Whole | Self::InParts(Parts { instances: Instances::Same, tasks: Tasks::NoTask, .. }) => false,
         }
     }
@@ -147,7 +154,8 @@ pub fn entry_for(module: &Module, tasks: Tasks) -> Result<Entry, Fault> {
     }
 }
 
-/// How a run in parts ended, with the store and the instance its last part ran in.
+/// How a call of a program's entry ended, with the store and the instance it ran in: for a run in parts, the
+/// last part's.
 pub type Called = (Result<(), Ended>, wasmtime::Store<State>, Instance);
 
 /// Runs the program of `instance` in parts, stopping at each pause of `parts` in turn and then going on to the
@@ -205,24 +213,52 @@ fn between(
     at: i32,
 ) -> Result<(wasmtime::Store<State>, Instance), Fault> {
     let goes_on_fresh = parts.instances == Instances::Fresh;
-    let has_task = parts.tasks != Tasks::NoTask;
+    let owed = match &parts.tasks {
+        Tasks::UnitsAt(pause) if *pause == at => task::owed_units(&mut store.data_mut().wasi),
+        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) => Vec::new(),
+    };
+    let has_task = match &parts.tasks {
+        Tasks::NoTask => false,
+        Tasks::Each(_) => true,
+        Tasks::UnitsAt(_) => owed.len() >= task::FEWEST_UNITS_FOR_TASKS,
+    };
     let keeps = goes_on_fresh || has_task;
     if !keeps {
         return Ok((store, instance));
     }
 
+    let began = Instant::now();
     let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
-    if let Tasks::Each(task) = &parts.tasks {
-        for _ in 0..TASK_RUNS {
-            let error = store.data().wasi.error_for_session();
-            let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
-            store.data_mut().tasks.push(TaskRun { pause: at, stop, wasi });
+    let mut handed = Lowered::NotEvery;
+    match &parts.tasks {
+        Tasks::Each(task) => {
+            for _ in 0..TASK_RUNS {
+                let error = store.data().wasi.error_for_session();
+                let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
+                store.data_mut().tasks.push(TaskRun { pause: at, task: Arc::clone(task), stop, wasi });
+            }
         }
+        Tasks::UnitsAt(_) if has_task => {
+            let error = || store.data().wasi.error_for_session();
+            let (ran, lowered) = task::units(engine, module, &kept, owed, limits, error)?;
+            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun { pause: at, task, stop, wasi });
+            store.data_mut().tasks.extend(runs);
+            handed = lowered;
+        }
+        Tasks::NoTask | Tasks::UnitsAt(_) => {}
     }
-    match parts.instances {
-        Instances::Same => Ok((store, instance)),
-        Instances::Fresh => kept.replace(engine, module, store, limits),
+    if has_task {
+        store.data_mut().tasks_millis += u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
+
+    let (mut store, instance) = match parts.instances {
+        Instances::Same => (store, instance),
+        Instances::Fresh => kept.replace(engine, module, store, limits)?,
+    };
+    if let Lowered::Every(units) = handed {
+        place_beside_input(&mut store.data_mut().wasi, "units", &units)?;
+    }
+    Ok((store, instance))
 }
 
 /// Calls the entry `name` of `instance` with `pause`: the status it answers.

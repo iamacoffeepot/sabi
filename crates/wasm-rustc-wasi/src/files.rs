@@ -22,8 +22,9 @@ pub trait Content: Send + Sync + fmt::Debug {
     fn open(&self) -> Result<Box<dyn Reading>, Errno>;
 }
 
-/// A read-only file's bytes open at one descriptor.
-pub trait Reading: Send {
+/// A read-only file's bytes open at one descriptor. A kept world, which holds descriptors, is given to instances
+/// on several threads at once.
+pub trait Reading: Send + Sync {
     /// Fills the front of `into` with the bytes from `offset` on: the count filled, 0 at the end of the bytes.
     ///
     /// # Errors

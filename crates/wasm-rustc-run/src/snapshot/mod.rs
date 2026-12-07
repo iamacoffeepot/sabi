@@ -20,13 +20,15 @@
 
 mod file;
 mod globals;
+#[cfg(target_os = "linux")]
+mod image;
 mod paused;
 mod restore;
 #[cfg(test)]
 mod tests;
 
 pub use file::{Kept, Snapshot};
-pub use paused::{Paused, TASK};
+pub use paused::{Paused, TASK, place_beside_input};
 
 use crate::engine::{self, Ended, Finished, Limits, State, Stop};
 use crate::parts::{self, Entry};
@@ -222,10 +224,7 @@ pub fn take(
     instance: &Instance,
     limits: Limits,
 ) -> Result<Made, Fault> {
-    let fuel_burned = match limits.fuel {
-        Some(fuel) => fuel - store.get_fuel().map_err(Fault::runner)?,
-        None => 0,
-    };
+    let fuel_burned = fuel_burned(store, limits)?;
     let globals = mutable_globals(module, store, instance)?;
 
     let world = Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()));
@@ -247,6 +246,14 @@ pub fn take(
         }
     }
     Ok(Made { memory_bytes: bytes.len() as u64, fuel_burned, globals, pages })
+}
+
+/// The fuel the program of `store` has burned: none when the run has no bound of fuel.
+fn fuel_burned(store: &wasmtime::Store<State>, limits: Limits) -> Result<u64, Fault> {
+    match limits.fuel {
+        Some(fuel) => Ok(fuel - store.get_fuel().map_err(Fault::runner)?),
+        None => Ok(0),
+    }
 }
 
 /// Every mutable global the module exports, with its value.
@@ -348,10 +355,10 @@ fn second_step(
             (ended, store)
         }
     };
-    let State { mut wasi, memory_bytes, memory_refused, tasks, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, memory_refused, tasks, tasks_millis, .. } = store.into_data();
     match engine::stopped(started, &mut wasi) {
         Stop::Fault(fault) if bound(&fault, memory_refused) => Ok(Second::Bound(fault.of_a_program_at(memory_bytes))),
-        stop => Ok(Second::Stopped(Finished { stop, wasi, memory_bytes, tasks })),
+        stop => Ok(Second::Stopped(Finished { stop, wasi, memory_bytes, tasks, tasks_millis })),
     }
 }
 

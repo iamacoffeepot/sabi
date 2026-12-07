@@ -18,7 +18,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{Jobs, LinkerJobs, OutputType};
 use rustc_span::source_map::FileLoader;
 
-use wasm_rustc_contracts::UnitIr;
+use wasm_rustc_contracts::{Ref, UnitIr};
 use wasm_rustc_program::ProgramError;
 
 use crate::backend::{LinkDirectives, MakeBackend, Sink};
@@ -58,6 +58,8 @@ pub struct Outcome {
     pub metadata: Option<Vec<u8>>,
     /// One `UnitIr` per codegen unit, when the crate compiled and code was asked for.
     pub units: Vec<UnitIr>,
+    /// The same units by reference, when tasks lowered them and this compilation did not: `units` is then empty.
+    pub units_by_tasks: Vec<Ref<UnitIr>>,
     /// What the link program needs to know, when the crate compiled.
     pub link: LinkDirectives,
     /// The crate types rustc resolved, in its order and its words, when the crate compiled.
@@ -101,7 +103,7 @@ pub fn compile(request: Request, make_backend: MakeBackend) -> Result<Outcome, P
 
 /// A compilation between its start and its end: what its outcome is read from once the compiler has returned.
 pub(crate) struct Underway {
-    buffer: DiagnosticsBuffer,
+    pub(crate) buffer: DiagnosticsBuffer,
     pub(crate) sink: Sink,
     library_file_names: Vec<String>,
     working_directory: PathBuf,
@@ -156,6 +158,7 @@ impl Underway {
             diagnostics: buffer.take(),
             metadata: collected.metadata.filter(|_| compiled),
             units: if compiled { collected.units } else { Vec::new() },
+            units_by_tasks: if compiled { collected.units_by_tasks } else { Vec::new() },
             link: if compiled { collected.link } else { LinkDirectives::default() },
             crate_types: if compiled { collected.crate_types } else { Vec::new() },
             linked_libraries,

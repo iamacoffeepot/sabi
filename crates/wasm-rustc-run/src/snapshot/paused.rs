@@ -10,12 +10,20 @@
 //! What was kept can be given more than once. [`Paused::replace`] gives it to the instance the run goes on in, and
 //! [`Paused::task`] to an instance that does one task and stops, which the run never hears of again.
 //!
-//! The kept state is held in the runner's memory and given by copying. Keeping it in a file and mapping it, as a
-//! library-set snapshot is, is for a state given to many instances at once.
+//! Where the platform has it, the kept memory is an image the kernel holds, mapped copy-on-write into every
+//! instance it is given to ([`super::image`]); elsewhere the pages that differ from a fresh instance's are held
+//! here and copied in.
 
-use super::{Made, call_for_status, instantiate, take};
+#[cfg(target_os = "linux")]
+use super::image::Imaged;
+#[cfg(target_os = "linux")]
+use super::restore::Restore;
+#[cfg(not(target_os = "linux"))]
+use super::take;
+use super::{Made, call_for_status, instantiate};
 use crate::Fault;
 use crate::engine::{self, Limits, State, Stop};
+use crate::parts::Called;
 use crate::wasi::{Files, Wasi, World};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -27,8 +35,60 @@ pub const TASK: &str = "rp_analyse_task";
 
 /// Everything a paused program is, apart from the run's standard streams.
 pub struct Paused {
-    state: Made,
+    state: KeptState,
     world: World,
+}
+
+/// The state of a kept program's instance, by how its memory is held.
+enum KeptState {
+    /// The whole memory as an image, mapped into each instance it is given to.
+    #[cfg(target_os = "linux")]
+    Imaged(Imaged),
+    /// The pages that differ from a fresh instance's, copied into each instance: a platform without an image.
+    #[cfg_attr(target_os = "linux", expect(dead_code, reason = "a platform with an image keeps every program as one"))]
+    Paged(Made),
+}
+
+impl KeptState {
+    #[cfg(target_os = "linux")]
+    fn take(
+        _engine: &Engine,
+        module: &Module,
+        store: &mut Store<State>,
+        instance: &Instance,
+        limits: Limits,
+    ) -> Result<Self, Fault> {
+        Imaged::take(module, store, instance, limits).map(Self::Imaged)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn take(
+        engine: &Engine,
+        module: &Module,
+        store: &mut Store<State>,
+        instance: &Instance,
+        limits: Limits,
+    ) -> Result<Self, Fault> {
+        take(engine, module, store, instance, limits).map(Self::Paged)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_variables, reason = "only an image asks how the engine restores")
+    )]
+    fn give(
+        &self,
+        engine: &Engine,
+        store: &mut Store<State>,
+        instance: &Instance,
+        limits: Limits,
+    ) -> Result<(), Fault> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Imaged(imaged) => imaged.give(store, instance, limits, Restore::for_engine(engine)),
+            Self::Paged(made) => made.give(store, instance, limits),
+        }
+    }
 }
 
 impl Paused {
@@ -44,7 +104,7 @@ impl Paused {
         instance: &Instance,
         limits: Limits,
     ) -> Result<Self, Fault> {
-        let state = take(engine, module, store, instance, limits)?;
+        let state = KeptState::take(engine, module, store, instance, limits)?;
         let world = store.data().wasi.world().map_err(world_fault)?;
         Ok(Self { state, world })
     }
@@ -64,7 +124,7 @@ impl Paused {
     ) -> Result<(Store<State>, Instance), Fault> {
         wasi.enter(self.world.copy().map_err(world_fault)?);
         let (mut store, instance) = instantiate(engine, module, wasi, limits)?;
-        self.state.give(&mut store, &instance, limits)?;
+        self.state.give(engine, &mut store, &instance, limits)?;
         Ok((store, instance))
     }
 
@@ -81,10 +141,10 @@ impl Paused {
         store: Store<State>,
         limits: Limits,
     ) -> Result<(Store<State>, Instance), Fault> {
-        let State { wasi, memory_refused, tasks, .. } = store.into_data();
+        let State { wasi, memory_refused, tasks, tasks_millis, .. } = store.into_data();
 
         let (mut fresh_store, fresh) = self.give(engine, module, wasi, limits)?;
-        fresh_store.data_mut().carry_on_from(memory_refused, tasks);
+        fresh_store.data_mut().carry_on_from(memory_refused, tasks, tasks_millis);
         Ok((fresh_store, fresh))
     }
 
@@ -103,19 +163,44 @@ impl Paused {
         limits: Limits,
         error: Box<dyn Write + Send>,
     ) -> Result<(Stop, Wasi), Fault> {
-        let quiet = Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), error);
-        let (mut store, instance) = self.give(engine, module, quiet, limits)?;
-
-        let files = store.data_mut().wasi.files_mut();
-        let input_directory =
-            files.find(Files::ROOT, "in").map_err(|_| Fault::runner("a paused program's world has no /in"))?;
-        files.place_artifact(input_directory, "task", Box::new(Arc::clone(task)));
-
-        let called = call_for_status(&mut store, &instance, TASK);
+        let (called, store, _) = self.tasked(engine, module, task, limits, error)?;
         let State { mut wasi, .. } = store.into_data();
         let stop = engine::stopped(called, &mut wasi);
         Ok((stop, wasi))
     }
+
+    /// A fresh instance given what was kept, with `task` at `/in/task`, after its entry [`TASK`] was called: how
+    /// the call ended, and the store and the instance.
+    fn tasked(
+        &self,
+        engine: &Engine,
+        module: &Module,
+        task: &Arc<[u8]>,
+        limits: Limits,
+        error: Box<dyn Write + Send>,
+    ) -> Result<Called, Fault> {
+        let quiet = Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), error);
+        let (mut store, instance) = self.give(engine, module, quiet, limits)?;
+
+        place_beside_input(&mut store.data_mut().wasi, "task", task)?;
+
+        let called = call_for_status(&mut store, &instance, TASK);
+        Ok((called, store, instance))
+    }
+}
+
+/// Places `artifact`, an artifact's framed bytes, in `world` as `/in/<name>`, beside the program's input: how a
+/// runner hands a paused program something more to read.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when the world has no `/in`.
+pub fn place_beside_input(world: &mut Wasi, name: &str, artifact: &Arc<[u8]>) -> Result<(), Fault> {
+    let files = world.files_mut();
+    let input_directory =
+        files.find(Files::ROOT, "in").map_err(|_| Fault::runner("a paused program's world has no /in"))?;
+    files.place_artifact(input_directory, name, Box::new(Arc::clone(artifact)));
+    Ok(())
 }
 
 fn world_fault(errno: wasm_rustc_wasi::Errno) -> Fault {
