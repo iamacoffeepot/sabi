@@ -27,6 +27,7 @@ mod tests;
 pub use file::{Kept, Snapshot};
 
 use crate::engine::{self, Ended, Limits, State, Stop};
+use crate::parts::{self, Entry};
 use crate::view::{Streams, View};
 use crate::wasi::{self, Files, Wasi};
 use crate::{Fault, FaultReason};
@@ -291,10 +292,19 @@ pub enum Second {
     Bound(Fault),
 }
 
-/// Runs the program's second step in `wasi`'s world from `snapshot`: as [`engine::run`] runs `_start`.
-pub fn run(engine: &Engine, module: &Module, snapshot: Snapshot, wasi: Wasi, limits: Limits) -> Result<Second, Fault> {
-    let guest =
-        engine::on_thread(engine, module, move |engine, module| second_step(engine, module, &snapshot, wasi, limits))?;
+/// Runs the program's second step in `wasi`'s world from `snapshot`: as [`engine::run`] runs `_start`, and in
+/// parts when `entry` says so.
+pub fn run(
+    engine: &Engine,
+    module: &Module,
+    snapshot: Snapshot,
+    wasi: Wasi,
+    limits: Limits,
+    entry: Entry,
+) -> Result<Second, Fault> {
+    let guest = engine::on_thread(engine, module, move |engine, module| {
+        second_step(engine, module, &snapshot, wasi, limits, &entry)
+    })?;
     guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))?
 }
 
@@ -304,6 +314,7 @@ fn second_step(
     snapshot: &Snapshot,
     wasi: Wasi,
     limits: Limits,
+    entry: &Entry,
 ) -> Result<Second, Fault> {
     let (mut store, instance) = instantiate(engine, module, wasi, limits)?;
     if let Err(fault) = snapshot.give(&mut store, &instance, limits, Restore::for_engine(engine)) {
@@ -313,7 +324,10 @@ fn second_step(
         }
         return Err(fault);
     }
-    let started = call_main(&mut store, &instance);
+    let started = match entry {
+        Entry::Whole => call_main(&mut store, &instance),
+        Entry::InParts(pauses) => parts::call(&mut store, &instance, pauses),
+    };
     let State { mut wasi, memory_bytes, memory_refused, .. } = store.into_data();
     match engine::stopped(started, &mut wasi) {
         Stop::Fault(fault) if bound(&fault, memory_refused) => Ok(Second::Bound(fault.of_a_program_at(memory_bytes))),

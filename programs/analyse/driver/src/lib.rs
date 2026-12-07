@@ -40,6 +40,7 @@ mod linker_lints;
 mod logger;
 pub mod metadata_loader;
 mod native_libraries;
+pub mod pause;
 pub mod program;
 pub mod request;
 pub mod source;

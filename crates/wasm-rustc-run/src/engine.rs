@@ -1,6 +1,7 @@
 //! The engine: Wasmtime, embedded. A program is compiled once per digest and set of settings into a cache beside
 //! the store, and run on a thread of its own with the stack a compiler needs.
 
+use crate::parts::{self, Entry};
 use crate::wasi::{self, Exit, Wasi};
 use crate::{Fault, FaultReason};
 use std::error::Error;
@@ -305,8 +306,14 @@ impl ResourceLimiter for State {
 
 /// Runs the program in `wasi`'s world, with nothing else in reach: how it stopped, the world as it left it, and the
 /// size in bytes its memory had reached.
-pub fn run(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> Result<(Stop, Wasi, u64), Fault> {
-    let guest = on_thread(engine, module, move |engine, module| instance(engine, module, wasi, limits))?;
+pub fn run(
+    engine: &Engine,
+    module: &Module,
+    wasi: Wasi,
+    limits: Limits,
+    entry: Entry,
+) -> Result<(Stop, Wasi, u64), Fault> {
+    let guest = on_thread(engine, module, move |engine, module| instance(engine, module, wasi, limits, &entry))?;
     guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))
 }
 
@@ -326,11 +333,11 @@ pub fn on_thread<T: Send + 'static>(
 }
 
 /// One instance of the program, from instantiation to its stop.
-fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits) -> (Stop, Wasi, u64) {
+fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry: &Entry) -> (Stop, Wasi, u64) {
     let mut store = wasmtime::Store::new(engine, State::new(wasi, limits.memory_limit_bytes));
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
-    let started = start(engine, module, &mut store, limits);
+    let started = start(engine, module, &mut store, limits, entry);
     let State { mut wasi, memory_bytes, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
     (stop, wasi, memory_bytes)
@@ -358,13 +365,19 @@ pub fn stopped(started: Result<(), Ended>, wasi: &mut Wasi) -> Stop {
 
 /// Why `start` did not return normally.
 pub enum Ended {
-    /// The module did not instantiate or has no `_start`.
+    /// The module did not instantiate or lacks the entry the run is driven by.
     NeverRan(wasmtime::Error),
-    /// `_start` ran and stopped by an exit, a trap or a bound.
+    /// The entry ran and stopped by an exit, a trap or a bound.
     Stopped(wasmtime::Error),
 }
 
-fn start(engine: &Engine, module: &Module, store: &mut wasmtime::Store<State>, limits: Limits) -> Result<(), Ended> {
+fn start(
+    engine: &Engine,
+    module: &Module,
+    store: &mut wasmtime::Store<State>,
+    limits: Limits,
+    entry: &Entry,
+) -> Result<(), Ended> {
     if let Some(fuel) = limits.fuel {
         store.set_fuel(fuel).map_err(Ended::NeverRan)?;
     }
@@ -372,8 +385,13 @@ fn start(engine: &Engine, module: &Module, store: &mut wasmtime::Store<State>, l
     let mut linker = Linker::new(engine);
     wasi::link(&mut linker).map_err(Ended::NeverRan)?;
     let instance = linker.instantiate(&mut *store, module).map_err(Ended::NeverRan)?;
-    let entry = instance.get_typed_func::<(), ()>(&mut *store, "_start").map_err(Ended::NeverRan)?;
-    entry.call(&mut *store, ()).map_err(Ended::Stopped)
+    match entry {
+        Entry::Whole => {
+            let start = instance.get_typed_func::<(), ()>(&mut *store, "_start").map_err(Ended::NeverRan)?;
+            start.call(&mut *store, ()).map_err(Ended::Stopped)
+        }
+        Entry::InParts(pauses) => parts::call(store, &instance, pauses),
+    }
 }
 
 /// The fault an engine error is: a bound the runner set, or `otherwise`.

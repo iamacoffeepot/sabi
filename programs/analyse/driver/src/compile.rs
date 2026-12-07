@@ -8,8 +8,8 @@
 //! is read from, where intermediate files go, and which backend lowers the crate.
 
 use std::path::{Path, PathBuf};
-use std::{env, panic};
 use std::sync::Arc;
+use std::{env, panic, thread};
 
 use rustc_driver_impl::{Callbacks, Compilation};
 use rustc_errors::FatalErrorMarker;
@@ -28,6 +28,7 @@ use crate::linked_crates;
 use crate::linker_lints;
 use crate::logger;
 use crate::metadata_loader::StoreFault;
+use crate::pause::{Pause, Pauses};
 use crate::request::Request;
 use crate::source::TreeLoader;
 
@@ -92,53 +93,76 @@ const SINGLE_THREADED: Jobs = Jobs { frontend: None, backend: None, linker: Link
 /// The store read that failed when the compiler loaded a library's metadata (`crate::metadata_loader`): a broken
 /// input, which ends the run as a fault and never as a result.
 pub fn compile(request: Request, make_backend: MakeBackend) -> Result<Outcome, ProgramError> {
-    let buffer = DiagnosticsBuffer::default();
-    let sink = Sink::new(request.libraries.clone());
-    let library_file_names = request.library_file_names.clone();
+    let underway = Underway::begin(&request);
+    let sink = underway.sink.clone();
+    let run = panic::AssertUnwindSafe(|| run(request, make_backend, sink, Pauses::never()));
+    underway.conclude(panic::catch_unwind(run))
+}
 
-    diagnostics::collect_into(buffer.clone());
+/// A compilation between its start and its end: what its outcome is read from once the compiler has returned.
+pub(crate) struct Underway {
+    buffer: DiagnosticsBuffer,
+    pub(crate) sink: Sink,
+    library_file_names: Vec<String>,
+    working_directory: PathBuf,
+}
 
-    let working_directory = env::current_dir().expect("the program has a working directory");
-    let run = panic::AssertUnwindSafe(|| run(request, make_backend, sink.clone()));
-    let ended = panic::catch_unwind(run);
-    enter(&working_directory);
+impl Underway {
+    /// Sets up what the compiler writes into, before it is started on `request`.
+    pub(crate) fn begin(request: &Request) -> Self {
+        let buffer = DiagnosticsBuffer::default();
+        diagnostics::collect_into(buffer.clone());
 
-    // The report of an internal error is upstream's panic hook, installed for the compile (`run`). A panic of
-    // the program's own after this point is reported by the standard hook.
-    drop(panic::take_hook());
+        Self {
+            buffer,
+            sink: Sink::new(request.libraries.clone()),
+            library_file_names: request.library_file_names.clone(),
+            working_directory: env::current_dir().expect("the program has a working directory"),
+        }
+    }
 
-    // Whether the crate compiled is what the backend says: its `link` is the last thing upstream's driver does for
-    // a crate, or, when `--emit` asks for neither `link` nor `metadata` (`--emit=obj`), the join of its code, after
-    // which upstream calls no `link`. None of the branches that stop before codegen reach the backend at all. So
-    // no condition of upstream's driver is repeated here to tell "stopped" from "compiled".
-    let collected = sink.take();
-    let status = match ended {
-        Ok(()) if collected.linked => Status::Compiled,
-        Ok(()) => Status::Stopped,
-        Err(payload) if payload.is::<FatalErrorMarker>() => Status::Errors,
-        Err(payload) => match payload.downcast::<StoreFault>() {
-            Ok(fault) => return Err(fault.0),
-            Err(_) => Status::InternalError,
-        },
-    };
+    /// The outcome of a compilation whose compiler returned as `ended` says.
+    pub(crate) fn conclude(self, ended: thread::Result<()>) -> Result<Outcome, ProgramError> {
+        let Self { buffer, sink, library_file_names, working_directory } = self;
+        enter(&working_directory);
 
-    let compiled = status == Status::Compiled;
-    let linked_libraries = if compiled {
-        linked_crates::positions(&library_file_names, &collected.linked_crate_files)
-    } else {
-        Vec::new()
-    };
-    let outcome = Outcome {
-        status,
-        diagnostics: buffer.take(),
-        metadata: collected.metadata.filter(|_| compiled),
-        units: if compiled { collected.units } else { Vec::new() },
-        link: if compiled { collected.link } else { LinkDirectives::default() },
-        crate_types: if compiled { collected.crate_types } else { Vec::new() },
-        linked_libraries,
-        metadata_file: collected.metadata_file,
-    };
-    Ok(outcome)
+        // The report of an internal error is upstream's panic hook, installed for the compile (`run`). A panic of
+        // the program's own after this point is reported by the standard hook.
+        drop(panic::take_hook());
+
+        // Whether the crate compiled is what the backend says: its `link` is the last thing upstream's driver does
+        // for a crate, or, when `--emit` asks for neither `link` nor `metadata` (`--emit=obj`), the join of its
+        // code, after which upstream calls no `link`. None of the branches that stop before codegen reach the
+        // backend at all. So no condition of upstream's driver is repeated here to tell "stopped" from "compiled".
+        let collected = sink.take();
+        let status = match ended {
+            Ok(()) if collected.linked => Status::Compiled,
+            Ok(()) => Status::Stopped,
+            Err(payload) if payload.is::<FatalErrorMarker>() => Status::Errors,
+            Err(payload) => match payload.downcast::<StoreFault>() {
+                Ok(fault) => return Err(fault.0),
+                Err(_) => Status::InternalError,
+            },
+        };
+
+        let compiled = status == Status::Compiled;
+        let linked_libraries = if compiled {
+            linked_crates::positions(&library_file_names, &collected.linked_crate_files)
+        } else {
+            Vec::new()
+        };
+        let outcome = Outcome {
+            status,
+            diagnostics: buffer.take(),
+            metadata: collected.metadata.filter(|_| compiled),
+            units: if compiled { collected.units } else { Vec::new() },
+            link: if compiled { collected.link } else { LinkDirectives::default() },
+            crate_types: if compiled { collected.crate_types } else { Vec::new() },
+            linked_libraries,
+            metadata_file: collected.metadata_file,
+        };
+        Ok(outcome)
+    }
 }
 
 /// Makes `directory` the working directory. It was made by the caller and stays for the run, so a failure is the
@@ -170,10 +194,20 @@ struct Settings {
 }
 
 /// The driver's side of upstream's `Callbacks`. Upstream calls `config` once, after the options are parsed and
-/// before the compiler is made, and `after_analysis` once for a crate that passed analysis.
-struct Hooks {
+/// before the compiler is made, `after_expansion` once for a crate that was resolved, and `after_analysis` once for
+/// a crate that passed analysis.
+pub(crate) struct Hooks {
     settings: Option<Settings>,
     sink: Sink,
+    pauses: Pauses,
+}
+
+impl Hooks {
+    /// The hooks of a compilation that is past its configuration: one going on from a pause.
+    #[cfg(rp_fills)]
+    pub(crate) fn past_configuration(sink: Sink, pauses: Pauses) -> Self {
+        Self { settings: None, sink, pauses }
+    }
 }
 
 impl Callbacks for Hooks {
@@ -202,21 +236,25 @@ impl Callbacks for Hooks {
         config.make_codegen_backend = Some(Box::new(move |early_sess| make_backend(early_sess, sink)));
     }
 
+    fn after_expansion<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        self.pauses.answer(Pause::AfterExpansion, tcx)
+    }
+
     /// The linker lints are read here because this is the last place upstream hands a tool the type context: the
     /// backend's `link`, where the rest of the link directives are gathered, is given the session alone.
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         self.sink.set_linker_lints(linker_lints::at_crate_root(tcx));
         self.sink.set_metadata_file(tcx.output_filenames(()).path(OutputType::Metadata).as_path().to_path_buf());
-        Compilation::Continue
+        self.pauses.answer(Pause::AfterAnalysis, tcx)
     }
 }
 
-fn run(request: Request, make_backend: MakeBackend, sink: Sink) {
+pub(crate) fn run(request: Request, make_backend: MakeBackend, sink: Sink, pauses: Pauses) {
     let Request { source, library_source, root, arguments, output_directory, .. } = request;
 
     let loader = Box::new(TreeLoader::new(Arc::new(source), library_source));
     let settings = Settings { ice_file: ice_file::turn_off(), loader, make_backend, sink: sink.clone(), output_directory };
-    let mut hooks = Hooks { settings: Some(settings), sink };
+    let mut hooks = Hooks { settings: Some(settings), sink, pauses };
 
     // What upstream's `main` does before it runs the compiler, less what a program has no use for (signal
     // handlers): the logger, and the panic hook that reports an internal compiler error. The hook asks where the

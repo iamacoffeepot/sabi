@@ -1,0 +1,5 @@
+upstream = "rust@1.100.1:compiler/rustc_driver_impl/src/lib.rs:299-348"
+hole = "What `run_compiler` does after each of its two late callbacks (`after_expansion`, `after_analysis`) is the rest of one closure, so nothing but `run_compiler` itself, from the top, can do it. A compilation that paused at one of those callbacks (hole 0500) goes on from there. The patch cuts the closure at the two callbacks into `continue_after_expansion` and `continue_after_analysis`, and the link that follows the global context into `link`, with upstream's statements and comments moved into them unchanged; `run_compiler` calls them where the statements stood. The fill enters the kept compilation and calls the same functions, so no step of the driver is written twice."
+filled_by = "programs/analyse/fills/rustc_driver_impl/resume.rs"
+tested_by = "As hole 0500."
+upstream_candidate = false

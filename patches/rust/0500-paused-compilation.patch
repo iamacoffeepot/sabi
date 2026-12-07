@@ -1,0 +1,181 @@
+--- a/compiler/rustc_interface/src/interface.rs
++++ b/compiler/rustc_interface/src/interface.rs
+@@ -495,6 +495,10 @@
+                 override_queries: config.override_queries,
+                 current_gcx,
+             };
++
++            // On the heap, where a paused compilation keeps it.
++            #[cfg(rp_fills)]
++            let compiler = Box::new(compiler);
+ 
+             // There are two paths out of `f`.
+             // - Normal exit.
+@@ -503,30 +507,17 @@
+             // We must run `finish_diagnostics` in both cases.
+             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&compiler)));
+ 
+-            compiler.sess.finish_diagnostics();
+-
+-            // If error diagnostics have been emitted, we can't return an
+-            // error directly, because the return type of this function
+-            // is `R`, not `Result<R, E>`. But we need to communicate the
+-            // errors' existence to the caller, otherwise the caller might
+-            // mistakenly think that no errors occurred and return a zero
+-            // exit code. So we abort (panic) instead, similar to if `f`
+-            // had panicked.
+-            if res.is_ok() {
+-                compiler.sess.dcx().abort_if_errors();
++            // A paused compilation is not over: its diagnostics stay open and its compiler is kept.
++            #[cfg(rp_fills)]
++            if crate::pause::is_paused() {
++                crate::pause::keep_compiler(compiler);
++                return match res {
++                    Ok(res) => res,
++                    Err(err) => std::panic::resume_unwind(err),
++                };
+             }
+ 
+-            // Also make sure to flush delayed bugs as if we panicked, the
+-            // bugs would be flushed by the Drop impl of DiagCtxt while
+-            // unwinding, which would result in an abort with
+-            // "panic in a destructor during cleanup".
+-            compiler.sess.dcx().flush_delayed();
+-
+-            let res = match res {
+-                Ok(res) => res,
+-                // Resume unwinding if a panic happened.
+-                Err(err) => std::panic::resume_unwind(err),
+-            };
++            let res = finish(&compiler.sess, res);
+ 
+             let prof = compiler.sess.prof.clone();
+             prof.generic_activity("drop_compiler").run(move || drop(compiler));
+@@ -536,6 +527,35 @@
+     )
+ }
+ 
++/// Closes the diagnostics of a compilation whose body ended as `res` says, and gives the body's
++/// result or goes on unwinding.
++pub fn finish<R>(sess: &Session, res: std::thread::Result<R>) -> R {
++    sess.finish_diagnostics();
++
++    // If error diagnostics have been emitted, we can't return an
++    // error directly, because the return type of this function
++    // is `R`, not `Result<R, E>`. But we need to communicate the
++    // errors' existence to the caller, otherwise the caller might
++    // mistakenly think that no errors occurred and return a zero
++    // exit code. So we abort (panic) instead, similar to if `f`
++    // had panicked.
++    if res.is_ok() {
++        sess.dcx().abort_if_errors();
++    }
++
++    // Also make sure to flush delayed bugs as if we panicked, the
++    // bugs would be flushed by the Drop impl of DiagCtxt while
++    // unwinding, which would result in an abort with
++    // "panic in a destructor during cleanup".
++    sess.dcx().flush_delayed();
++
++    match res {
++        Ok(res) => res,
++        // Resume unwinding if a panic happened.
++        Err(err) => std::panic::resume_unwind(err),
++    }
++}
++
+ pub fn try_print_query_stack(limit_frames: Option<usize>, file: Option<std::fs::File>) {
+     eprintln!("query stack during panic:");
+ 
+--- a/compiler/rustc_interface/src/lib.rs
++++ b/compiler/rustc_interface/src/lib.rs
+@@ -10,6 +10,9 @@
+ pub mod interface;
+ mod limits;
+ pub mod passes;
++#[cfg(rp_fills)]
++#[path = "rp_fills/pause.rs"]
++pub mod pause;
+ mod queries;
+ pub mod util;
+ 
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -1000,6 +1000,12 @@
+     let gcx_cell = OnceLock::new();
+     let arena = WorkerLocal::new(|_| Arena::default());
+     let hir_arena = WorkerLocal::new(|_| rustc_hir::Arena::default());
++
++    // On the heap, where a paused compilation keeps them.
++    #[cfg(rp_fills)]
++    let storage = crate::pause::Storage::new(gcx_cell, arena, hir_arena);
++    #[cfg(rp_fills)]
++    let (gcx_cell, arena, hir_arena) = storage.parts();
+ 
+     let res = TyCtxt::create_global_ctxt(
+         &gcx_cell,
+@@ -1034,30 +1040,44 @@
+             feed.crate_for_resolver(tcx.arena.alloc(Steal::new((krate, pre_configured_attrs))));
+             feed.output_filenames(Arc::new(outputs));
+ 
+-            // There are two paths out of `f`.
+-            // - Normal exit.
+-            // - Panic, e.g. triggered by `abort_if_errors` or a fatal error.
+-            //
+-            // If a panic occurs, we still need to wind down the self-profiler to correctly record
+-            // the query events that are still in flight. Otherwise, they will be invalid and will
+-            // show up as "<unknown>" in the profiling data.
+-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tcx)));
+-            let res = match res {
+-                Ok(res) => res,
+-                Err(err) => {
+-                    tcx.alloc_self_profile_query_strings();
+-
+-                    // Resume unwinding if a panic happened.
+-                    std::panic::resume_unwind(err);
+-                }
+-            };
+-
+-            tcx.finish();
+-            res
++            leave(tcx, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(tcx))))
+         },
+     );
++
++    #[cfg(rp_fills)]
++    storage.settle(incr_comp_session.is_some());
+ 
+     (res, incr_comp_session)
++}
++
++/// Leaves a global context whose body ended as `res` says, and gives the body's result or goes on
++/// unwinding.
++pub fn leave<'tcx, T>(tcx: TyCtxt<'tcx>, res: std::thread::Result<T>) -> T {
++    // There are two paths out of `f`.
++    // - Normal exit.
++    // - Panic, e.g. triggered by `abort_if_errors` or a fatal error.
++    //
++    // If a panic occurs, we still need to wind down the self-profiler to correctly record
++    // the query events that are still in flight. Otherwise, they will be invalid and will
++    // show up as "<unknown>" in the profiling data.
++    let res = match res {
++        Ok(res) => res,
++        Err(err) => {
++            tcx.alloc_self_profile_query_strings();
++
++            // Resume unwinding if a panic happened.
++            std::panic::resume_unwind(err);
++        }
++    };
++
++    // A paused compilation is not over: it runs more queries when it goes on.
++    #[cfg(rp_fills)]
++    if crate::pause::is_paused() {
++        return res;
++    }
++
++    tcx.finish();
++    res
+ }
+ 
+ struct DiagCallback<'tcx> {

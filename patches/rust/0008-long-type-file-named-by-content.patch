@@ -1,0 +1,16 @@
+--- a/compiler/rustc_middle/src/ty/error.rs
++++ b/compiler/rustc_middle/src/ty/error.rs
+@@ -299,9 +299,11 @@
+         if regular == short {
+             return regular;
+         }
+-        // Ensure we create an unique file for the type passed in when we create a file.
++        // Ensure we create an unique file for the type passed in when we create a file. The file is named by what
++        // the type prints as: the hash of `t` itself is the address it is interned at, which two compilations of
++        // one crate do not share.
+         let mut s = DefaultHasher::new();
+-        t.hash(&mut s);
++        regular.hash(&mut s);
+         let hash = s.finish();
+         *path = Some(path.take().unwrap_or_else(|| {
+             self.output_filenames(()).temp_path_for_diagnostic(&format!("long-type-{hash}.txt"))

@@ -11,6 +11,8 @@ mod input;
 mod libraries;
 mod library_source;
 mod outputs;
+#[cfg(rp_fills)]
+mod paused;
 mod refusal;
 mod result;
 mod streams;
@@ -22,6 +24,8 @@ use wasm_rustc_contracts::{AnalyseInput, LibrarySet};
 use wasm_rustc_program::{ProgramError, Run};
 
 pub use self::arguments::{Refused, arguments, format_arguments};
+#[cfg(rp_fills)]
+pub use self::paused::{Onward, Progress, resume, run_until, start};
 pub use self::streams::{Held, Texts};
 use self::input::Prepared;
 use crate::backend;
@@ -69,18 +73,30 @@ impl From<ProgramError> for Fault {
 /// `scratch` is a directory the compiler may write intermediate files into; it must not exist yet and is removed
 /// again before the result is written, so nothing of it remains among the outputs.
 pub fn run(run: &Run, scratch: &Path) -> Result<(), Fault> {
+    let (outcome, texts) = match begin(run, scratch)? {
+        Prepared::Request(request) => compile_holding_streams(request, scratch)?,
+        Prepared::Refused(refused) => (refusal::outcome(&refused), Texts::default()),
+    };
+    finish(run, scratch, outcome, texts)
+}
+
+/// The start of a run: reads the input, makes the scratch directory with the output directory inside it, and
+/// prepares the compilation the input asks for.
+fn begin(run: &Run, scratch: &Path) -> Result<Prepared, Fault> {
     let input: AnalyseInput = run.input()?;
     let options = run.read(input.options)?;
     environment::establish(&options);
 
     let scratch_fault = |error| Fault::Scratch(scratch.to_path_buf(), error);
     fs::create_dir(scratch).map_err(scratch_fault)?;
+    fs::create_dir(scratch.join(outputs::DIRECTORY)).map_err(scratch_fault)?;
+    input::prepare(run, &input, &options, scratch)
+}
+
+/// The end of a run: gathers the files the compiler left, removes the scratch directory, and writes the result.
+fn finish(run: &Run, scratch: &Path, outcome: Outcome, texts: Texts) -> Result<(), Fault> {
+    let scratch_fault = |error| Fault::Scratch(scratch.to_path_buf(), error);
     let output_directory = scratch.join(outputs::DIRECTORY);
-    fs::create_dir(&output_directory).map_err(scratch_fault)?;
-    let (outcome, texts) = match input::prepare(run, &input, &options, scratch)? {
-        Prepared::Request(request) => compile_holding_streams(request, scratch)?,
-        Prepared::Refused(refused) => (refusal::outcome(&refused), Texts::default()),
-    };
     let written = outputs::gather(&output_directory, outcome.metadata_file.as_deref()).map_err(scratch_fault)?;
     fs::remove_dir_all(scratch).map_err(scratch_fault)?;
 

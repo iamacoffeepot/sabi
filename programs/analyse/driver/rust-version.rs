@@ -12,6 +12,7 @@
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(rp_rust_before_1_100)");
+    println!("cargo::rustc-check-cfg=cfg(rp_fills)");
     println!("cargo::rerun-if-env-changed=CFG_RELEASE");
 
     let release = std::env::var("CFG_RELEASE").expect("CFG_RELEASE names the compiler's release (factory/bin/build-environment.sh)");
