@@ -5,8 +5,7 @@
 //! passes an object file writer.
 //!
 //! A unit is lowered the same way whoever asks for it: the backend, which lowers every unit of the crate one
-//! after another ([`allocator_unit`], [`codegen_unit`]), or a task, which lowers the one unit it names
-//! ([`names`], [`named`]).
+//! after another ([`all`]), or a task, which lowers the one unit it names ([`names`], [`named`]).
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::Function;
@@ -40,8 +39,26 @@ fn allocator_unit_name(tcx: TyCtxt<'_>) -> Option<String> {
     Some(name.to_string())
 }
 
+/// Every unit of the crate, lowered one after another, ascending by name: the allocator shim first, when the
+/// crate has one, then each codegen unit in the compiler's order.
+pub fn all(tcx: TyCtxt<'_>) -> Vec<UnitIr> {
+    let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
+    let facts = CrateFacts::of(tcx);
+    let mut units = Vec::new();
+
+    // Codegen an allocator shim, if necessary.
+    units.extend(allocator_unit(tcx, &facts));
+
+    for cgu in codegen_units {
+        units.push(codegen_unit(tcx, cgu, &facts));
+    }
+
+    units.sort_by(|left, right| left.name.cmp(&right.name));
+    units
+}
+
 /// The allocator shim as a unit, when the crate has one.
-pub fn allocator_unit(tcx: TyCtxt<'_>, facts: &CrateFacts) -> Option<UnitIr> {
+fn allocator_unit(tcx: TyCtxt<'_>, facts: &CrateFacts) -> Option<UnitIr> {
     let kind = allocator_kind_for_codegen(tcx)?;
     let name = allocator_unit_name(tcx)?;
     let module = tcx
@@ -51,7 +68,7 @@ pub fn allocator_unit(tcx: TyCtxt<'_>, facts: &CrateFacts) -> Option<UnitIr> {
 }
 
 /// One codegen unit of the crate as a unit.
-pub fn codegen_unit<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, facts: &CrateFacts) -> UnitIr {
+fn codegen_unit<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, facts: &CrateFacts) -> UnitIr {
     let dep_node = cgu.codegen_dep_node(tcx);
     let (module, _) = tcx.dep_graph.with_task(dep_node, tcx, || lower_unit(tcx, cgu.name()), None);
     // A post-monomorphization error makes the unit's IR meaningless.

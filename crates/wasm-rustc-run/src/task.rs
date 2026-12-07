@@ -11,19 +11,20 @@
 //! The record is a line of the run log (`"event":"task"`): the key, the answer's digest, and the dependencies.
 //!
 //! Tasks are run today only where the runner's environment asks (`WASM_RUSTC_PAUSE_TASK`, with
-//! `WASM_RUSTC_PAUSES`). `bodies` gives every paused program of a run in parts that task, twice. `units` gives the
-//! program paused after analysis the task that splits the crate into units, keeps the program that answered, and
-//! gives that one a task for each unit, which lowers it ([`units`]).
+//! `WASM_RUSTC_PAUSES`). `bodies` gives every paused program of a run in parts that task, twice. `units` lowers
+//! the units a program paused with code generation started says it owes, each unit a task, and hands them to the
+//! run, which lists them and lowers none ([`owed_units`], [`units`]).
 //!
 //! The answers of one task at one pause must be the same artifact, and the same as the one remembered under the
-//! key; and the units lowered by tasks must be the units of the run's own result. A difference is the fault
-//! `Impure`. A task that faults has no answer, which is recorded (`"event":"task-fault"`) and does not fail the
-//! run it was forked from.
+//! key: a difference is the fault `Impure`. A task that faults has no answer, which is recorded
+//! (`"event":"task-fault"`) and does not fail the run it was forked from: a run that is not handed every unit
+//! lowers its units itself. Whether a run that took its units from tasks gave the result a whole run gives is the
+//! check every run in parts has.
 
 use crate::engine::{Limits, PROGRAM_STACK_BYTES, Stop, TaskRun};
 use crate::log::RunLog;
 use crate::parts::Tasks;
-use crate::snapshot::{Paused, Stepped};
+use crate::snapshot::Paused;
 use crate::view::View;
 use crate::wasi::{Files, Wasi};
 use crate::{Fault, FaultReason, Request, check};
@@ -34,15 +35,15 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use wasm_rustc_contracts::{
-    AnalyseOutcome, AnalyseResult, Bodies, BodiesTask, Kind, LowerUnitTask, Ref, Tag, UnitIr, Units, UnitsTask, frame,
-    tag_of, unframe,
+    Bodies, BodiesTask, Kind, LowerUnitTask, LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
 };
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
 use wasmtime::{Engine, Module};
 
-/// The number the analyse program gives its pause after analysis, where a crate can be split into units.
-const AFTER_ANALYSIS: i32 = 2;
+/// The number the analyse program gives its pause with code generation started, where the crate is split into
+/// units and none is lowered.
+const CODE_STARTED: i32 = 3;
 
 /// The runner's own environment variable naming the task every paused program of a run in parts is given.
 const TASK_VARIABLE: &str = "WASM_RUSTC_PAUSE_TASK";
@@ -87,7 +88,7 @@ pub fn asked() -> Result<Tasks, Fault> {
     };
     match named.as_str() {
         "bodies" => Ok(Tasks::Each(framed(&BodiesTask)?)),
-        "units" => Ok(Tasks::UnitsAt(AFTER_ANALYSIS)),
+        "units" => Ok(Tasks::UnitsAt(CODE_STARTED)),
         _ => Err(Fault::runner(format!("{TASK_VARIABLE}={named} names no task"))),
     }
 }
@@ -100,53 +101,74 @@ fn framed<K: Kind>(task: &K) -> Result<Arc<[u8]>, Fault> {
 /// The kind the answer of `task` must be: none for a task these contracts do not have.
 fn answer_kind(task: &[u8]) -> Option<Tag> {
     let kind = tag_of(task).ok()?;
-    let answers = [(BodiesTask::TAG, Bodies::TAG), (UnitsTask::TAG, Units::TAG), (LowerUnitTask::TAG, UnitIr::TAG)];
+    let answers = [(BodiesTask::TAG, Bodies::TAG), (LowerUnitTask::TAG, UnitIr::TAG)];
     answers.into_iter().find(|(task, _)| *task == kind).map(|(_, answer)| answer)
 }
 
 /// A task as it ended: its artifact's framed bytes, how its instance stopped, and its world.
 pub type Ran = (Arc<[u8]>, Stop, Wasi);
 
-/// Lowers the units of the crate `kept` has paused after analysis, each as a task of its own. One task splits the
-/// crate into units and names them; the program that answered it holds the split, so it is kept in its turn and
-/// given one task for each unit named, which lowers that unit. Each task's instance gets a standard error from
-/// `error`. Every task as it ended, the splitting task first.
+/// The units a wave of tasks lowered, for the run that owes them.
+pub enum Lowered {
+    /// Every unit the program named, as the framed bytes of a `LoweredUnits`: the run is handed them.
+    Every(Arc<[u8]>),
+    /// Not every unit, or none was named: the run is handed nothing, and lowers what it owes itself.
+    NotEvery,
+}
+
+/// The fewest units worth lowering by tasks: one unit gains nothing from an instance of its own, and costs
+/// keeping the program.
+pub const FEWEST_UNITS_FOR_TASKS: usize = 2;
+
+/// The name of every unit the program of `world` says it owes, having paused with code generation started
+/// (`/out/units`): none when it left no such list.
+pub fn owed_units(world: &mut Wasi) -> Vec<String> {
+    written(world, "out/units").and_then(|owed| unframe::<Units>(&owed).ok()).map_or_else(Vec::new, |owed| owed.names)
+}
+
+/// Lowers the units named `names` of the crate `kept` has paused with code generation started, each as a task of
+/// its own, several at once. Each task's instance gets a standard error from `error`. Every task as it ended, in
+/// the order of `names`, and the lowered units for the run when every one was lowered.
 ///
 /// # Errors
 ///
-/// The runner's own [`Fault`] when a program could not be kept or given to an instance.
+/// The runner's own [`Fault`] when the kept program could not be given to an instance.
 pub fn units(
     engine: &Engine,
     module: &Module,
     kept: &Paused,
+    names: Vec<String>,
     limits: Limits,
     error: impl Fn() -> Box<dyn Write + Send>,
-) -> Result<Vec<Ran>, Fault> {
-    let split = framed(&UnitsTask)?;
-    let (mut world, split_program) = match kept.step(engine, module, &split, limits, error())? {
-        Stepped::Answered(world, program) => (world, program),
-        Stepped::Stopped(stop, world) => return Ok(vec![(split, stop, world)]),
-    };
-
-    // An answer that is no `Units` names nothing here, and is refused when the run's tasks are settled.
-    let names = written(&mut world, "out/result")
-        .and_then(|answer| unframe::<Units>(&answer).ok())
-        .map_or_else(Vec::new, |units| units.names);
-
+) -> Result<(Vec<Ran>, Lowered), Fault> {
     let mut jobs = Vec::new();
     for name in names {
         jobs.push((framed(&LowerUnitTask { name })?, error()));
     }
-    let mut ran = vec![(split, Stop::Exited, world)];
-    ran.extend(each_on_threads(engine, module, &split_program, limits, jobs)?);
-    Ok(ran)
+    let mut lowered = each_on_threads(engine, module, kept, limits, jobs)?;
+
+    // A unit's reference is the digest of the artifact its task wrote. A task that wrote none leaves the run to
+    // lower its units itself.
+    let references: Vec<Ref<UnitIr>> = lowered
+        .iter_mut()
+        .filter(|(_, stop, _)| matches!(stop, Stop::Exited))
+        .filter_map(|(_, _, world)| written(world, "out/result"))
+        .map(|unit| Ref::new(Digest::of(&unit)))
+        .collect();
+    let every_unit = !lowered.is_empty() && references.len() == lowered.len();
+    let handed = if every_unit {
+        Lowered::Every(framed(&LoweredUnits { units: references })?)
+    } else {
+        Lowered::NotEvery
+    };
+    Ok((lowered, handed))
 }
 
 /// The runner's own environment variable giving the most threads tasks are run on at once.
 const THREADS_VARIABLE: &str = "WASM_RUSTC_TASK_THREADS";
 
 /// The most threads tasks are run on at once when the environment does not say.
-const DEFAULT_THREADS: usize = 8;
+const DEFAULT_THREADS: usize = 16;
 
 /// How many threads `tasks` tasks are run on: as many as the environment allows and the host has, and no more
 /// than there are tasks.
@@ -218,27 +240,24 @@ fn written(world: &mut Wasi, path: &str) -> Option<Vec<u8>> {
     files.written(node).ok().map(|bytes| bytes.clone())
 }
 
-/// Checks and records what the tasks of one run left, whose own result is `result` and which waited
-/// `tasks_millis` for them. The answers of one task at
-/// one pause must be one artifact, and the one remembered under the task's key if one is; and when tasks lowered
-/// the crate's units, those must be the units of `result`.
+/// Checks and records what the tasks of one run left, which waited `tasks_millis` for them. The answers of one
+/// task at one pause must be one artifact, and the one remembered under the task's key if one is. Every answer,
+/// which the run's own result may refer to.
 ///
 /// # Errors
 ///
-/// The fault `Impure` when two runs of a task from one kept program differ, an answer differs from the one
-/// remembered, or the units lowered by tasks are not the run's; the runner's own [`Fault`] when the log or the
-/// result cannot be read or written.
+/// The fault `Impure` when two runs of a task from one kept program differ, or an answer differs from the one
+/// remembered; the runner's own [`Fault`] when the log cannot be read or written.
 pub fn settle(
     store: &Store,
     request: &Request,
     view: &View,
     closure: &BTreeSet<Digest>,
-    result: Digest,
     runs: Vec<TaskRun>,
     tasks_millis: u64,
-) -> Result<(), Fault> {
+) -> Result<BTreeSet<Digest>, Fault> {
     if runs.is_empty() {
-        return Ok(());
+        return Ok(BTreeSet::new());
     }
     let log = RunLog::of(store);
     let dependencies = dependencies_of(request);
@@ -254,9 +273,13 @@ pub fn settle(
         answered.push(Answered { pause, task: Digest::of(&task), lowers, answer });
     }
 
+    let key_of = |answered: &Answered| key(request.program, answered.pause, answered.task, &dependencies);
+    let keys: BTreeSet<Digest> = answered.iter().map(key_of).collect();
+    let remembered = log.remembered_tasks(&keys).map_err(Fault::runner)?;
+
     for same_task in answered.chunk_by(|first, second| (first.pause, first.task) == (second.pause, second.task)) {
         let Answered { pause, task, answer: first, .. } = &same_task[0];
-        let key = key(request.program, *pause, *task, &dependencies);
+        let key = key_of(&same_task[0]);
         if let Some(other) = same_task.iter().find(|other| !same_answer(first, &other.answer)) {
             let detail = format!("the task at pause {pause} gave {} and then {}", said(first), said(&other.answer));
             return Err(Fault::new(FaultReason::Impure, detail));
@@ -264,8 +287,7 @@ pub fn settle(
 
         match first {
             Ok(answer) => {
-                let remembered = log.remembered_task(key).map_err(Fault::runner)?;
-                if let Some(remembered) = remembered.filter(|remembered| remembered != answer) {
+                if let Some(remembered) = remembered.get(&key).filter(|remembered| *remembered != answer) {
                     let detail =
                         format!("the task at pause {pause} gave {answer} and the answer remembered is {remembered}");
                     return Err(Fault::new(FaultReason::Impure, detail));
@@ -276,12 +298,13 @@ pub fn settle(
         }
     }
 
-    let lowered: Vec<&Answered> = answered.iter().filter(|answered| answered.lowers).collect();
-    let compared = same_units_as_the_run(store, result, &lowered)?;
-    if let Compared::Same(units) = compared {
-        log.units_by_tasks(request, units, tasks_millis).map_err(Fault::runner)?;
+    // The units of a run are lowered by tasks when every lowering task answered.
+    let lowering: Vec<&Answered> = answered.iter().filter(|answered| answered.lowers).collect();
+    let every_unit = !lowering.is_empty() && lowering.iter().all(|task| task.answer.is_ok());
+    if every_unit {
+        log.units_by_tasks(request, lowering.len(), tasks_millis).map_err(Fault::runner)?;
     }
-    Ok(())
+    Ok(answered.iter().filter_map(|task| task.answer.as_ref().ok()).copied().collect())
 }
 
 /// One task of a run as it was answered.
@@ -292,46 +315,6 @@ struct Answered {
     /// Whether the task lowers a unit.
     lowers: bool,
     answer: Result<Digest, Fault>,
-}
-
-/// What came of comparing the units lowered by tasks with the run's own.
-enum Compared {
-    /// Nothing to compare: no task lowered a unit, or the run gave none.
-    Nothing,
-    /// The tasks' units are the run's: this many.
-    Same(usize),
-}
-
-/// Compares the units `lowered` by tasks with the units of the run's own result: they must be the same artifacts,
-/// no more and no fewer. A run that gave no units is not compared: the compiler did not lower the crate (an error,
-/// an option that stops before code), whatever a task forked before that point made of it. A run whose tasks
-/// lowered nothing is not compared either: its tasks were of another kind, or found a crate that is not lowered.
-fn same_units_as_the_run(store: &Store, result: Digest, lowered: &[&Answered]) -> Result<Compared, Fault> {
-    if lowered.is_empty() {
-        return Ok(Compared::Nothing);
-    }
-    let result: AnalyseResult = unframe(&store.get(result).map_err(Fault::runner)?).map_err(Fault::runner)?;
-    let AnalyseOutcome::Compiled { units, .. } = result.outcome else {
-        return Ok(Compared::Nothing);
-    };
-    if units.is_empty() {
-        return Ok(Compared::Nothing);
-    }
-
-    let of_the_run: BTreeSet<Digest> = units.iter().map(Ref::digest).collect();
-    let by_tasks: BTreeSet<Digest> = lowered.iter().filter_map(|task| task.answer.as_ref().ok()).copied().collect();
-    let every_task_answered = lowered.iter().all(|task| task.answer.is_ok());
-    let same = every_task_answered && of_the_run == by_tasks;
-    if same {
-        return Ok(Compared::Same(of_the_run.len()));
-    }
-    let detail = format!(
-        "the run gave {} units and its tasks lowered {} of {}, which are not the same artifacts",
-        of_the_run.len(),
-        by_tasks.len(),
-        lowered.len()
-    );
-    Err(Fault::new(FaultReason::Impure, detail))
 }
 
 /// Whether two runs of a task ended alike: in the same answer, or both in a fault of the same reason.

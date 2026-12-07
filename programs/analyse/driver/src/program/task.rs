@@ -15,10 +15,11 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::DefId;
 use wasm_rustc_analyse_lower::facts::CrateFacts;
 use wasm_rustc_analyse_lower::units;
-use wasm_rustc_contracts::{Bodies, BodiesTask, ItemName, Kind, LowerUnitTask, Units, UnitsTask, tag_of, unframe};
+use wasm_rustc_contracts::{Bodies, BodiesTask, ItemName, Kind, LowerUnitTask, tag_of, unframe};
 use wasm_rustc_program::{ProgramError, Run};
 
-use super::Fault;
+use super::{Fault, paused};
+use crate::pause;
 
 /// Does the task the run was given on the compilation this program has paused, and writes its answer.
 ///
@@ -40,18 +41,19 @@ pub fn task(run: &Run) -> Result<(), Fault> {
         run.finish(&Bodies { bodies })?;
         return Ok(());
     }
-    if kind == UnitsTask::TAG {
-        let UnitsTask = unframe(&framed).map_err(undecoded)?;
-        let names = looking(unit_names)?;
-        run.finish(&Units { names })?;
-        return Ok(());
-    }
     if kind == LowerUnitTask::TAG {
         let LowerUnitTask { name } = unframe(&framed).map_err(undecoded)?;
+        let diagnostics_before = diagnostics_bytes();
         let lowered = looking(|tcx| units::named(tcx, &name, &CrateFacts::of(tcx)))?;
         let Some(unit) = lowered else {
             return Err(Fault::NotCarried(format!("the crate has no unit named {name}")));
         };
+        // A diagnostic emitted here would be lost with this instance, so a unit whose lowering says anything is
+        // not answered: the compilation lowers the crate's units itself, and says it there.
+        let said_something = diagnostics_bytes() != diagnostics_before;
+        if said_something {
+            return Err(Fault::NotCarried(format!("lowering the unit {name} emitted a diagnostic")));
+        }
         run.finish(&unit)?;
         return Ok(());
     }
@@ -72,19 +74,9 @@ fn bodies(tcx: TyCtxt<'_>) -> Vec<ItemName> {
     names
 }
 
-/// The name of every unit the crate is lowered as: none for a crate the compiler would not lower. The split is
-/// the compiler's own, made here before the compilation reaches it, and the program keeps it.
-///
-/// Whether the crate is lowered at all is upstream's to say when the compilation goes on (`start_codegen`); the
-/// same conditions are asked here only so that a crate that will not be lowered is not split for nothing.
-fn unit_names(tcx: TyCtxt<'_>) -> Vec<String> {
-    let failed = tcx.dcx().has_errors_or_delayed_bugs().is_some();
-    let code_wanted = tcx.sess.opts.output_types.should_codegen() && !tcx.sess.opts.unstable_opts.no_codegen;
-    let lowered = code_wanted && !failed;
-    if !lowered {
-        return Vec::new();
-    }
-    units::names(tcx)
+/// How many bytes of diagnostics the paused compilation has emitted so far.
+fn diagnostics_bytes() -> usize {
+    paused::paused(pause::Paused::diagnostics_bytes).unwrap_or_default()
 }
 
 /// The name an item keeps across compilations.

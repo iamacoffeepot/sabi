@@ -9,8 +9,6 @@
 //!
 //! What was kept can be given more than once. [`Paused::replace`] gives it to the instance the run goes on in, and
 //! [`Paused::task`] to an instance that does one task and stops, which the run never hears of again.
-//! [`Paused::step`] is for a task that prepares what later tasks need: the program that answered it is kept in
-//! its turn, and the later tasks are given that one.
 //!
 //! Where the platform has it, the kept memory is an image the kernel holds, mapped copy-on-write into every
 //! instance it is given to ([`super::image`]); elsewhere the pages that differ from a fresh instance's are held
@@ -93,15 +91,6 @@ impl KeptState {
     }
 }
 
-/// How a task ended whose program is kept when it answers ([`Paused::step`]).
-#[allow(clippy::large_enum_variant, reason = "one per step, matched at once")]
-pub enum Stepped {
-    /// The task answered: its world as it left it, and the program as it left it.
-    Answered(Wasi, Paused),
-    /// The task's instance stopped without an answer: how, and its world.
-    Stopped(Stop, Wasi),
-}
-
 impl Paused {
     /// Keeps the program of `instance`, which has returned to the runner with nothing on its stack.
     ///
@@ -180,31 +169,6 @@ impl Paused {
         Ok((stop, wasi))
     }
 
-    /// Runs one task as [`Paused::task`] does and, when the task answers, keeps the program as the task left it:
-    /// what the task made the program work out is then there for every task given the kept program.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Paused::task`] and [`Paused::keep`].
-    pub fn step(
-        &self,
-        engine: &Engine,
-        module: &Module,
-        task: &Arc<[u8]>,
-        limits: Limits,
-        error: Box<dyn Write + Send>,
-    ) -> Result<Stepped, Fault> {
-        let (called, mut store, instance) = self.tasked(engine, module, task, limits, error)?;
-        if called.is_ok() {
-            let kept = Self::keep(engine, module, &mut store, &instance, limits)?;
-            return Ok(Stepped::Answered(store.into_data().wasi, kept));
-        }
-
-        let State { mut wasi, .. } = store.into_data();
-        let stop = engine::stopped(called, &mut wasi);
-        Ok(Stepped::Stopped(stop, wasi))
-    }
-
     /// A fresh instance given what was kept, with `task` at `/in/task`, after its entry [`TASK`] was called: how
     /// the call ended, and the store and the instance.
     fn tasked(
@@ -218,14 +182,25 @@ impl Paused {
         let quiet = Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), error);
         let (mut store, instance) = self.give(engine, module, quiet, limits)?;
 
-        let files = store.data_mut().wasi.files_mut();
-        let input_directory =
-            files.find(Files::ROOT, "in").map_err(|_| Fault::runner("a paused program's world has no /in"))?;
-        files.place_artifact(input_directory, "task", Box::new(Arc::clone(task)));
+        place_beside_input(&mut store.data_mut().wasi, "task", task)?;
 
         let called = call_for_status(&mut store, &instance, TASK);
         Ok((called, store, instance))
     }
+}
+
+/// Places `artifact`, an artifact's framed bytes, in `world` as `/in/<name>`, beside the program's input: how a
+/// runner hands a paused program something more to read.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when the world has no `/in`.
+pub fn place_beside_input(world: &mut Wasi, name: &str, artifact: &Arc<[u8]>) -> Result<(), Fault> {
+    let files = world.files_mut();
+    let input_directory =
+        files.find(Files::ROOT, "in").map_err(|_| Fault::runner("a paused program's world has no /in"))?;
+    files.place_artifact(input_directory, name, Box::new(Arc::clone(artifact)));
+    Ok(())
 }
 
 fn world_fault(errno: wasm_rustc_wasi::Errno) -> Fault {

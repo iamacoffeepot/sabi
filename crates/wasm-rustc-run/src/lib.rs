@@ -24,6 +24,7 @@ pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_comma
 use engine::{Finished, Limits, Stop};
 use parts::Entry;
 use snapshot::Second;
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::io;
@@ -371,8 +372,11 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
         return Err(fault.of_a_program_at(memory_bytes).into());
     }
 
-    let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
-    task::settle(store, request, &view, &closure, result, tasks, tasks_millis)?;
+    // What the run's tasks answered is in the store before the run's own result is checked: the result of a run
+    // that took its units from tasks refers to their answers.
+    let answers = task::settle(store, request, &view, &closure, tasks, tasks_millis)?;
+    let known: BTreeSet<Digest> = closure.union(&answers).copied().collect();
+    let result = check::accept(store, view.left(wasi.into_files()), &known, request.result_kind)?;
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 

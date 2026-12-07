@@ -4,7 +4,7 @@ use std::any::Any;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use wasm_rustc_contracts::{LinkerLint, NamedNativeLibrary, UnitIr};
+use wasm_rustc_contracts::{LinkerLint, NamedNativeLibrary, Ref, UnitIr};
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
@@ -39,6 +39,12 @@ pub struct Collected {
     pub metadata: Option<Vec<u8>>,
     /// The lowered units, ascending by name.
     pub units: Vec<UnitIr>,
+    /// Who lowers the units.
+    pub lowering: Lowering,
+    /// The crate's units as tasks lowered them, by reference and ascending by name: what the units are when the
+    /// backend left the lowering to others and whoever went on with the compilation was given them. Empty
+    /// otherwise, and `units` then holds them.
+    pub units_by_tasks: Vec<Ref<UnitIr>>,
     pub link: LinkDirectives,
     /// The crate types rustc resolved for the crate, in its order and its words (`rlib`, `bin`, `proc-macro`).
     pub crate_types: Vec<String>,
@@ -49,6 +55,19 @@ pub struct Collected {
     pub linked: bool,
     /// Where rustc writes the crate's metadata under `--emit metadata`, set when analysis passed.
     pub metadata_file: Option<PathBuf>,
+}
+
+/// Who lowers the crate's units.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lowering {
+    /// The backend, when upstream asks it for the crate's code.
+    #[default]
+    Backend,
+    /// Whoever goes on with the compilation once it has paused with code generation started. The backend has not
+    /// been asked for the crate's code yet, and may never be.
+    Left,
+    /// As `Left`, and the backend was asked for the crate's code and handed back no unit: the units are owed.
+    Owed,
 }
 
 /// Shared between the driver and the backend it creates. The backend fills it during `link`.
@@ -74,6 +93,30 @@ impl Sink {
 
     pub fn push_unit(&self, unit: UnitIr) {
         self.collected.lock().unwrap().units.push(unit);
+    }
+
+    /// Leaves the lowering of the crate's units to whoever goes on with the compilation once it has paused with
+    /// code generation started.
+    pub fn leave_units_to_others(&self) {
+        self.collected.lock().unwrap().lowering = Lowering::Left;
+    }
+
+    /// Whether the backend was asked for the crate's code and left its units to others: they are owed.
+    #[must_use]
+    pub fn units_owed(&self) -> bool {
+        self.collected.lock().unwrap().lowering == Lowering::Owed
+    }
+
+    /// Takes the crate's units as tasks lowered them, ascending by name, in place of lowering them.
+    pub fn set_units_by_tasks(&self, units: Vec<Ref<UnitIr>>) {
+        self.collected.lock().unwrap().units_by_tasks = units;
+    }
+
+    /// Whether the units are owed and nobody handed them over: whoever goes on with the compilation lowers them.
+    #[must_use]
+    pub fn lowers_owed_units(&self) -> bool {
+        let collected = self.collected.lock().unwrap();
+        collected.lowering == Lowering::Owed && collected.units_by_tasks.is_empty()
     }
 
     /// Records what the session and the crate say about linking, and that the backend's `link`, or the join of
@@ -104,6 +147,7 @@ impl Sink {
         let mut collected = self.collected.lock().unwrap();
         if !code_asked {
             collected.units.clear();
+            collected.units_by_tasks.clear();
         }
         collected.link.exported_symbols = exported_symbols;
         collected.link.link_args = link_args;
@@ -166,6 +210,15 @@ impl wasm_rustc_analyse_lower::Deliver for Sink {
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
         self.libraries.loader()
+    }
+
+    fn units_left_to_others(&self) -> bool {
+        let mut collected = self.collected.lock().unwrap();
+        let left = collected.lowering != Lowering::Backend;
+        if left {
+            collected.lowering = Lowering::Owed;
+        }
+        left
     }
 }
 

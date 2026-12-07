@@ -79,7 +79,8 @@ const TO_THE_END: u32 = 0;
 #[cfg(rp_fills)]
 static UNTIL: AtomicU32 = AtomicU32::new(TO_THE_END);
 
-/// The pause a number names to the two entries below: 1 is after expansion and 2 after analysis.
+/// The pause a number names to the two entries below: 1 is after expansion, 2 after analysis, and 3 once code
+/// generation is started, where the crate is split into units and none is lowered.
 #[cfg(rp_fills)]
 fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
     use wasm_rustc_analyse_driver::pause::Pause;
@@ -87,6 +88,7 @@ fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
     match number {
         1 => Some(Pause::AfterExpansion),
         2 => Some(Pause::AfterAnalysis),
+        3 => Some(Pause::CodeStarted),
         _ => None,
     }
 }

@@ -4,6 +4,7 @@
 use crate::parts::{Entry, Instances, Parts};
 use crate::task::Dependency;
 use crate::{Fault, Ran, Request, Start};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -59,21 +60,30 @@ impl RunLog {
         Ok(transitions.filter_map(|line| field(line, "result")).filter_map(Digest::from_hex).next_back())
     }
 
-    /// The answer recorded under `key` by the latest `task` event: none when no task has been answered under it.
+    /// The answer recorded under each of `keys` by its latest `task` event, read in one pass over the log: a key
+    /// no task has been answered under is not among them.
     ///
     /// # Errors
     ///
     /// When the log cannot be read.
-    pub(crate) fn remembered_task(&self, key: Digest) -> io::Result<Option<Digest>> {
+    pub(crate) fn remembered_tasks(&self, keys: &BTreeSet<Digest>) -> io::Result<BTreeMap<Digest, Digest>> {
         let text = match fs::read_to_string(self.path()) {
             Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error),
         };
 
-        let key = key.to_string();
-        let answers = text.lines().filter(|line| records_task(line, &key));
-        Ok(answers.filter_map(|line| field(line, "answer")).filter_map(Digest::from_hex).next_back())
+        let mut remembered = BTreeMap::new();
+        for line in text.lines().filter(|line| records_a_task(line)) {
+            let key = field(line, "key").and_then(Digest::from_hex);
+            let answer = field(line, "answer").and_then(Digest::from_hex);
+            if let (Some(key), Some(answer)) = (key, answer)
+                && keys.contains(&key)
+            {
+                remembered.insert(key, answer);
+            }
+        }
+        Ok(remembered)
     }
 
     fn append(&self, line: &str) -> io::Result<()> {
@@ -145,9 +155,8 @@ impl RunLog {
         ))
     }
 
-    /// The units of the run of `request` were lowered again by tasks, one unit a task, and the tasks' `units` are
-    /// the artifacts the run itself gave. The run waited `tasks_millis` for its tasks in all: keeping the program,
-    /// splitting the crate, and lowering the units.
+    /// The `units` of the run of `request` were lowered by tasks, one unit a task, and the run was handed them.
+    /// It waited `tasks_millis` for its tasks in all: keeping the program, and naming and lowering the units.
     pub(crate) fn units_by_tasks(&self, request: &Request, units: usize, tasks_millis: u64) -> io::Result<()> {
         let (program, input) = (request.program, request.input);
         self.append(&format!(
@@ -224,12 +233,10 @@ fn records_transition(line: &str, program: &str, input: &str) -> bool {
     one_event && whole && same_program && same_input
 }
 
-/// Whether `line` is one whole task line under this key: read as [`records_transition`] reads a transition.
-fn records_task(line: &str, key: &str) -> bool {
-    let one_event = line.matches(r#"{"event":""#).count() == 1;
+/// Whether `line` is one whole task line: read as [`records_transition`] reads a transition.
+fn records_a_task(line: &str) -> bool {
     let whole = line.starts_with(r#"{"event":"task","#) && line.ends_with('}');
-    let same_key = field(line, "key") == Some(key);
-    one_event && whole && same_key
+    whole && line.matches(r#"{"event":""#).count() == 1
 }
 
 /// The value of a string field the runner itself wrote into a log line. Digests and reasons hold nothing that needs
@@ -298,6 +305,7 @@ mod tests {
     use super::{RunLog, field, json_text, timestamp};
     use crate::task::Dependency;
     use crate::{Fault, FaultReason, Request};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::env;
     use std::fs;
     use std::path::PathBuf;
@@ -366,9 +374,8 @@ mod tests {
         log.task(&request, 1, task, key, answer, &dependencies).unwrap();
         log.task_fault(&request, 1, task, other_key, &Fault::new(FaultReason::Failed, "status 2")).unwrap();
 
-        assert_eq!(log.remembered_task(key).unwrap(), Some(answer));
-        assert_eq!(log.remembered_task(other_key).unwrap(), None);
-        assert_eq!(log.remembered_task(program).unwrap(), None);
+        let asked = BTreeSet::from([key, other_key, program]);
+        assert_eq!(log.remembered_tasks(&asked).unwrap(), BTreeMap::from([(key, answer)]));
         assert_eq!(log.remembered(program, input).unwrap(), None);
     }
 

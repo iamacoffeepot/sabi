@@ -18,6 +18,7 @@ pub fn outcome(refused: &Refused) -> Outcome {
         diagnostics: line.into_bytes(),
         metadata: None,
         units: Vec::new(),
+        units_by_tasks: Vec::new(),
         link: LinkDirectives::default(),
         crate_types: Vec::new(),
         linked_libraries: Vec::new(),

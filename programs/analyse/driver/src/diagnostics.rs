@@ -13,6 +13,12 @@ impl DiagnosticsBuffer {
     pub fn take(&self) -> Vec<u8> {
         std::mem::take(&mut self.bytes.lock().unwrap())
     }
+
+    /// How many bytes of diagnostics have been collected so far.
+    #[must_use]
+    pub fn bytes_so_far(&self) -> usize {
+        self.bytes.lock().unwrap().len()
+    }
 }
 
 impl io::Write for DiagnosticsBuffer {

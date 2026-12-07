@@ -9,8 +9,9 @@
 
 use super::{ascends, require};
 use crate::artifact::{Kind, plain_kind};
+use crate::kinds::unit::UnitIr;
 use crate::plain::{DecodeError, Reader, plain_struct};
-use crate::reference::ErasedRef;
+use crate::reference::{ErasedRef, Ref};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -79,21 +80,13 @@ impl Bodies {
 
 plain_kind!(Bodies, "wasm_rustc.analyse.bodies.v1", Bodies::check);
 
-bare_task!(
-    /// The task that splits the crate into the units it is lowered as, and names them. The answer is a `Units`.
-    ///
-    /// The program that has answered it holds the split, so a runner keeps that program and gives it, and not
-    /// the one it began from, to the tasks that lower the units.
-    UnitsTask,
-    "wasm_rustc.analyse.task.units.v1"
-);
-
 plain_struct! {
-    /// The answer to a `UnitsTask`.
+    /// The units a program owes: what the analyse program leaves at `/out/units` when its compilation pauses with
+    /// code generation started, the crate split into units and none lowered, and takes away again when it goes
+    /// on. A runner reads it to give each unit to a `LowerUnitTask`.
     pub struct Units {
         /// The name of every unit the crate is lowered as, the allocator shim's among them, ascending by bytes,
-        /// none twice: the `name` of each `UnitIr` the compilation gives. Empty for a crate that is not lowered:
-        /// one with errors, or one nobody asked code of.
+        /// none twice: the `name` of each `UnitIr` the compilation gives.
         pub names: Vec<String>,
     }
 }
@@ -117,3 +110,14 @@ plain_struct! {
 }
 
 plain_kind!(LowerUnitTask, "wasm_rustc.analyse.task.lower_unit.v1");
+
+plain_struct! {
+    /// The units of a crate as tasks lowered them: what a runner gives, at `/in/units`, to the program whose
+    /// compilation paused with code generation started, so that it lists them and lowers none.
+    pub struct LoweredUnits {
+        /// One for each name of the `Units` the program answered, in that order.
+        pub units: Vec<Ref<UnitIr>>,
+    }
+}
+
+plain_kind!(LoweredUnits, "wasm_rustc.analyse.lowered_units.v1");
