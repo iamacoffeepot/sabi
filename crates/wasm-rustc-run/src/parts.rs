@@ -8,17 +8,21 @@
 //!
 //! The runner's environment names the pauses of every run of such a program (`WASM_RUSTC_PAUSES`: numbers, in the
 //! order the program meets them, separated by commas). A program without the two entries runs whole, whatever the
-//! environment names. Nothing is done between the parts: the same instance is called again, so a run in parts
-//! that gives another result than the whole run shows a program that does not pause and go on cleanly. The
-//! runner checks that for itself ([`crate::run`]): a run in parts is never answered from the run log, and faults
-//! with `Impure` when the log holds another result for the same program and input.
+//! environment names. A run in parts that gives another result than the whole run shows a program that does not
+//! pause and go on cleanly. The runner checks that for itself ([`crate::run`]): a run in parts is never answered
+//! from the run log, and faults with `Impure` when the log holds another result for the same program and input.
+//!
+//! Between two parts the same instance is called again, unless the environment also asks for an instance to each
+//! part (`WASM_RUSTC_PAUSES_FRESH`, set to anything). Then the runner keeps the paused program whole, drops its
+//! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::moved`]): the same check
+//! then shows whether everything a paused program is was kept.
 
 use std::env;
 
-use wasmtime::{Instance, Module};
+use wasmtime::{Engine, Instance, Module};
 
-use crate::engine::{Ended, State};
-use crate::{Fault, wasi};
+use crate::engine::{Ended, Limits, State};
+use crate::{Fault, snapshot, wasi};
 
 /// The entry that starts a run and stops at a pause.
 pub const RUN_UNTIL: &str = "rp_analyse_run_until";
@@ -38,19 +42,43 @@ const PAUSED: i32 = 1;
 /// The runner's own environment variable naming the pauses of a run in parts.
 const PAUSES_VARIABLE: &str = "WASM_RUSTC_PAUSES";
 
+/// The runner's own environment variable asking, of a run in parts, for an instance to each part.
+const FRESH_VARIABLE: &str = "WASM_RUSTC_PAUSES_FRESH";
+
 /// How a program's run is driven.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     /// From its start to its end in one call.
     Whole,
-    /// In parts, stopping at each of these pauses in turn.
-    InParts(Vec<i32>),
+    /// In parts.
+    InParts(Parts),
+}
+
+/// A run in parts: the pauses it stops at in turn, and the instances its parts run in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parts {
+    pub pauses: Vec<i32>,
+    pub instances: Instances,
+}
+
+/// The instances the parts of a run are called in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instances {
+    /// One: the instance that paused is called again.
+    Same,
+    /// One to each part: the paused program is kept, and goes on in a fresh instance given what was kept.
+    Fresh,
 }
 
 impl Entry {
     /// Whether the run is taken in parts.
     pub const fn is_in_parts(&self) -> bool {
         matches!(self, Self::InParts(_))
+    }
+
+    /// Whether the run's program is kept and given to a fresh instance at a pause.
+    pub const fn moves(&self) -> bool {
+        matches!(self, Self::InParts(Parts { instances: Instances::Fresh, .. }))
     }
 }
 
@@ -76,44 +104,75 @@ pub fn entry_for(module: &Module) -> Result<Entry, Fault> {
         return Ok(Entry::Whole);
     }
 
+    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
+    let instances = match env::var_os(FRESH_VARIABLE) {
+        Some(_) => Instances::Fresh,
+        None => Instances::Same,
+    };
     let pauses: Result<Vec<i32>, _> = named.split(',').map(|number| number.trim().parse::<i32>()).collect();
     match pauses {
         Ok(pauses) if !pauses.is_empty() && pauses.iter().all(|pause| *pause != TO_THE_END) => {
-            Ok(Entry::InParts(pauses))
+            Ok(Entry::InParts(Parts { pauses, instances }))
         }
         _ => Err(Fault::runner(format!("{PAUSES_VARIABLE}={named} is not a list of pause numbers"))),
     }
 }
 
-/// Runs the program of `instance` in parts, stopping at each of `pauses` in turn and then going on to the end: as
-/// the engine runs `_start`. A pause the program does not stop at is one its run ended before, and the later ones
-/// are never asked for. A status other than "finished" at the end is the exit `_start` would make with it.
-pub fn call(store: &mut wasmtime::Store<State>, instance: &Instance, pauses: &[i32]) -> Result<(), Ended> {
-    let run_until = instance.get_typed_func::<i32, i32>(&mut *store, RUN_UNTIL).map_err(Ended::NeverRan)?;
-    let resume_until = instance.get_typed_func::<i32, i32>(&mut *store, RESUME_UNTIL).map_err(Ended::NeverRan)?;
-    let (first, later) = pauses
-        .split_first()
-        .ok_or_else(|| Ended::NeverRan(wasmtime::Error::msg("a run in parts names at least one pause")))?;
+/// How a run in parts ended, with the store and the instance its last part ran in.
+pub type Called = (Result<(), Ended>, wasmtime::Store<State>, Instance);
 
-    let mut status = run_until.call(&mut *store, *first).map_err(Ended::Stopped)?;
+/// Runs the program of `instance` in parts, stopping at each pause of `parts` in turn and then going on to the
+/// end: as the engine runs `_start`. A pause the program does not stop at is one its run ended before, and the
+/// later ones are never asked for. A status other than "finished" at the end is the exit `_start` would make with
+/// it.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when a paused program could not be kept or given to a fresh instance; the run has
+/// then no world left to look at.
+pub fn call(
+    engine: &Engine,
+    module: &Module,
+    limits: Limits,
+    mut store: wasmtime::Store<State>,
+    mut instance: Instance,
+    parts: &Parts,
+) -> Result<Called, Fault> {
+    let Some((first, later)) = parts.pauses.split_first() else {
+        return Err(Fault::runner("a run in parts names at least one pause"));
+    };
+
+    let mut called = entry(&mut store, &instance, RUN_UNTIL, *first);
     for next in later.iter().copied().chain([TO_THE_END]) {
-        if status != PAUSED {
+        let paused = matches!(called, Ok(PAUSED));
+        if !paused {
             break;
         }
-        status = resume_until.call(&mut *store, next).map_err(Ended::Stopped)?;
+        if parts.instances == Instances::Fresh {
+            (store, instance) = snapshot::moved(engine, module, store, &instance, limits)?;
+        }
+        called = entry(&mut store, &instance, RESUME_UNTIL, next);
     }
 
-    if status == FINISHED {
-        return Ok(());
-    }
-    Err(Ended::Stopped(wasmtime::Error::new(wasi::Exit(status.cast_unsigned()))))
+    let ended = match called {
+        Ok(FINISHED) => Ok(()),
+        Ok(status) => Err(Ended::Stopped(wasmtime::Error::new(wasi::Exit(status.cast_unsigned())))),
+        Err(ended) => Err(ended),
+    };
+    Ok((ended, store, instance))
+}
+
+/// Calls the entry `name` of `instance` with `pause`: the status it answers.
+fn entry(store: &mut wasmtime::Store<State>, instance: &Instance, name: &str, pause: i32) -> Result<i32, Ended> {
+    let entry = instance.get_typed_func::<i32, i32>(&mut *store, name).map_err(Ended::NeverRan)?;
+    entry.call(&mut *store, pause).map_err(Ended::Stopped)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
-    use super::{FINISHED, PAUSED, RESUME_UNTIL, RUN_UNTIL, call};
+    use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, call};
     use crate::engine::{self, Ended, Limits, State};
     use crate::wasi::Exit;
     use crate::wasm_bytes::{module, name, quiet_world, section, unsigned};
@@ -124,7 +183,9 @@ mod tests {
 
     /// A program of two entries that records each call in its memory, one byte a call from byte 0 on: the pause it
     /// was given, with [`RESUMED`] set for [`RESUME_UNTIL`]. Each call answers the value of the exported global
-    /// `answer` when it is given a pause, and 0 when it is told to go on to the end.
+    /// `answer` when it is given a pause, and 0 when it is told to go on to the end. Where the next call is
+    /// recorded is the exported global `count`, so everything the program is lies in its memory and its two
+    /// globals.
     fn recording_module() -> Vec<u8> {
         let types = vec![1, 0x60, 1, 0x7f, 1, 0x7f];
         let functions = vec![2, 0, 0];
@@ -132,9 +193,11 @@ mod tests {
         // The count of calls so far, and the answer.
         let globals = vec![2, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x01, 0x41, 0x01, 0x0b];
         let exports = [
-            vec![4],
+            vec![5],
             name("memory"),
             vec![2, 0],
+            name("count"),
+            vec![3, 0],
             name("answer"),
             vec![3, 1],
             name(RUN_UNTIL),
@@ -172,14 +235,16 @@ mod tests {
 
     /// Runs the recording program in parts with `answer` as its answer to a pause: how the run ended, and the
     /// calls it recorded.
-    fn calls(pauses: &[i32], answer: i32) -> (Result<(), Ended>, Vec<u8>) {
-        let engine = engine::engine(Limits { fuel: None, memory_limit_bytes: None }).unwrap();
+    fn calls(pauses: &[i32], instances: Instances, answer: i32) -> (Result<(), Ended>, Vec<u8>) {
+        let limits = Limits { fuel: None, memory_limit_bytes: None };
+        let engine = engine::engine(limits).unwrap();
         let module = Module::new(&engine, recording_module()).unwrap();
         let mut store = wasmtime::Store::new(&engine, State::new(quiet_world(), None));
         let instance = Instance::new(&mut store, &module, &[]).unwrap();
         instance.get_global(&mut store, "answer").unwrap().set(&mut store, Val::I32(answer)).unwrap();
 
-        let ended = call(&mut store, &instance, pauses);
+        let parts = Parts { pauses: pauses.to_vec(), instances };
+        let (ended, mut store, instance) = call(&engine, &module, limits, store, instance, &parts).unwrap();
         let memory = instance.get_memory(&mut store, "memory").unwrap();
         let recorded = memory.data(&store).iter().copied().take_while(|byte| *byte != 0).collect();
         (ended, recorded)
@@ -191,19 +256,29 @@ mod tests {
         // never written and the run looks like one that wrote none); a pause asked for out of turn or twice; a run
         // that ended early called again (the program has nothing paused, and faults); and a failing status taken
         // for the end of the run.
-        let (ended, recorded) = calls(&[1, 2], PAUSED);
+        let (ended, recorded) = calls(&[1, 2], Instances::Same, PAUSED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
 
-        let (ended, recorded) = calls(&[1, 2], FINISHED);
+        let (ended, recorded) = calls(&[1, 2], Instances::Same, FINISHED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1]);
 
-        let (ended, recorded) = calls(&[1, 2], 2);
+        let (ended, recorded) = calls(&[1, 2], Instances::Same, 2);
         let Err(Ended::Stopped(error)) = ended else {
             panic!("a failing status is the run's exit")
         };
         assert!(matches!(error.downcast_ref::<Exit>(), Some(Exit(2))));
         assert_eq!(recorded, [1]);
+    }
+
+    #[test]
+    fn a_run_whose_parts_each_have_an_instance_goes_on_where_the_one_before_stopped() {
+        // Catches a paused program given to its next instance without its memory (the calls recorded so far are
+        // gone, and the record starts at the part that went on) or without its globals (the count starts over and
+        // each later call is recorded over the first).
+        let (ended, recorded) = calls(&[1, 2], Instances::Fresh, PAUSED);
+        assert!(ended.is_ok());
+        assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
     }
 }

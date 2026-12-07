@@ -10,7 +10,7 @@ const REALTIME_START_NANOS: u64 = 1_767_225_600_000_000_000;
 pub const STEP_NANOS: u64 = 1_000;
 
 /// The one clock behind every clock id: it counts reads, not time.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Clock {
     elapsed_nanos: u64,
 }
@@ -34,7 +34,7 @@ impl Clock {
 
 /// The random bytes: the `SplitMix64` sequence from a fixed seed. The bytes differ from call to call, so code that
 /// retries on a collision ends, and they are the same in every run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Random {
     state: u64,
 }

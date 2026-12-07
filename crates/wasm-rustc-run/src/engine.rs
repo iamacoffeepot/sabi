@@ -266,6 +266,12 @@ impl State {
     pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
         Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false }
     }
+
+    /// Takes on what the instance this program ran in before had come to: a growth of its memory refused there is
+    /// one refused to the program.
+    pub const fn carry_on_from(&mut self, memory_refused: bool) {
+        self.memory_refused = self.memory_refused || memory_refused;
+    }
 }
 
 impl AsMut<Wasi> for State {
@@ -314,7 +320,7 @@ pub fn run(
     entry: Entry,
 ) -> Result<(Stop, Wasi, u64), Fault> {
     let guest = on_thread(engine, module, move |engine, module| instance(engine, module, wasi, limits, &entry))?;
-    guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))
+    guest.join().map_err(|_| Fault::runner("the runner panicked while the program ran"))?
 }
 
 /// A thread with the stack a program needs, running `body`.
@@ -332,15 +338,22 @@ pub fn on_thread<T: Send + 'static>(
     thread.map_err(|error| Fault::runner(format!("starting the program's thread: {error}")))
 }
 
-/// One instance of the program, from instantiation to its stop.
-fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry: &Entry) -> (Stop, Wasi, u64) {
+/// The program from instantiation to its stop: in one instance, or in one to each part of a run in parts that asks
+/// for them.
+fn instance(
+    engine: &Engine,
+    module: &Module,
+    wasi: Wasi,
+    limits: Limits,
+    entry: &Entry,
+) -> Result<(Stop, Wasi, u64), Fault> {
     let mut store = wasmtime::Store::new(engine, State::new(wasi, limits.memory_limit_bytes));
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
-    let started = start(engine, module, &mut store, limits, entry);
+    let (started, store) = start(engine, module, store, limits, entry)?;
     let State { mut wasi, memory_bytes, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
-    (stop, wasi, memory_bytes)
+    Ok((stop, wasi, memory_bytes))
 }
 
 /// How an entry's call ended, as the run's stop.
@@ -371,27 +384,51 @@ pub enum Ended {
     Stopped(wasmtime::Error),
 }
 
+/// Instantiates the module in `store` and runs it as `entry` says: how the run ended, and the store it ended in,
+/// which is `store` unless the run's parts each had an instance.
 fn start(
+    engine: &Engine,
+    module: &Module,
+    mut store: wasmtime::Store<State>,
+    limits: Limits,
+    entry: &Entry,
+) -> Result<(Result<(), Ended>, wasmtime::Store<State>), Fault> {
+    let instance = match instantiated(engine, module, &mut store, limits) {
+        Ok(instance) => instance,
+        Err(error) => return Ok((Err(Ended::NeverRan(error)), store)),
+    };
+    match entry {
+        Entry::Whole => {
+            let ended = whole(&mut store, &instance);
+            Ok((ended, store))
+        }
+        Entry::InParts(parts) => {
+            let (ended, store, _) = parts::call(engine, module, limits, store, instance, parts)?;
+            Ok((ended, store))
+        }
+    }
+}
+
+/// An instance of the module in `store`, with the run's fuel and preview 1.
+fn instantiated(
     engine: &Engine,
     module: &Module,
     store: &mut wasmtime::Store<State>,
     limits: Limits,
-    entry: &Entry,
-) -> Result<(), Ended> {
+) -> wasmtime::Result<wasmtime::Instance> {
     if let Some(fuel) = limits.fuel {
-        store.set_fuel(fuel).map_err(Ended::NeverRan)?;
+        store.set_fuel(fuel)?;
     }
 
     let mut linker = Linker::new(engine);
-    wasi::link(&mut linker).map_err(Ended::NeverRan)?;
-    let instance = linker.instantiate(&mut *store, module).map_err(Ended::NeverRan)?;
-    match entry {
-        Entry::Whole => {
-            let start = instance.get_typed_func::<(), ()>(&mut *store, "_start").map_err(Ended::NeverRan)?;
-            start.call(&mut *store, ()).map_err(Ended::Stopped)
-        }
-        Entry::InParts(pauses) => parts::call(store, &instance, pauses),
-    }
+    wasi::link(&mut linker)?;
+    linker.instantiate(&mut *store, module)
+}
+
+/// Runs the program from its start to its end.
+fn whole(store: &mut wasmtime::Store<State>, instance: &wasmtime::Instance) -> Result<(), Ended> {
+    let start = instance.get_typed_func::<(), ()>(&mut *store, "_start").map_err(Ended::NeverRan)?;
+    start.call(&mut *store, ()).map_err(Ended::Stopped)
 }
 
 /// The fault an engine error is: a bound the runner set, or `otherwise`.

@@ -51,5 +51,10 @@ The program exports `rp_analyse_run_until` and `rp_analyse_resume_until` beside 
 
 A result must not depend on where the compiler's allocations fall, since a compilation in parts allocates differently from a whole one. Upstream named the file it writes a long type to by the type's address (`patches/rust/0008-long-type-file-named-by-content.patch` names it by what the type prints as).
 
+### Moving a Paused Compilation
+A paused program is the state of its instance and its world, and the runner can keep both and give them to another instance. The state is what a library-set snapshot keeps: the pages of the memory that differ from a fresh instance's, the mutable globals, and the fuel burned. The world is what the program has made of the runner's side: the files it wrote, what each descriptor is open on and where it has reached, and how far the clock and the random bytes have run (`wasm_rustc_wasi::World`). The standard streams are the run's and stay with it.
+
+Setting `WASM_RUSTC_PAUSES_FRESH` beside `WASM_RUSTC_PAUSES` makes the runner do that at every pause: it keeps the paused program, drops the instance and its store, and goes on in a fresh instance given what was kept. The `Impure` check of a run in parts then shows whether that is everything a paused program is. The kept state is held in memory and copied in, because it is given once; a state given to many instances is kept in a file and mapped, as a library-set snapshot is.
+
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

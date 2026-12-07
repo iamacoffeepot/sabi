@@ -329,6 +329,9 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
     let entry = parts::entry_for(&module)?;
+    if entry.moves() {
+        snapshot::keeps_every_global(store, &module, request.program)?;
+    }
 
     let (output, error) = RunLog::of(store).output_files(request).map_err(Fault::runner)?;
     let session_error = error.try_clone().map_err(Fault::runner)?;
