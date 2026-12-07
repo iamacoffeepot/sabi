@@ -1,6 +1,8 @@
 //! The engine: Wasmtime, embedded. A program is compiled once per digest and set of settings into a cache beside
 //! the store, and run on a thread of its own with the stack a compiler needs.
 
+#[cfg(target_os = "linux")]
+use crate::memory_file::{FileMemories, Lends, Lent};
 use crate::parts::{self, Entry};
 use crate::wasi::{self, Exit, Wasi};
 use crate::{Fault, FaultReason};
@@ -112,6 +114,29 @@ pub enum Stop {
 /// The engine, with the settings that make a result independent of the host processor, fuel when a bound is given,
 /// and the WASM exceptions proposal that programs built to unwind are compiled against.
 pub fn engine(limits: Limits) -> Result<Engine, Fault> {
+    built(&config(limits))
+}
+
+/// The engine for a run whose paused program is kept: as [`engine`], with each instance's memory a file the kernel
+/// holds where the platform has one, so that keeping the program copies none of its memory
+/// ([`crate::memory_file`]). Code compiled for one engine is valid for the other.
+pub fn engine_for_kept(limits: Limits) -> Result<Engine, Fault> {
+    #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "only a platform with such a file sets it"))]
+    let mut config = config(limits);
+    // The engine keeps a module's data as an image of its own and lays it over a memory it made itself. It has no
+    // way to lay one over a memory made for it, and takes for granted that it is never asked to: the data is
+    // copied in instead.
+    #[cfg(target_os = "linux")]
+    config.with_host_memory(Arc::new(FileMemories)).memory_init_cow(false);
+    built(&config)
+}
+
+fn built(config: &Config) -> Result<Engine, Fault> {
+    Engine::new(config).map_err(|error| Fault::runner(format!("building the engine: {error:#}")))
+}
+
+/// The settings of every engine the runner builds.
+fn config(limits: Limits) -> Config {
     let mut config = Config::new();
     for switch in &SWITCHES {
         (switch.turn_on)(&mut config);
@@ -121,7 +146,7 @@ pub fn engine(limits: Limits) -> Result<Engine, Fault> {
 
     // The runner uses no async stacks, but the engine refuses a wasm stack larger than this setting all the same.
     config.async_stack_size(MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES);
-    Engine::new(&config).map_err(|error| Fault::runner(format!("building the engine: {error:#}")))
+    config
 }
 
 /// The engine's settings as lines for a proof to read (`wasm-rustc-run settings`): what is on, the sizes, and whether this
@@ -268,6 +293,13 @@ pub struct State {
     pub tasks: Vec<TaskRun>,
     /// How long the run waited at its pauses for its tasks, in all.
     pub tasks_millis: u64,
+    /// Whether a kept program, or an instance given one, has this program's memory file as its image. The program
+    /// is not called while one has.
+    #[cfg(target_os = "linux")]
+    pub lends: Lends,
+    /// The memory files of other programs that this program's memory is mapped from.
+    #[cfg(target_os = "linux")]
+    pub images: Vec<Lent>,
 }
 
 /// A task as it ended: a paused program was kept, and an instance given what was kept did the task and stopped.
@@ -283,8 +315,19 @@ pub struct TaskRun {
 }
 
 impl State {
-    pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
-        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false, tasks: Vec::new(), tasks_millis: 0 }
+    pub fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
+        Self {
+            wasi,
+            memory_limit_bytes,
+            memory_bytes: 0,
+            memory_refused: false,
+            tasks: Vec::new(),
+            tasks_millis: 0,
+            #[cfg(target_os = "linux")]
+            lends: Lends::default(),
+            #[cfg(target_os = "linux")]
+            images: Vec::new(),
+        }
     }
 
     /// Takes on what the instance this program ran in before had come to: a growth of its memory refused there is

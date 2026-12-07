@@ -8,6 +8,8 @@ mod check;
 mod engine;
 mod exec;
 mod log;
+#[cfg(target_os = "linux")]
+mod memory_file;
 mod parts;
 mod snapshot;
 mod task;
@@ -327,10 +329,15 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let closure = store.closure(request.input).map_err(|error| missing(FaultReason::InputMissing, &error))?;
 
     let limits = Limits { fuel: request.fuel, memory_limit_bytes: request.memory_limit_bytes };
-    let engine = engine::engine(limits)?;
+    let tasks = task::asked()?;
+    let engine = if parts::asked_to_keep(&tasks) {
+        engine::engine_for_kept(limits)?
+    } else {
+        engine::engine(limits)?
+    };
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
-    let entry = parts::entry_for(&module, task::asked()?)?;
+    let entry = parts::entry_for(&module, tasks)?;
     if entry.keeps() {
         snapshot::keeps_every_global(store, &module, request.program)?;
     }

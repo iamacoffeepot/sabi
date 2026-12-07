@@ -119,6 +119,15 @@ pub fn asked() -> bool {
     env::var_os(PAUSES_VARIABLE).is_some()
 }
 
+/// Whether the runner's environment asks for runs in parts whose paused program is kept: to go on in a fresh
+/// instance, or to be given `tasks`.
+pub fn asked_to_keep(tasks: &Tasks) -> bool {
+    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
+    let fresh = env::var_os(FRESH_VARIABLE).is_some();
+    let tasked = *tasks != Tasks::NoTask;
+    asked() && (fresh || tasked)
+}
+
 /// How a run of `module` is driven: in parts when the runner's environment names pauses and the module has the
 /// two entries, and whole otherwise. A run in parts gives its paused program `tasks` when the module has the
 /// entry for one.
@@ -187,6 +196,10 @@ pub fn call(
             break;
         }
         (store, instance) = between(engine, module, limits, store, instance, parts, at)?;
+        #[cfg(target_os = "linux")]
+        if store.data().lends.any() {
+            return Err(Fault::runner("a program was to go on while its memory was the image of another"));
+        }
         called = entry(&mut store, &instance, RESUME_UNTIL, next);
         at = next;
     }
@@ -202,7 +215,9 @@ pub fn call(
 /// What the runner does with the program paused at `at` before the run goes on: the store and the instance the
 /// run goes on in. The program is kept when it is given a task or goes on in a fresh instance. Each task is run
 /// from what was kept, in an instance of its own, and what it left is added to the run's; then the run goes on in
-/// the instance that paused, which no task touched, or in a fresh one given what was kept.
+/// the instance that paused, which no task touched, or in a fresh one given what was kept. What was kept, and
+/// every instance given it, is gone when this returns, unless the run goes on in one: a program kept without a
+/// copy of its memory is good only until the instance it was kept from is called ([`crate::memory_file`]).
 fn between(
     engine: &Engine,
     module: &Module,
@@ -272,6 +287,7 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
     use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
+    use crate::Fault;
     use crate::engine::{self, Ended, Limits, State, Stop, TaskRun};
     use crate::snapshot::TASK;
     use crate::wasi::{Exit, Files, Wasi};
@@ -346,6 +362,9 @@ mod tests {
         .concat();
         let task = [unsigned(task.len() as u64), task].concat();
         let code = [vec![3], run_until, resume_until, task].concat();
+        // One page of the memory starts as data, past the record: the engine keeps a module's data as an image of
+        // its own, which it must not lay over a memory made for kept programs.
+        let data = [vec![1, 0x00, 0x41, 0x80, 0x20, 0x0b], unsigned(4), vec![0xda; 4]].concat();
 
         module(&[
             section(1, &types),
@@ -354,19 +373,27 @@ mod tests {
             section(6, &globals),
             section(7, &exports),
             section(10, &code),
+            section(11, &data),
         ])
     }
 
-    /// Runs the recording program in parts with `answer` as its answer to a pause: how the run ended, the calls
-    /// the run's own program recorded, and what its tasks left.
+    /// How a test's engine is built: [`engine::engine`] or [`engine::engine_for_kept`].
+    type Built = fn(Limits) -> Result<wasmtime::Engine, Fault>;
+
+    /// The two engines a run in parts has: every way of keeping a program is tried under both.
+    const ENGINES: [Built; 2] = [engine::engine, engine::engine_for_kept];
+
+    /// Runs the recording program in parts, in an engine `built` builds, with `answer` as its answer to a pause:
+    /// how the run ended, the calls the run's own program recorded, and what its tasks left.
     fn calls(
+        built: Built,
         pauses: &[i32],
         instances: Instances,
         tasks: Tasks,
         answer: i32,
     ) -> (Result<(), Ended>, Vec<u8>, Vec<TaskRun>) {
         let limits = Limits { fuel: None, memory_limit_bytes: None };
-        let engine = engine::engine(limits).unwrap();
+        let engine = built(limits).unwrap();
         let module = Module::new(&engine, recording_module()).unwrap();
         let mut store = wasmtime::Store::new(&engine, State::new(world(), None));
         let instance = Instance::new(&mut store, &module, &[]).unwrap();
@@ -385,15 +412,15 @@ mod tests {
         // never written and the run looks like one that wrote none); a pause asked for out of turn or twice; a run
         // that ended early called again (the program has nothing paused, and faults); and a failing status taken
         // for the end of the run.
-        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, PAUSED);
+        let (ended, recorded, _) = calls(engine::engine, &[1, 2], Instances::Same, Tasks::NoTask, PAUSED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
 
-        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, FINISHED);
+        let (ended, recorded, _) = calls(engine::engine, &[1, 2], Instances::Same, Tasks::NoTask, FINISHED);
         assert!(ended.is_ok());
         assert_eq!(recorded, [1]);
 
-        let (ended, recorded, _) = calls(&[1, 2], Instances::Same, Tasks::NoTask, 2);
+        let (ended, recorded, _) = calls(engine::engine, &[1, 2], Instances::Same, Tasks::NoTask, 2);
         let Err(Ended::Stopped(error)) = ended else {
             panic!("a failing status is the run's exit")
         };
@@ -405,10 +432,14 @@ mod tests {
     fn a_run_whose_parts_each_have_an_instance_goes_on_where_the_one_before_stopped() {
         // Catches a paused program given to its next instance without its memory (the calls recorded so far are
         // gone, and the record starts at the part that went on) or without its globals (the count starts over and
-        // each later call is recorded over the first).
-        let (ended, recorded, _) = calls(&[1, 2], Instances::Fresh, Tasks::NoTask, PAUSED);
-        assert!(ended.is_ok());
-        assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
+        // each later call is recorded over the first). Under the engine for kept programs the first part's memory
+        // is its file and the second's is mapped from it, so the third is kept from a memory that is no longer
+        // its file: taken for one, it would be given as the stale file.
+        for built in ENGINES {
+            let (ended, recorded, _) = calls(built, &[1, 2], Instances::Fresh, Tasks::NoTask, PAUSED);
+            assert!(ended.is_ok());
+            assert_eq!(recorded, [1, 2 | RESUMED, RESUMED]);
+        }
     }
 
     #[test]
@@ -416,10 +447,13 @@ mod tests {
         // Catches a task done in the instance the run goes on in (its call shows in the run's record, or the run
         // goes on from where the task left the program), a task given a fresh program in place of the kept one (it
         // does not find the call recorded before the pause, and answers a failing status), a task whose world lacks
-        // its `/in/task`, and a pause whose task is done once or not at all.
-        for instances in [Instances::Same, Instances::Fresh] {
+        // its `/in/task`, and a pause whose task is done once or not at all. Under the engine for kept programs
+        // a task's instance is mapped from the run's own memory file: a task that wrote through to it would show
+        // in the run's record too.
+        let ways = ENGINES.into_iter().flat_map(|built| [(built, Instances::Same), (built, Instances::Fresh)]);
+        for (built, instances) in ways {
             let task: Arc<[u8]> = Arc::from(&b"the framed bytes of a task"[..]);
-            let (ended, recorded, tasks) = calls(&[1, 2], instances, Tasks::Each(task), PAUSED);
+            let (ended, recorded, tasks) = calls(built, &[1, 2], instances, Tasks::Each(task), PAUSED);
             assert!(ended.is_ok());
             assert_eq!(recorded, [1, 2 | RESUMED, RESUMED], "{instances:?}");
             assert!(!recorded.contains(&TASKED));

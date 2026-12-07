@@ -5,6 +5,8 @@ use super::file::{Kept, Snapshot};
 use super::{Made, PAGE_BYTES, WASM_PAGE_BYTES, memory};
 use crate::Fault;
 use crate::engine::{Limits, State};
+#[cfg(target_os = "linux")]
+use crate::memory_file;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use wasmtime::{Engine, Instance, Memory, Store, Val};
@@ -198,6 +200,8 @@ pub(super) unsafe fn map_private(file: &fs::File, address: *mut u8, length: usiz
     if mapped != address {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
+    memory_file::mapped_over(address);
     Ok(())
 }
 
