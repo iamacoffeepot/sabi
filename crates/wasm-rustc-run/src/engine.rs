@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::process;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use wasm_rustc_contracts::TAG_BYTES;
@@ -268,6 +269,8 @@ pub struct State {
 pub struct TaskRun {
     /// The pause the program was kept at.
     pub pause: i32,
+    /// The task, as the framed bytes of its artifact.
+    pub task: Arc<[u8]>,
     /// How the task's instance stopped.
     pub stop: Stop,
     /// The task's world as it left it, its answer under `/out` as a run's result is.

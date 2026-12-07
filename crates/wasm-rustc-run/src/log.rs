@@ -145,6 +145,16 @@ impl RunLog {
         ))
     }
 
+    /// The units of the run of `request` were lowered again by tasks, one unit a task, and the tasks' `units` are
+    /// the artifacts the run itself gave.
+    pub(crate) fn units_by_tasks(&self, request: &Request, units: usize) -> io::Result<()> {
+        let (program, input) = (request.program, request.input);
+        self.append(&format!(
+            r#"{{"event":"units-by-tasks","program":"{program}","input":"{input}","units":{units},"at":"{}"}}"#,
+            now()
+        ))
+    }
+
     /// A task that has no answer: its instance stopped with `fault`.
     pub(crate) fn task_fault(
         &self,

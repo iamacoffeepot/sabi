@@ -13,7 +13,9 @@ use std::panic::{self, AssertUnwindSafe};
 
 use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::DefId;
-use wasm_rustc_contracts::{Bodies, BodiesTask, ItemName, Kind, tag_of, unframe};
+use wasm_rustc_analyse_lower::facts::CrateFacts;
+use wasm_rustc_analyse_lower::units;
+use wasm_rustc_contracts::{Bodies, BodiesTask, ItemName, Kind, LowerUnitTask, Units, UnitsTask, tag_of, unframe};
 use wasm_rustc_program::{ProgramError, Run};
 
 use super::Fault;
@@ -38,6 +40,21 @@ pub fn task(run: &Run) -> Result<(), Fault> {
         run.finish(&Bodies { bodies })?;
         return Ok(());
     }
+    if kind == UnitsTask::TAG {
+        let UnitsTask = unframe(&framed).map_err(undecoded)?;
+        let names = looking(unit_names)?;
+        run.finish(&Units { names })?;
+        return Ok(());
+    }
+    if kind == LowerUnitTask::TAG {
+        let LowerUnitTask { name } = unframe(&framed).map_err(undecoded)?;
+        let lowered = looking(|tcx| units::named(tcx, &name, &CrateFacts::of(tcx)))?;
+        let Some(unit) = lowered else {
+            return Err(Fault::NotCarried(format!("the crate has no unit named {name}")));
+        };
+        run.finish(&unit)?;
+        return Ok(());
+    }
     Err(Fault::NotCarried(format!("a task of the kind {kind}")))
 }
 
@@ -53,6 +70,21 @@ fn bodies(tcx: TyCtxt<'_>) -> Vec<ItemName> {
     let mut names: Vec<ItemName> = tcx.hir_body_owners().map(|owner| item_name(tcx, owner.to_def_id())).collect();
     names.sort_unstable_by_key(|name| (name.crate_id, name.path_hash));
     names
+}
+
+/// The name of every unit the crate is lowered as: none for a crate the compiler would not lower. The split is
+/// the compiler's own, made here before the compilation reaches it, and the program keeps it.
+///
+/// Whether the crate is lowered at all is upstream's to say when the compilation goes on (`start_codegen`); the
+/// same conditions are asked here only so that a crate that will not be lowered is not split for nothing.
+fn unit_names(tcx: TyCtxt<'_>) -> Vec<String> {
+    let failed = tcx.dcx().has_errors_or_delayed_bugs().is_some();
+    let code_wanted = tcx.sess.opts.output_types.should_codegen() && !tcx.sess.opts.unstable_opts.no_codegen;
+    let lowered = code_wanted && !failed;
+    if !lowered {
+        return Vec::new();
+    }
+    units::names(tcx)
 }
 
 /// The name an item keeps across compilations.

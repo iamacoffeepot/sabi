@@ -329,8 +329,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let engine = engine::engine(limits)?;
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
-    let asked = task::asked()?;
-    let entry = parts::entry_for(&module, asked.tasks())?;
+    let entry = parts::entry_for(&module, task::asked()?)?;
     if entry.keeps() {
         snapshot::keeps_every_global(store, &module, request.program)?;
     }
@@ -373,9 +372,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
-    if let task::Asked::Task(named) = &asked {
-        task::settle(store, request, &view, &closure, named, tasks)?;
-    }
+    task::settle(store, request, &view, &closure, result, tasks)?;
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 

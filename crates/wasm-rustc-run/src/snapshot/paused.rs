@@ -9,6 +9,8 @@
 //!
 //! What was kept can be given more than once. [`Paused::replace`] gives it to the instance the run goes on in, and
 //! [`Paused::task`] to an instance that does one task and stops, which the run never hears of again.
+//! [`Paused::step`] is for a task that prepares what later tasks need: the program that answered it is kept in
+//! its turn, and the later tasks are given that one.
 //!
 //! The kept state is held in the runner's memory and given by copying. Keeping it in a file and mapping it, as a
 //! library-set snapshot is, is for a state given to many instances at once.
@@ -16,6 +18,7 @@
 use super::{Made, call_for_status, instantiate, take};
 use crate::Fault;
 use crate::engine::{self, Limits, State, Stop};
+use crate::parts::Called;
 use crate::wasi::{Files, Wasi, World};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -29,6 +32,15 @@ pub const TASK: &str = "rp_analyse_task";
 pub struct Paused {
     state: Made,
     world: World,
+}
+
+/// How a task ended whose program is kept when it answers ([`Paused::step`]).
+#[allow(clippy::large_enum_variant, reason = "one per step, matched at once")]
+pub enum Stepped {
+    /// The task answered: its world as it left it, and the program as it left it.
+    Answered(Wasi, Paused),
+    /// The task's instance stopped without an answer: how, and its world.
+    Stopped(Stop, Wasi),
 }
 
 impl Paused {
@@ -103,6 +115,47 @@ impl Paused {
         limits: Limits,
         error: Box<dyn Write + Send>,
     ) -> Result<(Stop, Wasi), Fault> {
+        let (called, store, _) = self.tasked(engine, module, task, limits, error)?;
+        let State { mut wasi, .. } = store.into_data();
+        let stop = engine::stopped(called, &mut wasi);
+        Ok((stop, wasi))
+    }
+
+    /// Runs one task as [`Paused::task`] does and, when the task answers, keeps the program as the task left it:
+    /// what the task made the program work out is then there for every task given the kept program.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Paused::task`] and [`Paused::keep`].
+    pub fn step(
+        &self,
+        engine: &Engine,
+        module: &Module,
+        task: &Arc<[u8]>,
+        limits: Limits,
+        error: Box<dyn Write + Send>,
+    ) -> Result<Stepped, Fault> {
+        let (called, mut store, instance) = self.tasked(engine, module, task, limits, error)?;
+        if called.is_ok() {
+            let kept = Self::keep(engine, module, &mut store, &instance, limits)?;
+            return Ok(Stepped::Answered(store.into_data().wasi, kept));
+        }
+
+        let State { mut wasi, .. } = store.into_data();
+        let stop = engine::stopped(called, &mut wasi);
+        Ok(Stepped::Stopped(stop, wasi))
+    }
+
+    /// A fresh instance given what was kept, with `task` at `/in/task`, after its entry [`TASK`] was called: how
+    /// the call ended, and the store and the instance.
+    fn tasked(
+        &self,
+        engine: &Engine,
+        module: &Module,
+        task: &Arc<[u8]>,
+        limits: Limits,
+        error: Box<dyn Write + Send>,
+    ) -> Result<Called, Fault> {
         let quiet = Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), error);
         let (mut store, instance) = self.give(engine, module, quiet, limits)?;
 
@@ -112,9 +165,7 @@ impl Paused {
         files.place_artifact(input_directory, "task", Box::new(Arc::clone(task)));
 
         let called = call_for_status(&mut store, &instance, TASK);
-        let State { mut wasi, .. } = store.into_data();
-        let stop = engine::stopped(called, &mut wasi);
-        Ok((stop, wasi))
+        Ok((called, store, instance))
     }
 }
 

@@ -1,24 +1,86 @@
-//! Lowers one codegen unit, or the allocator shim, into a recorded module.
+//! Lowers one codegen unit, or the allocator shim, into a recorded module, and the module into a unit.
 //!
 //! This is the hole the visibility patch on upstream's Cranelift backend cuts: the per-item
 //! lowering is upstream's, called here with a recording module where upstream's own driver
 //! passes an object file writer.
+//!
+//! A unit is lowered the same way whoever asks for it: the backend, which lowers every unit of the crate one
+//! after another ([`allocator_unit`], [`codegen_unit`]), or a task, which lowers the one unit it names
+//! ([`names`], [`named`]).
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::Function;
 use rustc_ast::expand::allocator::AllocatorMethod;
 use rustc_codegen_cranelift::debuginfo::{DebugContext, TypeDebugContext};
 use rustc_codegen_cranelift::{allocator, base, constant, driver, main_shim};
+use rustc_codegen_ssa::base::{allocator_kind_for_codegen, allocator_shim_contents};
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
-use rustc_middle::mono::MonoItem;
+use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItem, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
+use wasm_rustc_contracts::UnitIr;
 
 use crate::aliases;
 use crate::assembly;
+use crate::facts::CrateFacts;
 use crate::locations::LocationTable;
 use crate::module::RecordingModule;
 use crate::target;
+use crate::unit_ir;
+
+fn unit(tcx: TyCtxt<'_>, name: &str, module: &RecordingModule, facts: &CrateFacts) -> UnitIr {
+    unit_ir::build(name, tcx.sess.opts.target_triple.tuple(), module, facts)
+}
+
+/// The name of the allocator shim's unit, when the crate has one.
+fn allocator_unit_name(tcx: TyCtxt<'_>) -> Option<String> {
+    allocator_kind_for_codegen(tcx)?;
+    let name = CodegenUnitNameBuilder::new(tcx).build_cgu_name(LOCAL_CRATE, &["crate"], Some("allocator"));
+    Some(name.to_string())
+}
+
+/// The allocator shim as a unit, when the crate has one.
+pub fn allocator_unit(tcx: TyCtxt<'_>, facts: &CrateFacts) -> Option<UnitIr> {
+    let kind = allocator_kind_for_codegen(tcx)?;
+    let name = allocator_unit_name(tcx)?;
+    let module = tcx
+        .sess
+        .time("write_allocator_module", || lower_allocator(tcx, &allocator_shim_contents(tcx, kind)));
+    Some(unit(tcx, &name, &module, facts))
+}
+
+/// One codegen unit of the crate as a unit.
+pub fn codegen_unit<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, facts: &CrateFacts) -> UnitIr {
+    let dep_node = cgu.codegen_dep_node(tcx);
+    let (module, _) = tcx.dep_graph.with_task(dep_node, tcx, || lower_unit(tcx, cgu.name()), None);
+    // A post-monomorphization error makes the unit's IR meaningless.
+    tcx.dcx().abort_if_errors();
+
+    unit(tcx, cgu.name().as_str(), &module, facts)
+}
+
+/// The name of every unit the crate is lowered as, the allocator shim's among them, ascending by bytes: the
+/// order the crate's units leave the backend in.
+pub fn names(tcx: TyCtxt<'_>) -> Vec<String> {
+    let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
+    let mut names: Vec<String> = codegen_units.iter().map(|cgu| cgu.name().to_string()).collect();
+    names.extend(allocator_unit_name(tcx));
+    names.sort();
+    names
+}
+
+/// The unit of the crate named `name`, lowered: none when the crate has no unit of that name.
+pub fn named(tcx: TyCtxt<'_>, name: &str, facts: &CrateFacts) -> Option<UnitIr> {
+    let is_allocator = allocator_unit_name(tcx).is_some_and(|allocator| allocator == name);
+    if is_allocator {
+        return allocator_unit(tcx, facts);
+    }
+
+    let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
+    let cgu = codegen_units.iter().find(|cgu| cgu.name().as_str() == name)?;
+    Some(codegen_unit(tcx, cgu, facts))
+}
 
 /// Lowers every item of the named codegen unit.
 pub fn lower_unit(tcx: TyCtxt<'_>, cgu_name: Symbol) -> RecordingModule {

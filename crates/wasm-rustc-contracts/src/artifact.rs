@@ -7,7 +7,7 @@ use crate::kinds::library::LibrarySet;
 use crate::kinds::link::{LinkInput, LinkLibraries, LinkResult};
 use crate::kinds::options::Options;
 use crate::kinds::source::{Diagnostics, SourceTree};
-use crate::kinds::task::{Bodies, BodiesTask};
+use crate::kinds::task::{Bodies, BodiesTask, LowerUnitTask, Units, UnitsTask};
 use crate::kinds::tokens::{TokensReply, TokensRequest};
 use crate::kinds::unit::UnitIr;
 use crate::plain::DecodeError;
@@ -159,6 +159,9 @@ known_kinds!(
     AnalyseResult,
     BodiesTask,
     Bodies,
+    UnitsTask,
+    Units,
+    LowerUnitTask,
     EmitResult,
     LinkLibraries,
     LinkInput,

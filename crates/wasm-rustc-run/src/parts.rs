@@ -17,9 +17,9 @@
 //! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::Paused`]): the same check
 //! then shows whether everything a paused program is was kept.
 //!
-//! The environment may also name a task for every paused program (`WASM_RUSTC_PAUSE_TASK`, [`crate::task`]). The
-//! runner then keeps the program at each pause and gives what it kept to two more instances, each of which does
-//! the task and is dropped, before the run goes on.
+//! The environment may also name tasks for the paused program (`WASM_RUSTC_PAUSE_TASK`, [`crate::task`]). The
+//! runner then keeps the program at a pause and gives what it kept to more instances, each of which does a task
+//! and is dropped, before the run goes on.
 
 use std::env;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use wasmtime::{Engine, Instance, Module};
 
 use crate::engine::{Ended, Limits, State, TaskRun};
 use crate::snapshot::{Paused, TASK};
-use crate::{Fault, wasi};
+use crate::{Fault, task, wasi};
 
 /// The entry that starts a run and stops at a pause.
 pub const RUN_UNTIL: &str = "rp_analyse_run_until";
@@ -80,6 +80,9 @@ pub enum Tasks {
     NoTask,
     /// This one, as the framed bytes of its artifact, [`TASK_RUNS`] times at each pause.
     Each(Arc<[u8]>),
+    /// At this pause, the crate's units ([`crate::task::units`]): one task splits the crate into units, and the
+    /// program that answered is given one task for each unit, which lowers it.
+    UnitsAt(i32),
 }
 
 /// The instances the parts of a run are called in.
@@ -100,7 +103,9 @@ impl Entry {
     /// Whether the run's program is kept at a pause, to go on in a fresh instance or to be given a task.
     pub const fn keeps(&self) -> bool {
         match self {
-            Self::InParts(Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_), .. }) => true,
+            Self::InParts(
+                Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_), .. },
+            ) => true,
             Self::Whole | Self::InParts(Parts { instances: Instances::Same, tasks: Tasks::NoTask, .. }) => false,
         }
     }
@@ -147,7 +152,8 @@ pub fn entry_for(module: &Module, tasks: Tasks) -> Result<Entry, Fault> {
     }
 }
 
-/// How a run in parts ended, with the store and the instance its last part ran in.
+/// How a call of a program's entry ended, with the store and the instance it ran in: for a run in parts, the
+/// last part's.
 pub type Called = (Result<(), Ended>, wasmtime::Store<State>, Instance);
 
 /// Runs the program of `instance` in parts, stopping at each pause of `parts` in turn and then going on to the
@@ -205,19 +211,32 @@ fn between(
     at: i32,
 ) -> Result<(wasmtime::Store<State>, Instance), Fault> {
     let goes_on_fresh = parts.instances == Instances::Fresh;
-    let has_task = parts.tasks != Tasks::NoTask;
+    let has_task = match &parts.tasks {
+        Tasks::NoTask => false,
+        Tasks::Each(_) => true,
+        Tasks::UnitsAt(pause) => *pause == at,
+    };
     let keeps = goes_on_fresh || has_task;
     if !keeps {
         return Ok((store, instance));
     }
 
     let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
-    if let Tasks::Each(task) = &parts.tasks {
-        for _ in 0..TASK_RUNS {
-            let error = store.data().wasi.error_for_session();
-            let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
-            store.data_mut().tasks.push(TaskRun { pause: at, stop, wasi });
+    match &parts.tasks {
+        Tasks::Each(task) => {
+            for _ in 0..TASK_RUNS {
+                let error = store.data().wasi.error_for_session();
+                let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
+                store.data_mut().tasks.push(TaskRun { pause: at, task: Arc::clone(task), stop, wasi });
+            }
         }
+        Tasks::UnitsAt(_) if has_task => {
+            let error = || store.data().wasi.error_for_session();
+            let ran = task::units(engine, module, &kept, limits, error)?;
+            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun { pause: at, task, stop, wasi });
+            store.data_mut().tasks.extend(runs);
+        }
+        Tasks::NoTask | Tasks::UnitsAt(_) => {}
     }
     match parts.instances {
         Instances::Same => Ok((store, instance)),
@@ -237,7 +256,7 @@ mod tests {
 
     use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
     use crate::engine::{self, Ended, Limits, State, Stop, TaskRun};
-    use crate::snapshot::TASK;
+    use crate::snapshot::{Paused, Stepped, TASK};
     use crate::wasi::{Exit, Files, Wasi};
     use crate::wasm_bytes::{module, name, section, unsigned};
     use std::io;
@@ -396,5 +415,33 @@ mod tests {
                 assert!(task.wasi.into_files().find(Files::ROOT, "in/task").is_ok());
             }
         }
+    }
+
+    #[test]
+    fn a_step_keeps_the_program_as_its_task_left_it() {
+        // Catches the tasks that follow a step being given the program the step began from: every one of them
+        // would then work out again what the step worked out (a crate split into units once for each unit), with
+        // the same answers and no sign of it but the time.
+        let limits = Limits { fuel: None, memory_limit_bytes: None };
+        let engine = engine::engine(limits).unwrap();
+        let module = Module::new(&engine, recording_module()).unwrap();
+        let mut store = wasmtime::Store::new(&engine, State::new(world(), None));
+        let instance = Instance::new(&mut store, &module, &[]).unwrap();
+        assert!(matches!(super::entry(&mut store, &instance, RUN_UNTIL, 1), Ok(PAUSED)));
+        let kept = Paused::keep(&engine, &module, &mut store, &instance, limits).unwrap();
+
+        let task: Arc<[u8]> = Arc::from(&b"the framed bytes of a task"[..]);
+        let stepped = kept.step(&engine, &module, &task, limits, Box::new(io::sink())).unwrap();
+        let Stepped::Answered(_, after) = stepped else {
+            panic!("the step's task answers")
+        };
+
+        let recorded_in = |program: &Paused| {
+            let (mut store, instance) = program.give(&engine, &module, world(), limits).unwrap();
+            let memory = instance.get_memory(&mut store, "memory").unwrap();
+            memory.data(&store).iter().copied().take_while(|byte| *byte != 0).collect::<Vec<u8>>()
+        };
+        assert_eq!(recorded_in(&after), [1, TASKED]);
+        assert_eq!(recorded_in(&kept), [1]);
     }
 }

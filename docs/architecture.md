@@ -67,5 +67,12 @@ Three rules hold for every task, so that an answer can be reused after the crate
 
 The record is a line of the run log (`"event":"task"`). Setting `WASM_RUSTC_PAUSE_TASK=bodies` beside `WASM_RUSTC_PAUSES` gives every paused program the task twice: the two answers must be one artifact, and the one remembered under the key, or the run faults with `Impure`. A task that faults has no answer; that is recorded (`"event":"task-fault"`) and does not fail the run.
 
+### Lowering a Unit as a Task
+A crate's units can be lowered one unit a task. From the program paused after analysis, a `UnitsTask` splits the crate into the units the backend would lower and names them (`Units`). The program that answered holds the split, so the runner keeps that program in its turn and gives it one `LowerUnitTask` for each name; each answers the unit's `UnitIr`. The backend and the tasks lower a unit through the same functions (`wasm_rustc_analyse_lower::units`), and a task lowers its unit without any other unit having been lowered before it.
+
+The run itself is unchanged: it goes on from the program that paused and lowers every unit as before. Setting `WASM_RUSTC_PAUSE_TASK=units` beside `WASM_RUSTC_PAUSES` makes the runner lower the units by tasks as well and compare: the tasks' units must be the artifacts the run's own result lists, no more and no fewer, or the run faults with `Impure`. A run that passed the comparison leaves a line in the run log (`"event":"units-by-tasks"`). A run that gave no units is not compared: whether a crate is lowered at all is upstream's to say when the compilation goes on.
+
+A unit is named by the name rustc's partitioning gives it, which holds within one compilation. Naming units so that they survive an edit belongs with the keys that follow what a task read.
+
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

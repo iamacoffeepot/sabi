@@ -26,7 +26,7 @@ mod restore;
 mod tests;
 
 pub use file::{Kept, Snapshot};
-pub use paused::{Paused, TASK};
+pub use paused::{Paused, Stepped, TASK};
 
 use crate::engine::{self, Ended, Finished, Limits, State, Stop};
 use crate::parts::{self, Entry};

@@ -25,27 +25,38 @@ plain_struct! {
     }
 }
 
-/// The task that names every body of the crate being compiled. It says nothing more, since the crate is the one
-/// the program has paused: its artifact is its tag alone. The answer is a `Bodies`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BodiesTask;
+/// A task that says nothing beyond its kind, since the crate is the one the program has paused: its artifact is
+/// its tag alone.
+macro_rules! bare_task {
+    ($(#[$meta:meta])* $task:ident, $name:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $task;
 
-impl Kind for BodiesTask {
-    const NAME: &'static str = "wasm_rustc.analyse.task.bodies.v1";
+        impl Kind for $task {
+            const NAME: &'static str = $name;
 
-    fn write_payload(&self, _out: &mut Vec<u8>) {}
+            fn write_payload(&self, _out: &mut Vec<u8>) {}
 
-    fn read_payload(payload: &[u8]) -> Result<Self, DecodeError> {
-        Reader::new(payload).finish()?;
-        Ok(Self)
-    }
+            fn read_payload(payload: &[u8]) -> Result<Self, DecodeError> {
+                Reader::new(payload).finish()?;
+                Ok(Self)
+            }
 
-    fn cite(&self, _out: &mut Vec<ErasedRef>) {}
+            fn cite(&self, _out: &mut Vec<ErasedRef>) {}
 
-    fn shape() -> String {
-        String::from("nothing")
-    }
+            fn shape() -> String {
+                String::from("nothing")
+            }
+        }
+    };
 }
+
+bare_task!(
+    /// The task that names every body of the crate being compiled. The answer is a `Bodies`.
+    BodiesTask,
+    "wasm_rustc.analyse.task.bodies.v1"
+);
 
 plain_struct! {
     /// The answer to a `BodiesTask`.
@@ -67,3 +78,42 @@ impl Bodies {
 }
 
 plain_kind!(Bodies, "wasm_rustc.analyse.bodies.v1", Bodies::check);
+
+bare_task!(
+    /// The task that splits the crate into the units it is lowered as, and names them. The answer is a `Units`.
+    ///
+    /// The program that has answered it holds the split, so a runner keeps that program and gives it, and not
+    /// the one it began from, to the tasks that lower the units.
+    UnitsTask,
+    "wasm_rustc.analyse.task.units.v1"
+);
+
+plain_struct! {
+    /// The answer to a `UnitsTask`.
+    pub struct Units {
+        /// The name of every unit the crate is lowered as, the allocator shim's among them, ascending by bytes,
+        /// none twice: the `name` of each `UnitIr` the compilation gives. Empty for a crate that is not lowered:
+        /// one with errors, or one nobody asked code of.
+        pub names: Vec<String>,
+    }
+}
+
+impl Units {
+    /// The answer's own rule: the names ascend.
+    fn check(&self) -> Result<(), DecodeError> {
+        let sorted = ascends(&self.names, |first, second| first.as_bytes() < second.as_bytes());
+        require(sorted, "unit names ascend by bytes, none twice")
+    }
+}
+
+plain_kind!(Units, "wasm_rustc.analyse.units.v1", Units::check);
+
+plain_struct! {
+    /// The task that lowers one unit of the crate. The answer is the `UnitIr` the compilation gives for the unit.
+    pub struct LowerUnitTask {
+        /// The unit's name, as a `Units` lists it.
+        pub name: String,
+    }
+}
+
+plain_kind!(LowerUnitTask, "wasm_rustc.analyse.task.lower_unit.v1");
