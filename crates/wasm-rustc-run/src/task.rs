@@ -145,16 +145,16 @@ pub fn units(
     for name in names {
         jobs.push((framed(&LowerUnitTask { name })?, error()));
     }
-    let mut lowered = each_on_threads(engine, module, kept, limits, jobs)?;
-
-    // A unit's reference is the digest of the artifact its task wrote. A task that wrote none leaves the run to
-    // lower its units itself.
-    let references: Vec<Ref<UnitIr>> = lowered
-        .iter_mut()
-        .filter(|(_, stop, _)| matches!(stop, Stop::Exited))
-        .filter_map(|(_, _, world)| written(world, "out/result"))
-        .map(|unit| Ref::new(Digest::of(&unit)))
-        .collect();
+    // A unit's reference is the digest of the artifact its task wrote, taken on the thread that ran the task. A
+    // task that wrote none leaves the run to lower its units itself.
+    let unit = |(task, stop, mut world): Ran| {
+        let exited = matches!(stop, Stop::Exited);
+        let reference = digest_of_written(&mut world, "out/result").filter(|_| exited).map(Ref::<UnitIr>::new);
+        ((task, stop, world), reference)
+    };
+    let (lowered, references): (Vec<Ran>, Vec<Option<Ref<UnitIr>>>) =
+        each_on_threads(engine, module, kept, limits, jobs, unit)?.into_iter().unzip();
+    let references: Vec<Ref<UnitIr>> = references.into_iter().flatten().collect();
     let every_unit = !lowered.is_empty() && references.len() == lowered.len();
     let handed = if every_unit {
         Lowered::Every(framed(&LoweredUnits { units: references })?)
@@ -182,25 +182,26 @@ fn threads_for(tasks: usize) -> usize {
 /// A task to run: its artifact's framed bytes, and its instance's standard error.
 type Job = (Arc<[u8]>, Box<dyn Write + Send>);
 
-/// Runs each of `jobs` on the program `kept`, each in an instance of its own, several at once: every task as it
-/// ended, in the order of `jobs`. An instance shares nothing with another that either can change, so the order
-/// the tasks end in changes no answer.
+/// Runs each of `jobs` on the program `kept`, each in an instance of its own, several at once: what `finish` makes
+/// of every task as it ended, on the thread that ran it, in the order of `jobs`. An instance shares nothing with
+/// another that either can change, so the order the tasks end in changes no answer.
 ///
 /// # Errors
 ///
 /// The runner's own [`Fault`] when a thread cannot be started, a task's thread panics, or the kept program
 /// cannot be given to an instance.
-fn each_on_threads(
+fn each_on_threads<T: Send>(
     engine: &Engine,
     module: &Module,
     kept: &Paused,
     limits: Limits,
     jobs: Vec<Job>,
-) -> Result<Vec<Ran>, Fault> {
+    finish: impl Fn(Ran) -> T + Sync,
+) -> Result<Vec<T>, Fault> {
     let tasks = jobs.len();
     let threads = threads_for(tasks);
     let waiting: Mutex<Vec<(usize, Job)>> = Mutex::new(jobs.into_iter().enumerate().rev().collect());
-    let done: Mutex<Vec<(usize, Result<Ran, Fault>)>> = Mutex::new(Vec::new());
+    let done: Mutex<Vec<(usize, Result<T, Fault>)>> = Mutex::new(Vec::new());
 
     let work = || {
         loop {
@@ -208,7 +209,7 @@ fn each_on_threads(
             let Some((index, (task, error))) = next else {
                 return;
             };
-            let ran = kept.task(engine, module, &task, limits, error).map(|(stop, world)| (task, stop, world));
+            let ran = kept.task(engine, module, &task, limits, error).map(|(stop, world)| finish((task, stop, world)));
             if let Ok(mut done) = done.lock() {
                 done.push((index, ran));
             }
@@ -238,6 +239,13 @@ fn written(world: &mut Wasi, path: &str) -> Option<Vec<u8>> {
     let files = world.files_mut();
     let node = files.find(Files::ROOT, path).ok()?;
     files.written(node).ok().map(|bytes| bytes.clone())
+}
+
+/// The digest of the file a program wrote at `path` in `world`: none when there is no such file.
+fn digest_of_written(world: &mut Wasi, path: &str) -> Option<Digest> {
+    let files = world.files_mut();
+    let node = files.find(Files::ROOT, path).ok()?;
+    files.written(node).ok().map(|bytes| Digest::of(bytes))
 }
 
 /// Checks and records what the tasks of one run left, which waited `tasks_millis` for them. The answers of one

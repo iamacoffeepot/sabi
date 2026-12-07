@@ -8,26 +8,46 @@
 //! The image is an anonymous file in memory (`memfd_create`): it has no name in any file system, and it is gone
 //! when the kept program is dropped or the runner ends. Only Linux has one; elsewhere a kept program holds the
 //! pages that differ from a fresh instance's and gives them by copying ([`super::Made`]).
+//!
+//! Where the instance's memory is itself such a file ([`crate::memory_file`]), that file is the image and keeping
+//! copies nothing. The image is then good only while the instance it was kept from is not called, which the kept
+//! state and every instance given it say for as long as they live ([`crate::memory_file::Lends`]).
 
 use super::file::Kept;
 use super::restore::{Restore, map_private, set_globals, sized};
 use super::{fuel_burned, memory, mutable_globals};
 use crate::Fault;
 use crate::engine::{Limits, State};
-use std::ffi::{c_char, c_int, c_uint};
+use crate::memory_file::{self, Lent};
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use wasmtime::{Instance, Module, Store};
 
 /// The state of a program's instance, kept with its memory as an image.
 pub struct Imaged {
-    /// The whole memory as it was.
-    image: fs::File,
+    image: Image,
     memory_bytes: usize,
     fuel_burned: u64,
     globals: Vec<(String, Kept)>,
+}
+
+/// The whole memory of a kept program as it was, in its first `memory_bytes`.
+enum Image {
+    /// A file written when the program was kept.
+    Copied(fs::File),
+    /// The memory file of the instance the program was kept from, which is not called while this is held.
+    Lent(Arc<fs::File>, Lent),
+}
+
+impl Image {
+    fn file(&self) -> &fs::File {
+        match self {
+            Self::Copied(file) => file,
+            Self::Lent(file, _) => file,
+        }
+    }
 }
 
 impl Imaged {
@@ -41,7 +61,12 @@ impl Imaged {
         let globals = mutable_globals(module, store, instance)?;
         let memory = memory(store, instance)?;
         let bytes = memory.data(&*store);
-        let image = image_of(bytes).map_err(|error| Fault::runner(format!("keeping a program's memory: {error}")))?;
+        let image = match memory_file::file_of(bytes.as_ptr()) {
+            Some(file) => Image::Lent(file, store.data().lends.lend()),
+            None => image_of(bytes)
+                .map(Image::Copied)
+                .map_err(|error| Fault::runner(format!("keeping a program's memory: {error}")))?,
+        };
         Ok(Self { image, memory_bytes: bytes.len(), fuel_burned, globals })
     }
 
@@ -69,9 +94,12 @@ impl Imaged {
             // pages the engine maps readable and writable, and aligned to the host's pages (checked by `maps`); it
             // is replaced by a private mapping of the same protection, so the engine's view of the memory is
             // unchanged and a write copies the page, never touching the image. The slice is not used again.
-            unsafe { map_private(&self.image, address, self.memory_bytes, 0) }.map_err(Fault::runner)?;
+            unsafe { map_private(self.image.file(), address, self.memory_bytes, 0) }.map_err(Fault::runner)?;
+            if let Image::Lent(_, lent) = &self.image {
+                store.data_mut().images.push(lent.clone());
+            }
         } else {
-            self.image.read_exact_at(bytes, 0).map_err(Fault::runner)?;
+            self.image.file().read_exact_at(bytes, 0).map_err(Fault::runner)?;
         }
         set_globals(store, instance, &self.globals)
     }
@@ -79,18 +107,7 @@ impl Imaged {
 
 /// An anonymous file in memory that holds `bytes`.
 fn image_of(bytes: &[u8]) -> io::Result<fs::File> {
-    /// The descriptor is not passed on to a program the runner starts.
-    const CLOSE_ON_EXEC: c_uint = 1;
-    unsafe extern "C" {
-        fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
-    }
-    // SAFETY: the name is a string that ends in a zero byte and lives for the call, which only makes a descriptor.
-    let descriptor = unsafe { memfd_create(c"wasm-rustc-kept-program".as_ptr(), CLOSE_ON_EXEC) };
-    if descriptor < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the descriptor was made just now and nothing else owns it.
-    let mut image = unsafe { fs::File::from_raw_fd(descriptor) };
+    let mut image = memory_file::anonymous_file(c"wasm-rustc-kept-program")?;
     image.write_all(bytes)?;
     Ok(image)
 }
