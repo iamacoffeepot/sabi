@@ -20,11 +20,13 @@
 
 mod file;
 mod globals;
+mod paused;
 mod restore;
 #[cfg(test)]
 mod tests;
 
 pub use file::{Kept, Snapshot};
+pub use paused::moved;
 
 use crate::engine::{self, Ended, Limits, State, Stop};
 use crate::parts::{self, Entry};
@@ -137,14 +139,8 @@ fn kept_or_made(
     }
 
     let started = Instant::now();
+    keeps_every_global(store, module, program)?;
     let made = make(store, engine, module, set, limits)?;
-    let declared = globals::declared_mutable_globals(&store.path_of(program)).map_err(Fault::runner)?;
-    if declared != made.globals.len() {
-        return Err(Fault::runner(format!(
-            "the module has {declared} mutable globals and exports {}: a snapshot could not keep them all",
-            made.globals.len()
-        )));
-    }
     let partial = directory.join(format!("{name}-{}.partial", process::id()));
     file::write(&partial, program, set, &made).map_err(Fault::runner)?;
     fs::rename(&partial, &path).map_err(Fault::runner)?;
@@ -158,7 +154,28 @@ fn kept_or_made(
         .map_err(|error| Fault::runner(format!("reading the snapshot just written: {error}")))
 }
 
-/// The state the first step left, before it is written.
+/// Whether a state kept of `module`, the program `program` of `store`, holds every mutable global the module has:
+/// each must be exported, since an instance's globals are read and set by their exported names.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when the module has a mutable global it does not export.
+pub fn keeps_every_global(store: &Store, module: &Module, program: Digest) -> Result<(), Fault> {
+    let declared = globals::declared_mutable_globals(&store.path_of(program)).map_err(Fault::runner)?;
+    let is_mutable_global = |export: &wasmtime::ExportType<'_>| {
+        export.ty().global().is_some_and(|global| global.mutability() == Mutability::Var)
+    };
+    let exported = module.exports().filter(is_mutable_global).count();
+    if declared != exported {
+        return Err(Fault::runner(format!(
+            "the module has {declared} mutable globals and exports {exported}: its state could not be kept whole"
+        )));
+    }
+    Ok(())
+}
+
+/// The state a program's instance is in once the program has returned to the runner, before it is written or
+/// given to another instance.
 pub struct Made {
     pub memory_bytes: u64,
     pub fuel_burned: u64,
@@ -324,9 +341,12 @@ fn second_step(
         }
         return Err(fault);
     }
-    let started = match entry {
-        Entry::Whole => call_main(&mut store, &instance),
-        Entry::InParts(pauses) => parts::call(&mut store, &instance, pauses),
+    let (started, store) = match entry {
+        Entry::Whole => (call_main(&mut store, &instance), store),
+        Entry::InParts(parts) => {
+            let (ended, store, _) = parts::call(engine, module, limits, store, instance, parts)?;
+            (ended, store)
+        }
     };
     let State { mut wasi, memory_bytes, memory_refused, .. } = store.into_data();
     match engine::stopped(started, &mut wasi) {

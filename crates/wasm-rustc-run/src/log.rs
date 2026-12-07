@@ -1,7 +1,7 @@
 //! The run log: `<store>/runs.jsonl`, one JSON object per line, appended under a lock. It stands in for the journal
 //! of the owner's runtime, and its events take their names from there.
 
-use crate::parts::Entry;
+use crate::parts::{Entry, Instances, Parts};
 use crate::{Fault, Ran, Request, Start};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -81,9 +81,13 @@ impl RunLog {
         // A run taken in parts names its pauses; a whole run says nothing more than it did.
         let pauses = match entry {
             Entry::Whole => String::new(),
-            Entry::InParts(pauses) => {
+            Entry::InParts(Parts { pauses, instances }) => {
                 let numbers: Vec<String> = pauses.iter().map(ToString::to_string).collect();
-                format!(r#""pauses":[{}],"#, numbers.join(","))
+                let instances = match instances {
+                    Instances::Same => "",
+                    Instances::Fresh => r#""instances":"fresh","#,
+                };
+                format!(r#""pauses":[{}],{instances}"#, numbers.join(","))
             }
         };
         self.append(&format!(

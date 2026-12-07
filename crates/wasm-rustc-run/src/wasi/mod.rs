@@ -6,4 +6,4 @@ mod stored;
 
 pub use link::{Exit, link};
 pub use stored::Stored;
-pub use wasm_rustc_wasi::{Files, Node, Wasi};
+pub use wasm_rustc_wasi::{Files, Node, Wasi, World};

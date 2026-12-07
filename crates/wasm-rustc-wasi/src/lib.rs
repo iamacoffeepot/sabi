@@ -49,6 +49,45 @@ pub enum Descriptor {
     Written { node: usize, position: u64, append: bool },
 }
 
+impl Descriptor {
+    /// A descriptor for what this one refers to in `files`, at the same position: an artifact is opened again.
+    fn copy(&self, files: &Files) -> Result<Self, Errno> {
+        let copy = match self {
+            Self::Closed => Self::Closed,
+            Self::Input => Self::Input,
+            Self::Output => Self::Output,
+            Self::Error => Self::Error,
+            Self::Preopened { node, name } => Self::Preopened { node: *node, name: name.clone() },
+            Self::Directory { node } => Self::Directory { node: *node },
+            Self::Artifact { node, position, .. } => {
+                let Node::File(File::Artifact(content)) = files.node(*node) else {
+                    return Err(Errno::BADF);
+                };
+                Self::Artifact { node: *node, reading: content.open()?, position: *position }
+            }
+            Self::Written { node, position, append } => {
+                Self::Written { node: *node, position: *position, append: *append }
+            }
+        };
+        Ok(copy)
+    }
+}
+
+/// A program's world apart from its three standard streams: the tree, what each descriptor number refers to, the
+/// arguments and the environment, and how far the clock and the random bytes have run.
+///
+/// It is what a runner keeps of the world of a program that has returned to it part of the way through its work,
+/// to give that program its world again in another instance ([`Wasi::world`], [`Wasi::enter`]). The streams are
+/// not in it: they are the run's, and whatever the program wrote to them has left the program.
+pub struct World {
+    files: Files,
+    descriptors: Vec<Descriptor>,
+    arguments: Vec<Vec<u8>>,
+    environment: Vec<Vec<u8>>,
+    clock: Clock,
+    random: Random,
+}
+
 /// What a traced run's calls came to: for finding the calls a real program makes and the ones it is refused.
 #[derive(Default)]
 struct Trace {
@@ -157,6 +196,37 @@ impl Wasi {
         self.environment.push(format!("{name}={value}").into_bytes());
     }
 
+    /// A copy of this world as it is now, which shares nothing with it that the program can change: its own
+    /// bytes for every file the program wrote, and its own descriptor at every open number.
+    ///
+    /// # Errors
+    ///
+    /// The error number an artifact answers when it is opened again for a descriptor that was reading it.
+    pub fn world(&self) -> Result<World, Errno> {
+        let copied: Result<Vec<Descriptor>, Errno> =
+            self.descriptors.iter().map(|descriptor| descriptor.copy(&self.files)).collect();
+        Ok(World {
+            files: self.files.clone(),
+            descriptors: copied?,
+            arguments: self.arguments.clone(),
+            environment: self.environment.clone(),
+            clock: self.clock.clone(),
+            random: self.random.clone(),
+        })
+    }
+
+    /// Makes `world` this program's world, in place of the one it had. The standard streams, the trace and the
+    /// source of a macro session's standard error stay as they were.
+    pub fn enter(&mut self, world: World) {
+        let World { files, descriptors, arguments, environment, clock, random } = world;
+        self.files = files;
+        self.descriptors = descriptors;
+        self.arguments = arguments;
+        self.environment = environment;
+        self.clock = clock;
+        self.random = random;
+    }
+
     /// Hands the program the directory `node` under `name`, such as `/`.
     pub fn preopen(&mut self, name: &str, node: usize) {
         self.descriptors.push(Descriptor::Preopened { node, name: name.to_string() });
@@ -217,10 +287,74 @@ impl Wasi {
 
 #[cfg(test)]
 mod tests {
-    use super::{Descriptor, Files, Wasi};
+    use super::{Descriptor, File, Files, Node, Wasi};
     use crate::SliceMemory;
     use crate::calls::fd_renumber;
     use std::io;
+    use std::sync::Arc;
+
+    fn quiet(files: Files) -> Wasi {
+        Wasi::new(files, Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()))
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn a_world_copied_and_entered_is_the_world_it_was_copied_from_and_apart_from_it() {
+        // The bugs this catches, of a paused program that goes on in another instance: a file it wrote shared
+        // with the world it left, so that what is written there later shows in the copy; a descriptor forgotten
+        // or opened again at its start (the compiler's standard output is a file open at descriptor 1 while its
+        // own stream waits at another number, and text is lost or doubled with no error); the place a descriptor
+        // had reached in an artifact lost; and a clock or random sequence that starts over, which gives the
+        // program the same "new" bytes twice.
+        let mut files = Files::new();
+        let out = files.place_directory(Files::ROOT, "out", true);
+        let input = files.place_artifact(Files::ROOT, "input", Box::new(Arc::<[u8]>::from(&b"artifact"[..])));
+        let mut wasi = quiet(files);
+        let mut bytes = [0_u8; 0];
+        let mut guest = SliceMemory::new(&mut bytes);
+
+        let text = wasi.files.create_file(out, "text").unwrap();
+        wasi.files.written(text).unwrap().extend_from_slice(b"before");
+        let aside = wasi.open(Descriptor::Directory { node: out });
+        fd_renumber(&mut guest, &mut wasi, 1, aside).unwrap();
+        let held = wasi.open(Descriptor::Written { node: text, position: 6, append: false });
+        let Node::File(File::Artifact(content)) = wasi.files.node(input) else {
+            panic!("an artifact was placed")
+        };
+        let reading = content.open().unwrap();
+        let read = wasi.open(Descriptor::Artifact { node: input, reading, position: 4 });
+        wasi.clock.read(1).unwrap();
+        wasi.random.fill(&mut [0_u8; 8]);
+
+        let world = wasi.world().unwrap();
+
+        // The world left goes on, and what it comes to is what the copy must come to and must not already show.
+        wasi.files.written(text).unwrap().extend_from_slice(b" and after");
+        wasi.descriptors[held as usize] = Descriptor::Closed;
+        let next_tick = wasi.clock.read(1).unwrap();
+        let mut next_bytes = [0_u8; 8];
+        wasi.random.fill(&mut next_bytes);
+
+        let mut moved = quiet(Files::new());
+        moved.enter(world);
+        assert_eq!(moved.files.written(text).unwrap().as_slice(), b"before");
+        assert!(matches!(moved.descriptors[aside as usize], Descriptor::Output));
+        let Descriptor::Written { node, position: 6, append: false } = moved.descriptors[held as usize] else {
+            panic!("the file at standard output's number is open where it was")
+        };
+        assert_eq!(node, text);
+        let Descriptor::Artifact { reading, position: 4, .. } = &mut moved.descriptors[read as usize] else {
+            panic!("the artifact is open where it was")
+        };
+        let mut rest = [0_u8; 4];
+        assert_eq!(reading.read_at(4, &mut rest), Ok(4));
+        assert_eq!(&rest, b"fact");
+
+        assert_eq!(moved.clock.read(1).unwrap(), next_tick);
+        let mut moved_bytes = [0_u8; 8];
+        moved.random.fill(&mut moved_bytes);
+        assert_eq!(moved_bytes, next_bytes);
+    }
 
     #[test]
     fn a_standard_stream_moves_aside_and_the_next_open_takes_its_number() {

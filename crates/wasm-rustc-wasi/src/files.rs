@@ -8,8 +8,9 @@ use std::fmt;
 use std::mem;
 use std::sync::Arc;
 
-/// The bytes of a read-only file, wherever they are kept: a host file for the runner, memory inside a module.
-pub trait Content: Send + fmt::Debug {
+/// The bytes of a read-only file, wherever they are kept: a host file for the runner, memory inside a module. A
+/// copy of the tree shares them with the tree it was copied from.
+pub trait Content: Send + Sync + fmt::Debug {
     /// How many bytes there are.
     fn size_bytes(&self) -> u64;
 
@@ -51,7 +52,7 @@ impl Reading for Arc<[u8]> {
 }
 
 /// A directory: its entries by name, each an index into the tree.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Directory {
     pub entries: BTreeMap<String, usize>,
     /// Whether the program may add, remove and rename entries.
@@ -59,23 +60,24 @@ pub struct Directory {
 }
 
 /// A file.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum File {
     /// A store artifact: never written, read from its content when the program reads.
-    Artifact(Box<dyn Content>),
+    Artifact(Arc<dyn Content>),
     /// Bytes the program wrote.
     Written(Vec<u8>),
 }
 
 /// One node of the tree.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Node {
     Directory(Directory),
     File(File),
 }
 
-/// The whole tree. A node's index is its inode number; a removed node keeps its index and loses its name.
-#[derive(Debug)]
+/// The whole tree. A node's index is its inode number; a removed node keeps its index and loses its name. A copy
+/// has the same nodes at the same indexes and its own bytes for every file the program wrote.
+#[derive(Debug, Clone)]
 pub struct Files {
     nodes: Vec<Node>,
 }
@@ -112,7 +114,7 @@ impl Files {
 
     /// Adds a store artifact as a read-only file.
     pub fn place_artifact(&mut self, parent: usize, name: &str, content: Box<dyn Content>) -> usize {
-        self.add(parent, name, Node::File(File::Artifact(content)))
+        self.add(parent, name, Node::File(File::Artifact(Arc::from(content))))
     }
 
     #[must_use]

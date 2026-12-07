@@ -2,12 +2,12 @@
 //! the platform can, read into the memory where it cannot.
 
 use super::file::{Kept, Snapshot};
-use super::{PAGE_BYTES, WASM_PAGE_BYTES, memory};
+use super::{Made, PAGE_BYTES, WASM_PAGE_BYTES, memory};
 use crate::Fault;
 use crate::engine::{Limits, State};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use wasmtime::{Engine, Instance, Store, Val};
+use wasmtime::{Engine, Instance, Memory, Store, Val};
 
 /// How kept pages reach an instance's memory.
 #[derive(Clone, Copy, Debug)]
@@ -79,14 +79,7 @@ impl Snapshot {
         limits: Limits,
         restore: Restore,
     ) -> Result<(), Fault> {
-        if let Some(fuel) = limits.fuel {
-            store.set_fuel(fuel.saturating_sub(self.fuel_burned)).map_err(Fault::runner)?;
-        }
-        let memory = memory(store, instance)?;
-        let now = memory.data_size(&*store) as u64;
-        if self.memory_bytes > now {
-            memory.grow(&mut *store, (self.memory_bytes - now) / WASM_PAGE_BYTES).map_err(Fault::runner)?;
-        }
+        let memory = sized(store, instance, limits, self.fuel_burned, self.memory_bytes)?;
         let mut file = fs::File::open(&self.path).map_err(Fault::runner)?;
         let mut offset = self.data_offset;
         for (first, count) in &self.runs {
@@ -110,17 +103,59 @@ impl Snapshot {
             }
             offset += length as u64;
         }
-        for (name, value) in &self.globals {
-            let global =
-                instance.get_global(&mut *store, name).ok_or_else(|| Fault::runner(format!("no global {name}")))?;
-            let value = match value {
-                Kept::I32(value) => Val::I32(*value),
-                Kept::I64(value) => Val::I64(*value),
-            };
-            global.set(&mut *store, value).map_err(Fault::runner)?;
-        }
-        Ok(())
+        set_globals(store, instance, &self.globals)
     }
+}
+
+impl Made {
+    /// Gives a fresh instance this state as [`Snapshot::give`] gives a kept one, with each kept page copied into
+    /// the memory: for a state that is given once and never written to a file.
+    pub fn give(&self, store: &mut Store<State>, instance: &Instance, limits: Limits) -> Result<(), Fault> {
+        let memory = sized(store, instance, limits, self.fuel_burned, self.memory_bytes)?;
+        let bytes = memory.data_mut(&mut *store);
+        for (index, page) in &self.pages {
+            let start = *index as usize * PAGE_BYTES;
+            bytes
+                .get_mut(start..start + page.len())
+                .ok_or_else(|| Fault::runner("a kept page outside the memory"))?
+                .copy_from_slice(page);
+        }
+        set_globals(store, instance, &self.globals)
+    }
+}
+
+/// The memory of a fresh instance, grown to the `memory_bytes` a kept state had, with the instance's fuel lowered
+/// by what the kept state had burned.
+fn sized(
+    store: &mut Store<State>,
+    instance: &Instance,
+    limits: Limits,
+    fuel_burned: u64,
+    memory_bytes: u64,
+) -> Result<Memory, Fault> {
+    if let Some(fuel) = limits.fuel {
+        store.set_fuel(fuel.saturating_sub(fuel_burned)).map_err(Fault::runner)?;
+    }
+    let memory = memory(store, instance)?;
+    let now = memory.data_size(&*store) as u64;
+    if memory_bytes > now {
+        memory.grow(&mut *store, (memory_bytes - now) / WASM_PAGE_BYTES).map_err(Fault::runner)?;
+    }
+    Ok(memory)
+}
+
+/// Sets each kept global of a fresh instance.
+fn set_globals(store: &mut Store<State>, instance: &Instance, globals: &[(String, Kept)]) -> Result<(), Fault> {
+    for (name, value) in globals {
+        let global =
+            instance.get_global(&mut *store, name).ok_or_else(|| Fault::runner(format!("no global {name}")))?;
+        let value = match value {
+            Kept::I32(value) => Val::I32(*value),
+            Kept::I64(value) => Val::I64(*value),
+        };
+        global.set(&mut *store, value).map_err(Fault::runner)?;
+    }
+    Ok(())
 }
 
 /// Whether `engine` uses Wasmtime's pooling allocator.

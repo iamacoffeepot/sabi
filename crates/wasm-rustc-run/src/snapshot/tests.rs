@@ -81,6 +81,13 @@ fn a_kept_state_is_given_back_page_for_page_whether_mapped_or_read() {
         // The next restore must not see this run's writes.
         given.data_mut(&mut store).fill(0xee);
     }
+
+    // The same state given without a file, by copying, is the same memory and global.
+    let (mut store, fresh) = instantiate(&engine, &module, quiet_world(), limits).unwrap();
+    made.give(&mut store, &fresh, limits).unwrap();
+    let given = memory(&mut store, &fresh).unwrap();
+    assert!(given.data(&store) == kept.as_slice(), "the memory copied in is not the memory kept");
+    assert_eq!(fresh.get_global(&mut store, "g").unwrap().get(&mut store).i32(), Some(-7));
 }
 
 #[test]
