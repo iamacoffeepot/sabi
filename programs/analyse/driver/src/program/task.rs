@@ -15,11 +15,14 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::DefId;
 use wasm_rustc_analyse_lower::facts::CrateFacts;
 use wasm_rustc_analyse_lower::units;
-use wasm_rustc_contracts::{Bodies, BodiesTask, ItemName, Kind, LowerUnitTask, tag_of, unframe};
+use wasm_rustc_contracts::{
+    Bodies, BodiesTask, CheckBodiesTask, CheckedBodies, CompareCheckedTask, ComparedChecked, ItemName, Kind,
+    LowerUnitTask, tag_of, unframe,
+};
 use wasm_rustc_program::{ProgramError, Run};
 
 use super::{Fault, paused};
-use crate::pause;
+use crate::{checked, pause};
 
 /// Does the task the run was given on the compilation this program has paused, and writes its answer.
 ///
@@ -57,8 +60,28 @@ pub fn task(run: &Run) -> Result<(), Fault> {
         run.finish(&unit)?;
         return Ok(());
     }
+    if kind == CheckBodiesTask::TAG {
+        let CheckBodiesTask { bodies } = unframe(&framed).map_err(undecoded)?;
+        let written = looking(|tcx| checked::write(tcx, &bodies))?.map_err(Fault::NotCarried)?;
+        run.finish(&CheckedBodies(written))?;
+        return Ok(());
+    }
+    if kind == CompareCheckedTask::TAG {
+        // The task names what to compare by its digest, for whoever remembers the answer; the bytes are the ones
+        // the runner gave beside it.
+        let CompareCheckedTask { checked: _ } = unframe(&framed).map_err(undecoded)?;
+        let Some(CheckedBodies(written)) = run.given(GIVEN_CHECKED)? else {
+            return Err(Fault::NotCarried("a task to compare checked bodies, given none".to_owned()));
+        };
+        let bodies = looking(|tcx| checked::compare(tcx, &written))?.map_err(Fault::NotCarried)?;
+        run.finish(&ComparedChecked { bodies })?;
+        return Ok(());
+    }
     Err(Fault::NotCarried(format!("a task of the kind {kind}")))
 }
+
+/// The name, under `/in`, of the checked bodies a runner gives a task that compares them.
+const GIVEN_CHECKED: &str = "checked";
 
 /// Runs `look` inside the paused compilation. A panic of the compiler is the task's failure and not the program's
 /// end, so that the runner hears a status.

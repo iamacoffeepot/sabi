@@ -28,7 +28,7 @@ mod restore;
 mod tests;
 
 pub use file::{Kept, Snapshot};
-pub use paused::{Paused, TASK, place_beside_input};
+pub use paused::{Given, Paused, TASK, place_beside_input};
 
 use crate::engine::{self, Ended, Finished, Limits, State, Stop};
 use crate::parts::{self, Entry};

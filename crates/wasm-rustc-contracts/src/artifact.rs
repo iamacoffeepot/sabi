@@ -2,12 +2,14 @@
 
 use crate::kinds::analyse::{AnalyseInput, AnalyseResult};
 use crate::kinds::emit::EmitResult;
-use crate::kinds::leaf::{Blob, CrateMetadata, Module, Object};
+use crate::kinds::leaf::{Blob, CheckedBodies, CrateMetadata, Module, Object};
 use crate::kinds::library::LibrarySet;
 use crate::kinds::link::{LinkInput, LinkLibraries, LinkResult};
 use crate::kinds::options::Options;
 use crate::kinds::source::{Diagnostics, SourceTree};
-use crate::kinds::task::{Bodies, BodiesTask, LowerUnitTask, LoweredUnits, Units};
+use crate::kinds::task::{
+    Bodies, BodiesTask, CheckBodiesTask, CompareCheckedTask, ComparedChecked, LowerUnitTask, LoweredUnits, Units,
+};
 use crate::kinds::tokens::{TokensReply, TokensRequest};
 use crate::kinds::unit::UnitIr;
 use crate::plain::DecodeError;
@@ -162,6 +164,10 @@ known_kinds!(
     Units,
     LowerUnitTask,
     LoweredUnits,
+    CheckBodiesTask,
+    CheckedBodies,
+    CompareCheckedTask,
+    ComparedChecked,
     EmitResult,
     LinkLibraries,
     LinkInput,

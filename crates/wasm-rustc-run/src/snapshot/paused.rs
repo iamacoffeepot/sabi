@@ -33,6 +33,9 @@ use wasmtime::{Engine, Instance, Module, Store};
 /// status as `main` does.
 pub const TASK: &str = "rp_analyse_task";
 
+/// Something a task is given beside its task: the name it has under `/in`, and an artifact's framed bytes.
+pub type Given = (&'static str, Arc<[u8]>);
+
 /// Everything a paused program is, apart from the run's standard streams.
 pub struct Paused {
     state: KeptState,
@@ -149,8 +152,9 @@ impl Paused {
     }
 
     /// Runs one task on what was kept: a fresh instance is given it, with `task` (an artifact's framed bytes) at
-    /// `/in/task` and `error` as its standard error, and its entry [`TASK`] is called. How the instance stopped,
-    /// and its world as it left it, where the task's answer lies under `/out` as a run's result does.
+    /// `/in/task`, each of `given` (a name and an artifact's framed bytes) at `/in/<name>`, and `error` as its
+    /// standard error, and its entry [`TASK`] is called. How the instance stopped, and its world as it left it,
+    /// where the task's answer lies under `/out` as a run's result does.
     ///
     /// # Errors
     ///
@@ -160,10 +164,11 @@ impl Paused {
         engine: &Engine,
         module: &Module,
         task: &Arc<[u8]>,
+        given: &[Given],
         limits: Limits,
         error: Box<dyn Write + Send>,
     ) -> Result<(Stop, Wasi), Fault> {
-        let (called, store, _) = self.tasked(engine, module, task, limits, error)?;
+        let (called, store, _) = self.tasked(engine, module, task, given, limits, error)?;
         let State { mut wasi, .. } = store.into_data();
         let stop = engine::stopped(called, &mut wasi);
         Ok((stop, wasi))
@@ -176,6 +181,7 @@ impl Paused {
         engine: &Engine,
         module: &Module,
         task: &Arc<[u8]>,
+        given: &[Given],
         limits: Limits,
         error: Box<dyn Write + Send>,
     ) -> Result<Called, Fault> {
@@ -183,6 +189,9 @@ impl Paused {
         let (mut store, instance) = self.give(engine, module, quiet, limits)?;
 
         place_beside_input(&mut store.data_mut().wasi, "task", task)?;
+        for (name, artifact) in given {
+            place_beside_input(&mut store.data_mut().wasi, name, artifact)?;
+        }
 
         let called = call_for_status(&mut store, &instance, TASK);
         Ok((called, store, instance))

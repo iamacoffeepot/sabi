@@ -31,14 +31,17 @@ pub use kinds::analyse::{
     AnalyseInput, AnalyseOutcome, AnalyseResult, LinkDirectives, LinkerLint, NamedNativeLibrary, OutputFile,
 };
 pub use kinds::emit::{EmitOutcome, EmitResult, Refusal};
-pub use kinds::leaf::{Blob, CrateMetadata, Module, Object};
+pub use kinds::leaf::{Blob, CheckedBodies, CrateMetadata, Module, Object};
 pub use kinds::library::{Library, LibraryCode, LibrarySet};
 pub use kinds::link::{
     LinkInput, LinkLibraries, LinkLibrary, LinkOutcome, LinkOutput, LinkResult, NativeLibrary, Unlinkable,
 };
 pub use kinds::options::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
 pub use kinds::source::{Diagnostics, SourceTree};
-pub use kinds::task::{Bodies, BodiesTask, ItemName, LowerUnitTask, LoweredUnits, Units};
+pub use kinds::task::{
+    Bodies, BodiesTask, CheckBodiesTask, CompareCheckedTask, ComparedChecked, ItemName, LowerUnitTask, LoweredUnits,
+    Units,
+};
 pub use kinds::tokens::{MACRO_FRAME_MARKER, MacroStep, TokensReply, TokensRequest, macro_frame};
 pub use kinds::unit::{
     DataContents, DataObject, DataRelocation, DebugUnit, Function, FunctionEncoding, Linkage, SourceLocation, Symbol,

@@ -85,6 +85,10 @@ pub enum Tasks {
     /// At this pause, the crate's units ([`crate::task::units`]): one task for each unit the paused program
     /// says it owes lowers it, and the run is handed the lowered units before it goes on.
     UnitsAt(i32),
+    /// At this pause, the crate's bodies ([`crate::task::checked`]): tasks check them in groups and write what
+    /// they worked out, and a task for each group reads that back against what it works out itself. The run is
+    /// handed nothing.
+    CheckedAt(i32),
 }
 
 /// The instances the parts of a run are called in.
@@ -106,7 +110,8 @@ impl Entry {
     pub const fn keeps(&self) -> bool {
         match self {
             Self::InParts(
-                Parts { instances: Instances::Fresh, .. } | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_), .. },
+                Parts { instances: Instances::Fresh, .. }
+                | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_), .. },
             ) => true,
             Self::Whole | Self::InParts(Parts { instances: Instances::Same, tasks: Tasks::NoTask, .. }) => false,
         }
@@ -230,12 +235,13 @@ fn between(
     let goes_on_fresh = parts.instances == Instances::Fresh;
     let owed = match &parts.tasks {
         Tasks::UnitsAt(pause) if *pause == at => task::owed_units(&mut store.data_mut().wasi),
-        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) => Vec::new(),
+        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) => Vec::new(),
     };
     let has_task = match &parts.tasks {
         Tasks::NoTask => false,
         Tasks::Each(_) => true,
         Tasks::UnitsAt(_) => owed.len() >= task::FEWEST_UNITS_FOR_TASKS,
+        Tasks::CheckedAt(pause) => *pause == at,
     };
     let keeps = goes_on_fresh || has_task;
     if !keeps {
@@ -249,18 +255,37 @@ fn between(
         Tasks::Each(task) => {
             for _ in 0..TASK_RUNS {
                 let error = store.data().wasi.error_for_session();
-                let (stop, wasi) = kept.task(engine, module, task, limits, error)?;
-                store.data_mut().tasks.push(TaskRun { pause: at, task: Arc::clone(task), stop, wasi });
+                let (stop, wasi) = kept.task(engine, module, task, &[], limits, error)?;
+                let run = TaskRun { pause: at, task: Arc::clone(task), stop, wasi, dependencies: Vec::new() };
+                store.data_mut().tasks.push(run);
             }
         }
         Tasks::UnitsAt(_) if has_task => {
             let error = || store.data().wasi.error_for_session();
             let (ran, lowered) = task::units(engine, module, &kept, owed, limits, error)?;
-            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun { pause: at, task, stop, wasi });
+            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun {
+                pause: at,
+                task,
+                stop,
+                wasi,
+                dependencies: Vec::new(),
+            });
             store.data_mut().tasks.extend(runs);
             handed = lowered;
         }
-        Tasks::NoTask | Tasks::UnitsAt(_) => {}
+        Tasks::CheckedAt(_) if has_task => {
+            let error = || store.data().wasi.error_for_session();
+            let ran = task::checked(engine, module, &kept, limits, error)?;
+            let runs = ran.into_iter().map(|((task, stop, wasi), dependencies)| TaskRun {
+                pause: at,
+                task,
+                stop,
+                wasi,
+                dependencies,
+            });
+            store.data_mut().tasks.extend(runs);
+        }
+        Tasks::NoTask | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) => {}
     }
     if has_task {
         store.data_mut().tasks_millis += u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);

@@ -23,6 +23,10 @@ wasm_rustc.analyse.bodies.v1 53d6f6d322cd2d4e Bodies{bodies:seq(ItemName{crate_i
 wasm_rustc.analyse.units.v1 a6898e5fb430a0a1 Units{names:seq(string),}
 wasm_rustc.analyse.task.lower_unit.v1 54f618df720a6702 LowerUnitTask{name:string,}
 wasm_rustc.analyse.lowered_units.v1 2b26791e1fd1ca80 LoweredUnits{units:seq(ref(wasm_rustc.unit_ir.v1)),}
+wasm_rustc.analyse.task.check_bodies.v1 7f7cd1b7e73cf1e8 CheckBodiesTask{bodies:seq(ItemName{crate_id:u64,path_hash:u64,}),}
+wasm_rustc.analyse.checked_bodies.v1 35f4560bc82feb0f raw
+wasm_rustc.analyse.task.compare_checked.v1 b521d988789c7406 CompareCheckedTask{checked:ref(wasm_rustc.analyse.checked_bodies.v1),}
+wasm_rustc.analyse.compared_checked.v1 a251c78a0376f0a5 ComparedChecked{bodies:u64,}
 # Superseded kinds: each line above stays as recorded; an artifact of an old name belongs to an earlier revision of
 # the contracts, and a run given one faults (`InputKind`).
 # library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with

@@ -43,6 +43,13 @@ raw_kind!(
     "wasm_rustc.crate_metadata.v1"
 );
 raw_kind!(
+    /// What the analyse program worked out for some bodies of a crate, written so that another instance compiling
+    /// the same crate reads the same values: the answer to a `CheckBodiesTask`. The layout is the program's own,
+    /// and means something only to the program that wrote it.
+    CheckedBodies,
+    "wasm_rustc.analyse.checked_bodies.v1"
+);
+raw_kind!(
     /// One relocatable WebAssembly object file.
     Object,
     "wasm_rustc.object.v1"
