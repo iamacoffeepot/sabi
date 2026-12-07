@@ -146,11 +146,12 @@ impl RunLog {
     }
 
     /// The units of the run of `request` were lowered again by tasks, one unit a task, and the tasks' `units` are
-    /// the artifacts the run itself gave.
-    pub(crate) fn units_by_tasks(&self, request: &Request, units: usize) -> io::Result<()> {
+    /// the artifacts the run itself gave. The run waited `tasks_millis` for its tasks in all: keeping the program,
+    /// splitting the crate, and lowering the units.
+    pub(crate) fn units_by_tasks(&self, request: &Request, units: usize, tasks_millis: u64) -> io::Result<()> {
         let (program, input) = (request.program, request.input);
         self.append(&format!(
-            r#"{{"event":"units-by-tasks","program":"{program}","input":"{input}","units":{units},"at":"{}"}}"#,
+            r#"{{"event":"units-by-tasks","program":"{program}","input":"{input}","units":{units},"tasks_millis":{tasks_millis},"at":"{}"}}"#,
             now()
         ))
     }

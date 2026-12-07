@@ -57,7 +57,7 @@ impl Restore {
     }
 
     /// Whether the run of `length` bytes from `address` in the memory, kept at `offset` in the file, is mapped.
-    fn maps(self, address: usize, length: usize, offset: u64) -> bool {
+    pub(super) fn maps(self, address: usize, length: usize, offset: u64) -> bool {
         let Self::Map { host_page_bytes } = self else {
             return false;
         };
@@ -126,7 +126,7 @@ impl Made {
 
 /// The memory of a fresh instance, grown to the `memory_bytes` a kept state had, with the instance's fuel lowered
 /// by what the kept state had burned.
-fn sized(
+pub(super) fn sized(
     store: &mut Store<State>,
     instance: &Instance,
     limits: Limits,
@@ -145,7 +145,11 @@ fn sized(
 }
 
 /// Sets each kept global of a fresh instance.
-fn set_globals(store: &mut Store<State>, instance: &Instance, globals: &[(String, Kept)]) -> Result<(), Fault> {
+pub(super) fn set_globals(
+    store: &mut Store<State>,
+    instance: &Instance,
+    globals: &[(String, Kept)],
+) -> Result<(), Fault> {
     for (name, value) in globals {
         let global =
             instance.get_global(&mut *store, name).ok_or_else(|| Fault::runner(format!("no global {name}")))?;
@@ -178,7 +182,7 @@ const fn pools(_engine: &Engine) -> bool {
 /// `address..address + length` must be memory this process owns, readable and writable, aligned to the host's
 /// pages, with no reference to it alive.
 #[cfg(unix)]
-unsafe fn map_private(file: &fs::File, address: *mut u8, length: usize, offset: u64) -> io::Result<()> {
+pub(super) unsafe fn map_private(file: &fs::File, address: *mut u8, length: usize, offset: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;

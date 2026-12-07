@@ -364,7 +364,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
         }
         None => (Start::Fresh, engine::run(&engine, &module, wasi, limits, entry.clone())?),
     };
-    let Finished { stop, mut wasi, memory_bytes, tasks } = finished;
+    let Finished { stop, mut wasi, memory_bytes, tasks, tasks_millis } = finished;
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
@@ -372,7 +372,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
-    task::settle(store, request, &view, &closure, result, tasks)?;
+    task::settle(store, request, &view, &closure, result, tasks, tasks_millis)?;
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 

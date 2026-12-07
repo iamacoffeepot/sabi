@@ -24,6 +24,9 @@ const MAX_WASM_STACK_BYTES: usize = 64 << 20;
 /// Native stack kept for the runner's own frames under and above the program's.
 const HOST_STACK_MARGIN_BYTES: usize = 16 << 20;
 
+/// The native stack of a thread a program runs on.
+pub const PROGRAM_STACK_BYTES: usize = MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES;
+
 /// Named in every cached compilation. Raise it when a setting below changes what compiled code is valid.
 pub const SETTINGS_REVISION: u32 = 1;
 
@@ -263,6 +266,8 @@ pub struct State {
     pub memory_refused: bool,
     /// What each task left that the runner gave this program while it was paused, in the order they were run.
     pub tasks: Vec<TaskRun>,
+    /// How long the run waited at its pauses for its tasks, in all.
+    pub tasks_millis: u64,
 }
 
 /// A task as it ended: a paused program was kept, and an instance given what was kept did the task and stopped.
@@ -279,14 +284,15 @@ pub struct TaskRun {
 
 impl State {
     pub const fn new(wasi: Wasi, memory_limit_bytes: Option<u64>) -> Self {
-        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false, tasks: Vec::new() }
+        Self { wasi, memory_limit_bytes, memory_bytes: 0, memory_refused: false, tasks: Vec::new(), tasks_millis: 0 }
     }
 
     /// Takes on what the instance this program ran in before had come to: a growth of its memory refused there is
     /// one refused to the program, and the tasks run from it are the run's.
-    pub fn carry_on_from(&mut self, memory_refused: bool, tasks: Vec<TaskRun>) {
+    pub fn carry_on_from(&mut self, memory_refused: bool, tasks: Vec<TaskRun>, tasks_millis: u64) {
         self.memory_refused = self.memory_refused || memory_refused;
         self.tasks = tasks;
+        self.tasks_millis = tasks_millis;
     }
 }
 
@@ -300,6 +306,8 @@ pub struct Finished {
     pub memory_bytes: u64,
     /// What each task left that the program was given while paused.
     pub tasks: Vec<TaskRun>,
+    /// How long the run waited at its pauses for its tasks, in all.
+    pub tasks_millis: u64,
 }
 
 impl AsMut<Wasi> for State {
@@ -351,10 +359,9 @@ pub fn on_thread<T: Send + 'static>(
     body: impl FnOnce(&Engine, &Module) -> T + Send + 'static,
 ) -> Result<JoinHandle<T>, Fault> {
     let (engine, module) = (engine.clone(), module.clone());
-    let stack_bytes = MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES;
     let thread = thread::Builder::new()
         .name("program".to_string())
-        .stack_size(stack_bytes)
+        .stack_size(PROGRAM_STACK_BYTES)
         .spawn(move || body(&engine, &module));
     thread.map_err(|error| Fault::runner(format!("starting the program's thread: {error}")))
 }
@@ -366,9 +373,9 @@ fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry:
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let (started, store) = start(engine, module, store, limits, entry)?;
-    let State { mut wasi, memory_bytes, tasks, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, tasks, tasks_millis, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
-    Ok(Finished { stop, wasi, memory_bytes, tasks })
+    Ok(Finished { stop, wasi, memory_bytes, tasks, tasks_millis })
 }
 
 /// How an entry's call ended, as the run's stop.

@@ -23,6 +23,7 @@
 
 use std::env;
 use std::sync::Arc;
+use std::time::Instant;
 
 use wasmtime::{Engine, Instance, Module};
 
@@ -221,6 +222,7 @@ fn between(
         return Ok((store, instance));
     }
 
+    let began = Instant::now();
     let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
     match &parts.tasks {
         Tasks::Each(task) => {
@@ -237,6 +239,9 @@ fn between(
             store.data_mut().tasks.extend(runs);
         }
         Tasks::NoTask | Tasks::UnitsAt(_) => {}
+    }
+    if has_task {
+        store.data_mut().tasks_millis += u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     }
     match parts.instances {
         Instances::Same => Ok((store, instance)),

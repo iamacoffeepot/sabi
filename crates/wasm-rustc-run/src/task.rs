@@ -20,7 +20,7 @@
 //! `Impure`. A task that faults has no answer, which is recorded (`"event":"task-fault"`) and does not fail the
 //! run it was forked from.
 
-use crate::engine::{Limits, Stop, TaskRun};
+use crate::engine::{Limits, PROGRAM_STACK_BYTES, Stop, TaskRun};
 use crate::log::RunLog;
 use crate::parts::Tasks;
 use crate::snapshot::{Paused, Stepped};
@@ -31,7 +31,8 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use wasm_rustc_contracts::{
     AnalyseOutcome, AnalyseResult, Bodies, BodiesTask, Kind, LowerUnitTask, Ref, Tag, UnitIr, Units, UnitsTask, frame,
     tag_of, unframe,
@@ -132,13 +133,82 @@ pub fn units(
         .and_then(|answer| unframe::<Units>(&answer).ok())
         .map_or_else(Vec::new, |units| units.names);
 
-    let mut ran = vec![(split, Stop::Exited, world)];
+    let mut jobs = Vec::new();
     for name in names {
-        let lower = framed(&LowerUnitTask { name })?;
-        let (stop, world) = split_program.task(engine, module, &lower, limits, error())?;
-        ran.push((lower, stop, world));
+        jobs.push((framed(&LowerUnitTask { name })?, error()));
     }
+    let mut ran = vec![(split, Stop::Exited, world)];
+    ran.extend(each_on_threads(engine, module, &split_program, limits, jobs)?);
     Ok(ran)
+}
+
+/// The runner's own environment variable giving the most threads tasks are run on at once.
+const THREADS_VARIABLE: &str = "WASM_RUSTC_TASK_THREADS";
+
+/// The most threads tasks are run on at once when the environment does not say.
+const DEFAULT_THREADS: usize = 8;
+
+/// How many threads `tasks` tasks are run on: as many as the environment allows and the host has, and no more
+/// than there are tasks.
+fn threads_for(tasks: usize) -> usize {
+    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
+    let allowed = env::var(THREADS_VARIABLE).ok().and_then(|allowed| allowed.parse::<usize>().ok());
+    let host = thread::available_parallelism().map_or(1, usize::from);
+    allowed.unwrap_or(DEFAULT_THREADS).min(host).min(tasks).max(1)
+}
+
+/// A task to run: its artifact's framed bytes, and its instance's standard error.
+type Job = (Arc<[u8]>, Box<dyn Write + Send>);
+
+/// Runs each of `jobs` on the program `kept`, each in an instance of its own, several at once: every task as it
+/// ended, in the order of `jobs`. An instance shares nothing with another that either can change, so the order
+/// the tasks end in changes no answer.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when a thread cannot be started, a task's thread panics, or the kept program
+/// cannot be given to an instance.
+fn each_on_threads(
+    engine: &Engine,
+    module: &Module,
+    kept: &Paused,
+    limits: Limits,
+    jobs: Vec<Job>,
+) -> Result<Vec<Ran>, Fault> {
+    let tasks = jobs.len();
+    let threads = threads_for(tasks);
+    let waiting: Mutex<Vec<(usize, Job)>> = Mutex::new(jobs.into_iter().enumerate().rev().collect());
+    let done: Mutex<Vec<(usize, Result<Ran, Fault>)>> = Mutex::new(Vec::new());
+
+    let work = || {
+        loop {
+            let next = waiting.lock().map_or(None, |mut waiting| waiting.pop());
+            let Some((index, (task, error))) = next else {
+                return;
+            };
+            let ran = kept.task(engine, module, &task, limits, error).map(|(stop, world)| (task, stop, world));
+            if let Ok(mut done) = done.lock() {
+                done.push((index, ran));
+            }
+        }
+    };
+    let started: Result<(), Fault> = thread::scope(|scope| {
+        for _ in 0..threads {
+            let builder = thread::Builder::new().name("task".to_string()).stack_size(PROGRAM_STACK_BYTES);
+            builder
+                .spawn_scoped(scope, work)
+                .map_err(|error| Fault::runner(format!("starting a task's thread: {error}")))?;
+        }
+        Ok(())
+    });
+    started?;
+
+    let mut done = done.into_inner().map_err(|_| Fault::runner("the runner panicked while a task ran"))?;
+    if done.len() != tasks {
+        return Err(Fault::runner("the runner panicked while a task ran"));
+    }
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, ran)| ran).collect()
 }
 
 /// The bytes of the file a program wrote at `path` in `world`: none when there is no such file.
@@ -148,7 +218,8 @@ fn written(world: &mut Wasi, path: &str) -> Option<Vec<u8>> {
     files.written(node).ok().map(|bytes| bytes.clone())
 }
 
-/// Checks and records what the tasks of one run left, whose own result is `result`. The answers of one task at
+/// Checks and records what the tasks of one run left, whose own result is `result` and which waited
+/// `tasks_millis` for them. The answers of one task at
 /// one pause must be one artifact, and the one remembered under the task's key if one is; and when tasks lowered
 /// the crate's units, those must be the units of `result`.
 ///
@@ -164,6 +235,7 @@ pub fn settle(
     closure: &BTreeSet<Digest>,
     result: Digest,
     runs: Vec<TaskRun>,
+    tasks_millis: u64,
 ) -> Result<(), Fault> {
     if runs.is_empty() {
         return Ok(());
@@ -207,7 +279,7 @@ pub fn settle(
     let lowered: Vec<&Answered> = answered.iter().filter(|answered| answered.lowers).collect();
     let compared = same_units_as_the_run(store, result, &lowered)?;
     if let Compared::Same(units) = compared {
-        log.units_by_tasks(request, units).map_err(Fault::runner)?;
+        log.units_by_tasks(request, units, tasks_millis).map_err(Fault::runner)?;
     }
     Ok(())
 }
