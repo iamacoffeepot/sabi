@@ -8,9 +8,12 @@ mod check;
 mod engine;
 mod exec;
 mod log;
+mod parts;
 mod snapshot;
 mod view;
 mod wasi;
+#[cfg(test)]
+mod wasm_bytes;
 
 pub use log::{RunLog, json_text};
 
@@ -18,6 +21,7 @@ pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
 use engine::{Limits, Stop};
+use parts::Entry;
 use snapshot::Second;
 use std::env;
 use std::fmt;
@@ -157,6 +161,8 @@ pub(crate) struct Ran {
     pub load: Load,
     /// How the program's state was come by.
     pub start: Start,
+    /// How the run was driven: whole, or in parts.
+    pub entry: Entry,
 }
 
 /// How a run's program state began.
@@ -172,22 +178,30 @@ pub(crate) enum Start {
 #[must_use]
 pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
     let log = RunLog::of(store);
-    if mode == Mode::Remembered {
+    // A run in parts is there to be compared with what the log holds, never to be answered from it.
+    let in_parts = parts::asked();
+    let consults_log = mode == Mode::Remembered || in_parts;
+    let remembered = if consults_log {
         match log.remembered(request.program, request.input) {
-            Ok(Some(result)) if store.has(result) => {
-                let recorded = log.memoized(request, result);
-                return recorded
-                    .map_or_else(|error| Outcome::Fault(Fault::runner(error)), |()| Outcome::Memoized { result });
-            }
-            Ok(_) => {}
+            Ok(remembered) => remembered,
             Err(error) => return Outcome::Fault(Fault::runner(error)),
         }
+    } else {
+        None
+    };
+    if !in_parts
+        && let Some(result) = remembered
+        && store.has(result)
+    {
+        let recorded = log.memoized(request, result);
+        return recorded.map_or_else(|error| Outcome::Fault(Fault::runner(error)), |()| Outcome::Memoized { result });
     }
 
     let started = Instant::now();
     let attempt = attempt(store, request, mode);
     let elapsed_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
+    let attempt = attempt.and_then(|ran| same_as_remembered(ran, remembered));
     let (outcome, recorded) = match attempt {
         Ok(ran) => {
             let outcome = Outcome::Transition {
@@ -205,6 +219,18 @@ pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
     match recorded {
         Ok(()) => outcome,
         Err(error) => Outcome::Fault(Fault::runner(error)),
+    }
+}
+
+/// A run in parts that gave another result than the log holds for its program and input is a fault: the program
+/// does not pause and go on cleanly. Every other run passes.
+fn same_as_remembered(ran: Ran, remembered: Option<Digest>) -> Result<Ran, Fault> {
+    match remembered {
+        Some(remembered) if ran.entry.is_in_parts() && remembered != ran.result => {
+            let detail = format!("taken in parts it gave {} and the result remembered is {remembered}", ran.result);
+            Err(Fault::new(FaultReason::Impure, detail))
+        }
+        _ => Ok(ran),
     }
 }
 
@@ -302,6 +328,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let engine = engine::engine(limits)?;
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
+    let entry = parts::entry_for(&module)?;
 
     let (output, error) = RunLog::of(store).output_files(request).map_err(Fault::runner)?;
     let session_error = error.try_clone().map_err(Fault::runner)?;
@@ -326,12 +353,12 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     let (start, (stop, mut wasi, memory_bytes)) = match snapshot {
         Some(snapshot) => {
             let set = snapshot.set();
-            match snapshot::run(&engine, &module, snapshot, wasi, limits)? {
+            match snapshot::run(&engine, &module, snapshot, wasi, limits, entry.clone())? {
                 Second::Stopped(stop, wasi, memory_bytes) => (Start::Snapshot(set), (stop, wasi, memory_bytes)),
                 Second::Bound(fault) => return Err(Unfinished::Bound { set, fault }),
             }
         }
-        None => (Start::Fresh, engine::run(&engine, &module, wasi, limits)?),
+        None => (Start::Fresh, engine::run(&engine, &module, wasi, limits, entry.clone())?),
     };
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
@@ -340,7 +367,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     }
 
     let result = check::accept(store, view.left(wasi.into_files()), &closure, request.result_kind)?;
-    Ok(Ran { result, wall_millis, memory_bytes, load, start })
+    Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 
 /// A store error while fetching the program or the input: missing as the contract names it, else the runner's own.

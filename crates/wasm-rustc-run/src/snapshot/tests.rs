@@ -5,11 +5,10 @@ use super::globals::declared_mutable_globals;
 use super::restore::Restore;
 use super::{Made, PAGE_BYTES, bound, instantiate, memory, take};
 use crate::engine::{self, Limits};
-use crate::wasi::{Files, Wasi};
+use crate::wasm_bytes::{module, name, quiet_world, section, signed, unsigned};
 use crate::{Fault, FaultReason};
 use std::env;
 use std::fs;
-use std::io;
 use std::path::PathBuf;
 use wasm_rustc_contracts::TAG_BYTES;
 use wasm_rustc_digest::Digest;
@@ -28,45 +27,6 @@ fn scratch(name: &str) -> PathBuf {
     directory
 }
 
-fn unsigned(mut value: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    loop {
-        let low = (value & 0x7f) as u8;
-        value >>= 7;
-        if value == 0 {
-            bytes.push(low);
-            return bytes;
-        }
-        bytes.push(low | 0x80);
-    }
-}
-
-fn signed(mut value: i64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    loop {
-        let low = u8::try_from(value & 0x7f).unwrap();
-        value >>= 7;
-        let done = (value == 0 && low & 0x40 == 0) || (value == -1 && low & 0x40 != 0);
-        if done {
-            bytes.push(low);
-            return bytes;
-        }
-        bytes.push(low | 0x80);
-    }
-}
-
-fn name(text: &str) -> Vec<u8> {
-    [unsigned(text.len() as u64), text.as_bytes().to_vec()].concat()
-}
-
-fn section(id: u8, body: &[u8]) -> Vec<u8> {
-    [vec![id], unsigned(body.len() as u64), body.to_vec()].concat()
-}
-
-fn module(sections: &[Vec<u8>]) -> Vec<u8> {
-    [b"\0asm\x01\0\0\0".to_vec(), sections.concat()].concat()
-}
-
 /// One memory of one wasm page, exported; one mutable `i32` global `g`, exported; and a data segment of three
 /// bytes on [`DATA_PAGE`], so a fresh instance's memory is not all zeros.
 fn state_module() -> Vec<u8> {
@@ -76,10 +36,6 @@ fn state_module() -> Vec<u8> {
     let offset = i64::try_from(DATA_PAGE * PAGE_BYTES).unwrap();
     let data = [vec![1, 0x00, 0x41], signed(offset), vec![0x0b], name("xyz")].concat();
     module(&[section(5, &memories), section(6, &globals), section(7, &exports), section(11, &data)])
-}
-
-fn quiet_world() -> Wasi {
-    Wasi::new(Files::new(), Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()))
 }
 
 #[test]

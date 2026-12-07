@@ -7,12 +7,18 @@
 //! A runner may instead run it in two steps (a library-set snapshot): [`rp_analyse_prepare`] on a world whose
 //! `/in/input` is a `LibrarySet`, after which the program has returned and nothing is on its stack, then `__main_void`,
 //! the `main` below, on a crate's world, in an instance given the memory the first step left.
+//!
+//! A runner may also take the compilation in parts: [`rp_analyse_run_until`] in place of `main`, which runs `main`
+//! up to a callback of upstream's driver and returns with the compilation paused there and nothing on the program's
+//! stack, then [`rp_analyse_resume_until`], as often as it pauses again. The result is the one `main` writes.
 
 // The crates this links are the compiler's own.
 #![feature(rustc_private)]
 
 use std::path::Path;
 use std::process::ExitCode;
+#[cfg(rp_fills)]
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use wasm_rustc_analyse_driver::program;
 use wasm_rustc_program::Run;
@@ -22,6 +28,11 @@ use wasm_rustc_program::Run;
 const SCRATCH: &str = "/out/scratch";
 
 fn main() -> ExitCode {
+    #[cfg(rp_fills)]
+    if let Some(pause) = pause_named(UNTIL.load(Ordering::Relaxed)) {
+        return ExitCode::from(status(program::run_until(&Run::contract(), Path::new(SCRATCH), pause)));
+    }
+
     match program::run(&Run::contract(), Path::new(SCRATCH)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(fault) => {
@@ -42,4 +53,82 @@ pub extern "C" fn rp_analyse_prepare() -> i32 {
             1
         }
     }
+}
+
+/// A whole call's worth of a run taken in parts ended at the run's end: the result is written.
+#[cfg(rp_fills)]
+const FINISHED: u8 = 0;
+
+/// A call of a run taken in parts ended at the pause it was asked for.
+#[cfg(rp_fills)]
+const PAUSED: u8 = 1;
+
+/// A call of a run taken in parts failed, with the reason on standard error.
+#[cfg(rp_fills)]
+const FAULT: u8 = 2;
+
+/// What [`UNTIL`] holds when `main` runs to the run's end, and what [`rp_analyse_resume_until`] is given to go on
+/// to it.
+#[cfg(rp_fills)]
+const TO_THE_END: u32 = 0;
+
+/// The number of the pause `main` runs to: [`TO_THE_END`] unless [`rp_analyse_run_until`] named one.
+#[cfg(rp_fills)]
+static UNTIL: AtomicU32 = AtomicU32::new(TO_THE_END);
+
+/// The pause a number names to the two entries below: 1 is after expansion and 2 after analysis.
+#[cfg(rp_fills)]
+fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
+    use wasm_rustc_analyse_driver::pause::Pause;
+
+    match number {
+        1 => Some(Pause::AfterExpansion),
+        2 => Some(Pause::AfterAnalysis),
+        _ => None,
+    }
+}
+
+/// What a call of a run taken in parts returns.
+#[cfg(rp_fills)]
+fn status(progress: Result<program::Progress, program::Fault>) -> u8 {
+    match progress {
+        Ok(program::Progress::Finished) => FINISHED,
+        Ok(program::Progress::Paused) => PAUSED,
+        Err(fault) => {
+            eprintln!("analyse: {fault}");
+            FAULT
+        }
+    }
+}
+
+/// Runs `main` up to the pause `pause` names. [`PAUSED`] when it paused there; [`FINISHED`] when the run ended
+/// first, as a run does that stops early; [`FAULT`] when it failed or `pause` names none.
+///
+/// The run starts through the program's own start and not through a call of its own, so that the standard
+/// library's runtime is as a whole run has it: a panic names the thread `main`, as a whole run's does.
+#[cfg(rp_fills)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rp_analyse_run_until(pause: u32) -> i32 {
+    if pause_named(pause).is_none() {
+        eprintln!("analyse: no pause is numbered {pause}");
+        return i32::from(FAULT);
+    }
+    UNTIL.store(pause, Ordering::Relaxed);
+    program::start()
+}
+
+/// Goes on with the paused compilation: to the pause `pause` names, or to its end when `pause` is 0. The statuses
+/// are those of [`rp_analyse_run_until`].
+#[cfg(rp_fills)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rp_analyse_resume_until(pause: u32) -> i32 {
+    let onward = match (pause, pause_named(pause)) {
+        (TO_THE_END, _) => program::Onward::ToTheEnd,
+        (_, Some(pause)) => program::Onward::Until(pause),
+        (_, None) => {
+            eprintln!("analyse: no pause is numbered {pause}");
+            return i32::from(FAULT);
+        }
+    };
+    i32::from(status(program::resume(&Run::contract(), onward)))
 }
