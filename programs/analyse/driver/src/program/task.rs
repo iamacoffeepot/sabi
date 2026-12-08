@@ -83,10 +83,26 @@ pub fn task(run: &Run) -> Result<(), Fault> {
 /// The name, under `/in`, of the checked bodies a runner gives a task that compares them.
 const GIVEN_CHECKED: &str = "checked";
 
-/// Runs `look` inside the paused compilation. A panic of the compiler is the task's failure and not the program's
-/// end, so that the runner hears a status.
+/// Runs `look` inside the paused compilation, with the crate lowered to HIR. A panic of the compiler is the task's
+/// failure and not the program's end, so that the runner hears a status.
+///
+/// Lowering a crate makes definitions and expansions, and what tells two like expansions apart is the order they
+/// were made in. Upstream lowers an item when something first asks for it, and the first thing its analysis asks
+/// for is every item of the crate, in the crate's order. A task would ask for something else first, so every task
+/// begins as the analysis does: its instance then holds the definitions and expansions every other task holds,
+/// and the ones the compilation has once it goes on to analysis.
+///
+/// The lowering is the task's own, done in its instance and dropped with it. The paused compilation is kept as
+/// upstream has it at the pause, where a compilation after expansion has lowered nothing: one that is never
+/// analysed never lowers its crate, and what upstream does before analysis still finds the crate as it was parsed.
 fn looking<T>(look: impl for<'tcx> FnOnce(TyCtxt<'tcx>) -> T) -> Result<T, Fault> {
-    let looked = panic::catch_unwind(AssertUnwindSafe(|| rustc_interface::pause::enter(|_, tcx| look(tcx))));
+    let lowered_then_look = || {
+        rustc_interface::pause::enter(|_, tcx| {
+            tcx.ensure_done().hir_crate_items(());
+            look(tcx)
+        })
+    };
+    let looked = panic::catch_unwind(AssertUnwindSafe(lowered_then_look));
     looked.map_err(|_| Fault::NotCarried("the compiler panicked in a task".to_owned()))
 }
 

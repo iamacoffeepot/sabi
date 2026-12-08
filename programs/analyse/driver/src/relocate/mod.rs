@@ -25,9 +25,9 @@
 //! definition or an expansion of the crate itself is looked up by its name, so the reader must hold the crate
 //! as the writer did: expanded, and lowered to HIR in the same order. Lowering makes definitions (a lifetime the
 //! source left out) and expansions (the `?` operator's), and where two expansions are alike in everything, as
-//! those of one macro's repeated output are, only the order they were made in tells them apart. A compilation
-//! paused after expansion has lowered its crate for that reason (`crate::pause`), so every instance given it
-//! holds the same.
+//! those of one macro's repeated output are, only the order they were made in tells them apart. Every task
+//! lowers the crate first for that reason, by the call upstream's analysis makes first (`crate::program::task`),
+//! so every instance that writes or reads holds the same.
 
 mod decode;
 mod encode;
