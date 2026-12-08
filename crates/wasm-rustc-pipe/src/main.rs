@@ -107,6 +107,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "CLI binary prints to stdout/stderr")]
 
+mod graph;
 mod native;
 mod natives;
 mod reactor;
@@ -589,6 +590,17 @@ fn describe_libraries(words: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let words: Vec<String> = env::args().skip(1).collect();
+    if words.first().is_some_and(|command| command == "graph") {
+        let outcome = graph::GraphArguments::parse(&words[1..], default_mode())
+            .and_then(|arguments| graph::run_graph(&arguments));
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("wasm-rustc-pipe: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     if words.first().is_some_and(|command| command == "libraries") {
         return match describe_libraries(&words[1..]) {
             Ok(()) => ExitCode::SUCCESS,
