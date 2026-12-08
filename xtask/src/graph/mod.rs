@@ -24,6 +24,7 @@ use sabi_store::Store;
 
 use crate::command::workspace_root;
 use crate::toml_lite;
+use crate::verify;
 
 const DEFAULT_TARGET: &str = "wasm32-wasip1";
 
@@ -182,6 +183,23 @@ fn find_pipe_binary(repo_root: &Path, explicit: Option<&Path>) -> PathBuf {
     PathBuf::from("sabi-pipe")
 }
 
+fn resolve_programs_path(repo_root: &Path, store_path: &Path, arguments: &GraphArgs) -> Result<PathBuf, String> {
+    let candidate = if let Some(path) = &arguments.programs {
+        path.clone()
+    } else {
+        let default_path = repo_root.join("build/verify").join(format!("programs-{}.txt", arguments.target));
+        if default_path.is_file() {
+            default_path
+        } else {
+            fs::create_dir_all(store_path)
+                .map_err(|error| format!("cannot create {}: {error}", store_path.display()))?;
+            verify::build_host_tools(repo_root)?;
+            verify::prepare_programs_file(repo_root, store_path, &repo_root.join("build/verify"), &arguments.target)?
+        }
+    };
+    fs::canonicalize(&candidate).map_err(|error| format!("cannot access {}: {error}", candidate.display()))
+}
+
 pub fn run(arguments: &GraphArgs) -> Result<(), String> {
     let repo_root = workspace_root()?;
     fs::create_dir_all(&arguments.work_dir)
@@ -190,18 +208,12 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
     let manifest_path = fs::canonicalize(&arguments.manifest_path)
         .map_err(|error| format!("cannot access {}: {error}", arguments.manifest_path.display()))?;
 
-    let programs_candidate = arguments
-        .programs
-        .clone()
-        .unwrap_or_else(|| repo_root.join("build/verify").join(format!("programs-{}.txt", arguments.target)));
-    let programs_path = fs::canonicalize(&programs_candidate)
-        .map_err(|error| format!("cannot access {}: {error}", programs_candidate.display()))?;
-
     let store_path = arguments
         .store
         .clone()
         .or_else(|| env::var_os("SABI_STORE").map(PathBuf::from))
         .unwrap_or_else(|| repo_root.join("build/store"));
+    let programs_path = resolve_programs_path(&repo_root, &store_path, arguments)?;
     let store = Store::at(&store_path);
     let sysroot_libraries = parse_libraries_from_programs(&programs_path)?;
     let toolchain = arguments.toolchain.clone().or_else(|| read_toolchain_channel(&repo_root));

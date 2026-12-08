@@ -7,8 +7,6 @@ on:
       - "web/**"
       - "crates/sabi-web/**"
       - ".github/workflows/pages.yml"
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -41,7 +39,7 @@ jobs:
       - name: Assemble static site with prebuilt release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name || 'v0.1.0-rc1' }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.1.0-rc1' }}
         run: |
           mkdir -p _site/assets
           cp -r web/* _site/

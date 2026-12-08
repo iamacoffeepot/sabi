@@ -1,0 +1,445 @@
+name: Nightly Release Gates
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if HEAD already has a nightly release"
+        type: boolean
+        default: true
+      skip_ui:
+        description: "Skip upstream tests/ui shards (for quick dry-runs only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check-needed:
+    name: Check if nightly needed
+    runs-on: ubuntu-latest
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            echo "Force requested; running nightly."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          HEAD_SHA="${{ github.sha }}"
+          MATCHING=$(git tag -l 'nightly-*' --points-at "$HEAD_SHA" | head -n 1 || true)
+          if [ -n "$MATCHING" ]; then
+            echo "HEAD $HEAD_SHA already tagged by $MATCHING; skipping nightly."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commits since last nightly; proceeding."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-analyse:
+    name: Build analyse.wasm + sysroot
+    needs: [check-needed]
+    if: needs.check-needed.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain and Wasm targets
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown wasm32-wasip1
+
+      - name: Cache upstream rust source
+        uses: actions/cache@v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+
+      - name: Cache factory target
+        uses: actions/cache@v4
+        with:
+          path: |
+            factory/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: factory-target-${{ hashFiles('upstreams.toml', 'patches/rust/**', 'programs/analyse/**', 'crates/**', 'factory/Cargo.lock') }}
+          restore-keys: |
+            factory-target-
+
+      - name: Fetch rust upstream and build sysroot + analyse.wasm
+        run: |
+          cargo xtask fetch rust
+          cargo xtask build sysroot
+          cargo xtask build analyse
+
+      - name: Stage compressed analyse.wasm and compiler sysroot
+        run: |
+          mkdir -p dist/analyse
+          gzip -9 -c build/programs/analyse.wasm > dist/analyse/analyse.wasm.gz
+          tar --zstd -cf dist/analyse/compiler-sysroot.tar.zst -C build/sysroots wasm32-wasip1-compiler
+          ls -lh dist/analyse/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phase1-analyse
+          path: dist/analyse/
+          retention-days: 2
+
+  build-emit:
+    name: Build & test emit.wasm
+    needs: [check-needed]
+    if: needs.check-needed.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: actions/cache@v4
+        with:
+          path: upstream/clif-to-wasm
+          key: upstream-clif-to-wasm-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: |
+            . -> target
+            programs/emit -> programs/emit/target
+      - run: |
+          cargo xtask fetch clif-to-wasm
+          cargo xtask prepare emit
+          cargo test --manifest-path programs/emit/Cargo.toml --locked
+          cargo xtask build emit
+          mkdir -p dist/emit
+          gzip -9 -c build/programs/emit.wasm > dist/emit/emit.wasm.gz
+          ls -lh dist/emit/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phase1-emit
+          path: dist/emit/
+          retention-days: 2
+
+  build-link:
+    name: Build & test link.wasm
+    needs: [check-needed]
+    if: needs.check-needed.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: actions/cache@v4
+        with:
+          path: upstream/wild
+          key: upstream-wild-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: |
+            . -> target
+            programs/link -> programs/link/target
+      - run: |
+          cargo xtask fetch wild
+          cargo xtask prepare link
+          cargo test --manifest-path programs/link/Cargo.toml --locked
+          cargo xtask build link
+          mkdir -p dist/link
+          gzip -9 -c build/programs/link.wasm > dist/link/link.wasm.gz
+          ls -lh dist/link/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phase1-link
+          path: dist/link/
+          retention-days: 2
+
+  gate-core:
+    name: Gate Core (surface + corpus + web)
+    needs: [build-analyse, build-emit, build-link]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs and compiler sysroot
+        run: |
+          mkdir -p build/programs build/sysroots
+          gzip -dc dist/in/analyse.wasm.gz > build/programs/analyse.wasm
+          gzip -dc dist/in/emit.wasm.gz > build/programs/emit.wasm
+          gzip -dc dist/in/link.wasm.gz > build/programs/link.wasm
+          tar --zstd -xf dist/in/compiler-sysroot.tar.zst -C build/sysroots
+      - name: Run core verification gates
+        run: |
+          cargo xtask verify browser-surface
+          cargo xtask verify corpus
+          cargo xtask verify macro-simd
+          cargo xtask verify metadata-library
+      - name: Build web release assets and manifest
+        run: |
+          cargo xtask build web
+          mkdir -p dist/web
+          cp build/web/assets/sysroot.bundle.gz dist/web/
+          cp build/web/assets/codec.wasm dist/web/
+          cp build/web/assets/manifest.json dist/web/
+          ls -lh dist/web/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phase2-web
+          path: dist/web/
+          retention-days: 2
+
+  gate-tree:
+    name: Gate Tree (17-crate + speed)
+    needs: [build-analyse, build-emit, build-link]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: actions/cache@v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs and compiler sysroot
+        run: |
+          mkdir -p build/programs build/sysroots
+          gzip -dc dist/in/analyse.wasm.gz > build/programs/analyse.wasm
+          gzip -dc dist/in/emit.wasm.gz > build/programs/emit.wasm
+          gzip -dc dist/in/link.wasm.gz > build/programs/link.wasm
+          tar --zstd -xf dist/in/compiler-sysroot.tar.zst -C build/sysroots
+          cargo xtask fetch rust
+      - name: Run 17-crate tree and speed verification
+        run: |
+          cargo xtask verify tree
+          cargo xtask verify speed
+
+  gate-crates:
+    name: Gate Crates (${{ matrix.label }})
+    needs: [build-analyse, build-emit, build-link]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: simd-bench (+simd128)
+            member: simd-bench
+            extra: "--simd128"
+          - label: simd-bench (scalar)
+            member: simd-bench
+            extra: ""
+          - label: compress-parse
+            member: compress-parse
+            extra: ""
+          - label: jiff-text
+            member: jiff-text
+            extra: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs and compiler sysroot
+        run: |
+          mkdir -p build/programs build/sysroots
+          gzip -dc dist/in/analyse.wasm.gz > build/programs/analyse.wasm
+          gzip -dc dist/in/emit.wasm.gz > build/programs/emit.wasm
+          gzip -dc dist/in/link.wasm.gz > build/programs/link.wasm
+          tar --zstd -xf dist/in/compiler-sysroot.tar.zst -C build/sysroots
+      - name: Run differential crates.io workload
+        run: python3 tools/crates-verify.py --member ${{ matrix.member }} ${{ matrix.extra }} --jobs 4
+
+  gate-ui-run-pass:
+    name: Gate UI run-pass (${{ matrix.shard }}/5)
+    needs: [build-analyse, build-emit, build-link]
+    if: github.event.inputs.skip_ui != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: actions/cache@v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs and compiler sysroot
+        run: |
+          mkdir -p build/programs build/sysroots
+          gzip -dc dist/in/analyse.wasm.gz > build/programs/analyse.wasm
+          gzip -dc dist/in/emit.wasm.gz > build/programs/emit.wasm
+          gzip -dc dist/in/link.wasm.gz > build/programs/link.wasm
+          tar --zstd -xf dist/in/compiler-sysroot.tar.zst -C build/sysroots
+          cargo xtask fetch rust
+      - name: Run sharded upstream tests/ui run-pass
+        run: cargo xtask verify ui run-pass --shard ${{ matrix.shard }}/5 --jobs 4
+
+  gate-ui-front-end:
+    name: Gate UI front-end (${{ matrix.shard }}/5)
+    needs: [build-analyse, build-emit, build-link]
+    if: github.event.inputs.skip_ui != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - uses: actions/cache@v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs and compiler sysroot
+        run: |
+          mkdir -p build/programs build/sysroots
+          gzip -dc dist/in/analyse.wasm.gz > build/programs/analyse.wasm
+          gzip -dc dist/in/emit.wasm.gz > build/programs/emit.wasm
+          gzip -dc dist/in/link.wasm.gz > build/programs/link.wasm
+          tar --zstd -xf dist/in/compiler-sysroot.tar.zst -C build/sysroots
+          cargo xtask fetch rust
+      - name: Run sharded upstream tests/ui front-end
+        run: cargo xtask verify ui front-end --shard ${{ matrix.shard }}/5 --jobs 4
+
+  publish-nightly:
+    name: Publish nightly prerelease
+    needs: [gate-core, gate-tree, gate-crates, gate-ui-run-pass, gate-ui-front-end]
+    if: >-
+      always() &&
+      needs.gate-core.result == 'success' &&
+      needs.gate-tree.result == 'success' &&
+      needs.gate-crates.result == 'success' &&
+      (needs.gate-ui-run-pass.result == 'success' || needs.gate-ui-run-pass.result == 'skipped') &&
+      (needs.gate-ui-front-end.result == 'success' || needs.gate-ui-front-end.result == 'skipped')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: phase2-web
+          path: dist/release
+      - name: Publish dated nightly prerelease and prune old nightlies
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UI_SKIPPED: ${{ github.event.inputs.skip_ui || 'false' }}
+        run: |
+          rm -f dist/release/compiler-sysroot.tar.zst
+          (cd dist/release && sha256sum analyse.wasm.gz emit.wasm.gz link.wasm.gz sysroot.bundle.gz codec.wasm manifest.json > SHA256SUMS.txt)
+
+          DATE_TAG="nightly-$(date -u +%Y-%m-%d)"
+          SHORT_SHA=$(git rev-parse --short=7 "${{ github.sha }}")
+          if gh release view "$DATE_TAG" >/dev/null 2>&1; then
+            TAG="${DATE_TAG}-${SHORT_SHA}"
+          else
+            TAG="$DATE_TAG"
+          fi
+
+          UI_STATUS="Passed (5+5 shards across full run-pass & front-end suites)"
+          if [ "$UI_SKIPPED" = "true" ]; then
+            UI_STATUS="Skipped via manual workflow_dispatch dry-run"
+          fi
+
+          {
+            echo "# Sabi \`$TAG\`"
+            echo ""
+            echo "Automated gated nightly build from \`${{ github.sha }}\`."
+            echo ""
+            echo "> **Trademark Notice:** Sabi is an independent project. It builds on upstream Rust compiler source code licensed under MIT/Apache-2.0 and is not affiliated with or endorsed by the Rust Foundation."
+            echo ""
+            echo "## Passing Release Gates"
+            echo '- **Program unit suites:** `programs/emit` (210+ unit & lowering tests) and `programs/link` (27 unit tests)'
+            echo '- **Core parity:** `verify browser-surface` (`wasi_only=true`), `verify corpus` (95 differential cases + `pipeline-twice` + break canaries), `verify macro-simd`, `verify metadata-library`'
+            echo '- **Real-world workspaces:** `verify tree` (17-crate `regex`/`serde`/`serde_derive`/`serde_json`/`hashbrown`) + `verify speed`'
+            echo '- **Expanded SIMD & crates.io differential suite:** `simd-bench` (`+simd128` & scalar: `wide`, `glam`, `memchr`, `blake3`, `crc32fast`, `base64`), `compress-parse` (`flate2`, `pulldown-cmark`, `toml`, `petgraph`, `indexmap`), `jiff-text` (`jiff`, `unicode-segmentation`, `aho-corasick`, `serde_json`)'
+            echo "- **Upstream \`tests/ui\`:** $UI_STATUS"
+            echo ""
+            echo "## SHA-256 Checksums"
+            echo '```text'
+            cat dist/release/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "To promote this exact build without rebuilding, run the **Promote Release** workflow with \`source_tag=$TAG\`."
+          } > /tmp/nightly-notes.md
+
+          gh release create "$TAG"             --target "${{ github.sha }}"             --prerelease             --title "Sabi $TAG"             --notes-file /tmp/nightly-notes.md             dist/release/analyse.wasm.gz             dist/release/emit.wasm.gz             dist/release/link.wasm.gz             dist/release/sysroot.bundle.gz             dist/release/codec.wasm             dist/release/manifest.json             dist/release/SHA256SUMS.txt
+
+          # Retain the 14 newest nightly-* prereleases
+          OLD_TAGS=$(gh release list --limit 100 --json tagName,isPrerelease             --jq '[.[] | select(.isPrerelease and (.tagName | startswith("nightly-")))] | .[14:] | .[].tagName')
+          for old in $OLD_TAGS; do
+            echo "Pruning old nightly release: $old"
+            gh release delete "$old" --yes --cleanup-tag || true
+          done

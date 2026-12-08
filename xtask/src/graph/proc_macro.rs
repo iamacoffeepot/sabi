@@ -122,7 +122,7 @@ pub fn build_proc_macros(
         }
 
         let manifest = format!(
-            "[package]\nname = \"pm-libs-{cname}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\n{}\n",
+            "[package]\nname = \"pm-libs-{cname}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\n{}\n",
             dep_lines.join("\n")
         );
         fs::write(libs_ws.join("Cargo.toml"), manifest)

@@ -1,0 +1,15 @@
+[package]
+name = "compress-parse"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bumpalo = "3.17"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+indexmap = { version = "2.9", features = ["serde"] }
+petgraph = { version = "0.8", default-features = false, features = ["graphmap", "stable_graph"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { version = "1.0", features = ["derive"] }
+smallvec = "1.15"
+toml = "0.8"
