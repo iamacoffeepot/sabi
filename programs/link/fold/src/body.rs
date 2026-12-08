@@ -10,6 +10,7 @@ use crate::Refusal;
 use crate::leb;
 use wasmparser::BinaryReader;
 use wasmparser::FunctionBody;
+use wasmparser::MemArgTarget;
 use wasmparser::Operator;
 
 /// A body written again at shortest length, with its function indices held apart.
@@ -18,6 +19,201 @@ pub struct Template {
     pub bytes: Vec<u8>,
     /// Where each function index goes, in order.
     pub cuts: Vec<Cut>,
+    /// Each `call_indirect` of table 0 whose slot is a constant, in order (`direct.rs`).
+    pub indirect: Vec<IndirectSite>,
+    /// Whether the body has an instruction that writes a table: `table.set`, `table.grow`, `table.copy`,
+    /// `table.init` or `table.fill`.
+    pub writes_table: bool,
+    /// The body's control instructions and branches in order, for `blocks.rs` to unwrap its blocks nothing branches
+    /// to as the body is written; empty when it has none, or has an instruction whose labels the unwrap does not
+    /// follow (exception handling, the reference branches), which `blocks.rs` writes as it came.
+    pub control: Vec<Control>,
+}
+
+/// A control instruction or branch of a body.
+pub struct Control {
+    /// Where in [`Template::bytes`] the instruction starts, and where it ends.
+    pub from: usize,
+    pub to: usize,
+    pub kind: ControlKind,
+    /// A `block` nothing branches to, or its `end`: unwrapped as the body is written.
+    pub gone: bool,
+}
+
+/// What a control instruction does to the frames.
+pub enum ControlKind {
+    /// `block`: a frame a branch to which goes to its end.
+    Block,
+    /// `loop` or `if`: a frame that is never unwrapped.
+    Frame,
+    Else,
+    End,
+    /// `br` (0x0c) or `br_if` (0x0d), its opcode and the depth it names.
+    Branch(u8, u32),
+    /// `br_table`: every depth it names, the default last.
+    Table(Vec<u32>),
+}
+
+/// The control instructions of a body, recorded as it is walked, and the frames open, to know whether a `block`
+/// nothing branches to closes.
+#[derive(Default)]
+struct Frames {
+    recorded: Vec<Control>,
+    /// Each frame but the function's: whether a `block` opened it, whether a branch names it, and where its opening
+    /// instruction is in the record.
+    open: Vec<(bool, bool, usize)>,
+    untargeted: bool,
+    /// An instruction whose labels the unwrap does not follow.
+    unfollowed: bool,
+}
+
+impl Frames {
+    fn step(&mut self, operator: &Operator<'_>, from: usize, to: usize) {
+        let here = self.recorded.len();
+        let mut gone = false;
+        let kind = match operator {
+            Operator::Block { .. } => {
+                self.open.push((true, false, here));
+                ControlKind::Block
+            }
+            Operator::Loop { .. } | Operator::If { .. } => {
+                self.open.push((false, false, here));
+                ControlKind::Frame
+            }
+            Operator::Else => ControlKind::Else,
+            Operator::End => {
+                if let Some((true, false, opened)) = self.open.pop() {
+                    self.recorded[opened].gone = true;
+                    gone = true;
+                }
+                self.untargeted |= gone;
+                ControlKind::End
+            }
+            Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+                self.branch(*relative_depth);
+                let opcode = match operator {
+                    Operator::Br { .. } => BR,
+                    _ => BR_IF,
+                };
+                ControlKind::Branch(opcode, *relative_depth)
+            }
+            Operator::BrTable { targets } => {
+                let mut depths = Vec::with_capacity(targets.len() as usize + 1);
+                for depth in targets.targets() {
+                    match depth {
+                        Ok(depth) => depths.push(depth),
+                        Err(_) => self.unfollowed = true,
+                    }
+                }
+                depths.push(targets.default());
+                for depth in &depths {
+                    self.branch(*depth);
+                }
+                ControlKind::Table(depths)
+            }
+            Operator::Try { .. }
+            | Operator::TryTable { .. }
+            | Operator::Delegate { .. }
+            | Operator::Rethrow { .. }
+            | Operator::BrOnNull { .. }
+            | Operator::BrOnNonNull { .. }
+            | Operator::BrOnCast { .. }
+            | Operator::BrOnCastFail { .. } => {
+                self.unfollowed = true;
+                return;
+            }
+            _ => return,
+        };
+        self.recorded.push(Control { from, to, kind, gone });
+    }
+
+    /// A branch to the frame `depth` levels out; past the open ones it is the function's.
+    fn branch(&mut self, depth: u32) {
+        let place = self.open.len().checked_sub(1 + depth as usize);
+        if let Some(place) = place {
+            self.open[place].1 = true;
+        }
+    }
+
+    /// What the template keeps: the record when a block nothing branches to may be unwrapped.
+    fn kept(self) -> Vec<Control> {
+        let unwraps = self.untargeted && !self.unfollowed;
+        match unwraps {
+            true => self.recorded,
+            false => Vec::new(),
+        }
+    }
+}
+
+const BR: u8 = 0x0c;
+const BR_IF: u8 = 0x0d;
+
+/// A `call_indirect` of table 0 whose slot the instructions just before it make a constant.
+#[derive(Clone, Copy)]
+pub struct IndirectSite {
+    /// Where in [`Template::bytes`] the instructions that make the slot start.
+    pub from: usize,
+    /// Where in [`Template::bytes`] the `call_indirect` ends.
+    pub to: usize,
+    /// The type the call names.
+    pub type_index: u32,
+    pub slot: Slot,
+}
+
+/// How a constant slot is made.
+#[derive(Clone, Copy)]
+pub enum Slot {
+    /// `i32.const slot`.
+    Constant(u32),
+    /// `i32.const address; i32.load offset`: the slot is the word at this address, `address + offset`.
+    Loaded(u32),
+}
+
+/// What an instruction just before a `call_indirect` may say about its slot.
+#[derive(Clone, Copy)]
+enum Recent {
+    Other,
+    Constant { value: u32, from: usize },
+    Load { offset: u64 },
+}
+
+impl Recent {
+    fn of(operator: &Operator<'_>, from: usize) -> Self {
+        match operator {
+            Operator::I32Const { value } => Recent::Constant { value: *value as u32, from },
+            Operator::I32Load { memarg } if memarg.target == MemArgTarget::Memory(0) => {
+                Recent::Load { offset: memarg.offset }
+            }
+            _ => Recent::Other,
+        }
+    }
+}
+
+impl IndirectSite {
+    /// The site of a `call_indirect` that ends at `to`, after the two instructions `recent`.
+    fn ending(recent: [Recent; 2], type_index: u32, to: usize) -> Option<Self> {
+        let (from, slot) = match recent {
+            [_, Recent::Constant { value, from }] => (from, Slot::Constant(value)),
+            [Recent::Constant { value, from }, Recent::Load { offset }] => {
+                let address = u32::try_from(u64::from(value) + offset).ok()?;
+                (from, Slot::Loaded(address))
+            }
+            _ => return None,
+        };
+        Some(IndirectSite { from, to, type_index, slot })
+    }
+}
+
+/// Whether an instruction writes a table.
+fn writes_table(operator: &Operator<'_>) -> bool {
+    matches!(
+        operator,
+        Operator::TableSet { .. }
+            | Operator::TableGrow { .. }
+            | Operator::TableCopy { .. }
+            | Operator::TableInit { .. }
+            | Operator::TableFill { .. }
+    )
 }
 
 /// One function index in a body.
@@ -69,8 +265,11 @@ pub fn function_body(input: &[u8]) -> Result<Template, Refusal> {
         return Err(Refusal::unsupported("the walk and the reader disagree on where a body's locals end"));
     }
 
+    let mut recent = [Recent::Other, Recent::Other];
+    let mut frames = Frames::default();
     while walker.at < input.len() {
         let start = walker.at;
+        let written_from = walker.template.bytes.len();
         let cuts_before = walker.template.cuts.len();
         walker.instruction()?;
 
@@ -82,8 +281,17 @@ pub fn function_body(input: &[u8]) -> Result<Template, Refusal> {
         if !agrees {
             return Err(Refusal::unsupported(format!("the walk and the reader disagree at byte {start} of a body")));
         }
+
+        if let Operator::CallIndirect { type_index, table_index: 0 } = operator {
+            let written_to = walker.template.bytes.len();
+            walker.template.indirect.extend(IndirectSite::ending(recent, type_index, written_to));
+        }
+        walker.template.writes_table |= writes_table(&operator);
+        frames.step(&operator, written_from, walker.template.bytes.len());
+        recent = [recent[1], Recent::of(&operator, written_from)];
     }
     operators.finish()?;
+    walker.template.control = frames.kept();
     Ok(walker.template)
 }
 
@@ -130,7 +338,14 @@ struct Walker<'a> {
 
 impl<'a> Walker<'a> {
     fn new(input: &'a [u8], at: usize) -> Self {
-        Walker { input, at, template: Template { bytes: Vec::new(), cuts: Vec::new() } }
+        let template = Template {
+            bytes: Vec::new(),
+            cuts: Vec::new(),
+            indirect: Vec::new(),
+            writes_table: false,
+            control: Vec::new(),
+        };
+        Walker { input, at, template }
     }
 
     fn peek(&self) -> Result<u8, Refusal> {

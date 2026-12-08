@@ -1,0 +1,122 @@
+diff --git a/src/config.rs b/src/config.rs
+index 5a6036c..cde7cbe 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -165,6 +165,8 @@ pub struct Optimizations {
+     /// Write a data symbol's address (`symbol_value`) at each use, as a
+     /// constant is, instead of holding it in a local.
+     pub remat_symbols: bool,
++    /// Write an `if` whose arms are both empty as a `drop` of its condition.
++    pub drop_empty_if: bool,
+ }
+ 
+ impl Optimizations {
+@@ -184,6 +186,7 @@ impl Optimizations {
+             exit_then_arm: false,
+             br_table_direct: false,
+             remat_symbols: false,
++            drop_empty_if: false,
+         }
+     }
+ }
+@@ -204,6 +207,7 @@ impl Default for Optimizations {
+             exit_then_arm: true,
+             br_table_direct: true,
+             remat_symbols: true,
++            drop_empty_if: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 8ca06ec..4a72863 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -381,7 +381,7 @@ impl<'ctx> Emitter<'ctx> {
+ 
+     /// End the innermost `if`.
+     pub(crate) fn end_if(&mut self) {
+-        self.body.end_if();
++        self.body.end_if(self.config.opts.drop_empty_if);
+     }
+ 
+     pub fn global_get(&mut self, g: GlobalIndex) {
+@@ -1297,6 +1297,9 @@ struct Body {
+     else_arm: ElseArm,
+     /// Where the last instruction written, when it was a `return`, starts.
+     last_return: LastReturn,
++    /// Where the last instruction written, when it was an `if` with no
++    /// result, starts.
++    last_if: LastIf,
+     relocs: Vec<Reloc>,
+     /// Where each run of `bytes` lowered from one instruction starts.
+     srclocs: Vec<BodySrcLoc>,
+@@ -1313,6 +1316,7 @@ impl Body {
+             use_tee,
+             else_arm: ElseArm::Written,
+             last_return: LastReturn::Other,
++            last_if: LastIf::Other,
+             relocs: Vec::new(),
+             srclocs: Vec::new(),
+             unplaced: 0,
+@@ -1356,6 +1360,7 @@ impl Body {
+         self.flush();
+         self.write_else();
+         self.last_return = LastReturn::Other;
++        self.last_if = LastIf::Other;
+         self.bytes.extend_from_slice(opcode);
+     }
+ 
+@@ -1404,6 +1409,10 @@ impl Body {
+             I::Return => LastReturn::At(self.bytes.len()),
+             _ => LastReturn::Other,
+         };
++        self.last_if = match i {
++            I::If(BlockType::Empty) => LastIf::At(self.bytes.len()),
++            _ => LastIf::Other,
++        };
+         i.encode(&mut self.bytes);
+     }
+ 
+@@ -1424,11 +1433,26 @@ impl Body {
+         }
+     }
+ 
+-    /// End an `if`. An else-arm that wrote nothing leaves no `else`.
+-    fn end_if(&mut self) {
++    /// End an `if`. An else-arm that wrote nothing leaves no `else`. With
++    /// `drop_empty`, an `if` whose arms both wrote nothing becomes a `drop`
++    /// of its condition.
++    fn end_if(&mut self, drop_empty: bool) {
+         self.flush();
+         self.else_arm = ElseArm::Written;
+         self.last_return = LastReturn::Other;
++        let last_if = core::mem::replace(&mut self.last_if, LastIf::Other);
++        if let LastIf::At(start) = last_if {
++            // `if` with no result is two bytes: `0x04 0x40`.
++            let empty = start + 2 == self.bytes.len();
++            if drop_empty && empty {
++                self.bytes.truncate(start);
++                for m in &mut self.srclocs {
++                    m.offset = m.offset.min(start as u32);
++                }
++                I::Drop.encode(&mut self.bytes);
++                return;
++            }
++        }
+         I::End.encode(&mut self.bytes);
+     }
+ 
+@@ -1479,6 +1503,13 @@ enum ElseArm {
+     Pending,
+ }
+ 
++/// The last instruction a [`Body`] wrote, when it was an `if` with no result.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum LastIf {
++    At(usize),
++    Other,
++}
++
+ /// The last instruction a [`Body`] wrote, when it was a `return`.
+ #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ enum LastReturn {

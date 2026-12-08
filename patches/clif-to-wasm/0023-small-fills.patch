@@ -1,0 +1,167 @@
+diff --git a/src/config.rs b/src/config.rs
+index cde7cbe..daef84b 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -167,6 +167,10 @@ pub struct Optimizations {
+     pub remat_symbols: bool,
+     /// Write an `if` whose arms are both empty as a `drop` of its condition.
+     pub drop_empty_if: bool,
++    /// Write a `memset` of a constant byte over a constant length of at most
++    /// 16 bytes, whose returned destination is dead, as plain stores instead
++    /// of `memory.fill`, which engines run as a call into the host.
++    pub small_fills: bool,
+ }
+ 
+ impl Optimizations {
+@@ -187,6 +191,7 @@ impl Optimizations {
+             br_table_direct: false,
+             remat_symbols: false,
+             drop_empty_if: false,
++            small_fills: false,
+         }
+     }
+ }
+@@ -208,6 +213,7 @@ impl Default for Optimizations {
+             br_table_direct: true,
+             remat_symbols: true,
+             drop_empty_if: true,
++            small_fills: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 4a72863..7958935 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -112,6 +112,24 @@ pub(crate) fn is64(ty: Type) -> bool {
+     ty == types::I64 || ty == types::F64
+ }
+ 
++/// The longest `memset` [`Emitter::small_fill`] writes as stores: at most two
++/// 8-byte stores and three narrower ones.
++const SMALL_FILL_BYTES: i64 = 16;
++
++/// The stores that cover `length` bytes, widest first: each piece's offset
++/// from the start and its width in bytes.
++fn fill_pieces(length: u64) -> Vec<(u64, u64)> {
++    let mut pieces = Vec::new();
++    let mut at = 0;
++    for width in [8, 4, 2, 1] {
++        while length - at >= width {
++            pieces.push((at, width));
++            at += width;
++        }
++    }
++    pieces
++}
++
+ pub(crate) fn narrow_bits(ty: Type) -> Option<u32> {
+     match ty {
+         types::I8 => Some(8),
+@@ -538,6 +556,83 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
++    /// A call of `memset` whose byte and length are constants, the length 1
++    /// to [`SMALL_FILL_BYTES`], and whose returned destination is dead,
++    /// written as stores of the byte repeated, widest first: `memory.fill`
++    /// runs as a call into the host in an engine, which costs more than the
++    /// stores. Takes the call's three operands and returns `true`; returns
++    /// `false` with nothing taken for any other call. A store traps only on
++    /// the bytes past the end of memory where `memory.fill` traps before it
++    /// writes any; a Rust program never fills a range it does not own.
++    pub(crate) fn small_fill(&mut self, which: crate::MemoryInstruction, sig: &Signature, inst: Inst) -> Result<bool> {
++        let args = self.func.dfg.inst_args(inst);
++        let filled = which == crate::MemoryInstruction::Fill;
++        let three = args.len() == 3;
++        if !filled || !three {
++            return Ok(false);
++        }
++        let (params, results) = wasm_types::wasm_signature(sig, &self.config.module)?;
++        let address = self.config.module.ptr_ty();
++        let shaped = params == [address, ValType::I32, address] && results == [address];
++        let destination = self.func.dfg.first_result(inst);
++        let dead = !self.info.is_live(destination);
++        let (Some(byte), Some(length)) = (self.constant_value(args[1]), self.constant_value(args[2])) else {
++            return Ok(false);
++        };
++        let small = (1..=SMALL_FILL_BYTES).contains(&length);
++        if !shaped || !dead || !small {
++            return Ok(false);
++        }
++        let pieces = fill_pieces(length as u64);
++        let mut offset = self.mem_address(0)?;
++        let near_top = offset > u64::from(u32::MAX) - SMALL_FILL_BYTES as u64;
++        if near_top {
++            self.ptr_const(offset as i64);
++            self.ptr_add();
++            offset = 0;
++        }
++        let one_piece = pieces.len() == 1;
++        let base = if one_piece { None } else { Some(self.scratch(address)) };
++        if let Some(base) = base {
++            self.local_set(base);
++        }
++        let cursor = self.cursors.last_mut().expect("small_fill() outside inst()");
++        cursor.0 += 2;
++        let splat = u64::from(byte as u8) * 0x0101_0101_0101_0101;
++        let mem = self.config.module.memory_index.0;
++        for (at, width) in pieces {
++            if let Some(base) = base {
++                self.local_get(base);
++            }
++            let memarg = MemArg {
++                offset: offset + at,
++                align: 0,
++                target: MemArgTarget::Memory(mem),
++                ordering: None,
++            };
++            match width {
++                8 => {
++                    self.ins(I::I64Const(splat as i64));
++                    self.ins(I::I64Store(memarg));
++                }
++                4 => {
++                    self.ins(I::I32Const(splat as u32 as i32));
++                    self.ins(I::I32Store(memarg));
++                }
++                2 => {
++                    self.ins(I::I32Const(splat as u16 as i32));
++                    self.ins(I::I32Store16(memarg));
++                }
++                _ => {
++                    self.ins(I::I32Const(splat as u8 as i32));
++                    self.ins(I::I32Store8(memarg));
++                }
++            }
++        }
++        self.result_left_off = true;
++        Ok(true)
++    }
++
+     /// A call that is a memory instruction on memory 0: of the callee's
+     /// arguments, already on the stack, the first is the memory index and is
+     /// dropped.
+diff --git a/src/lower.rs b/src/lower.rs
+index 57d8086..a0f20cc 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -756,9 +756,17 @@ impl Emitter<'_> {
+             (Opcode::Call | Opcode::ReturnCall, D::Call { func_ref, .. }) => {
+                 let sig = &dfg.signatures[dfg.ext_funcs[func_ref].signature];
+                 let tail = op == Opcode::ReturnCall;
++                let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
++                let small_fills = self.config.opts.small_fills && !tail;
++                if small_fills {
++                    if let Some(which) = self.env.memory_instruction(name)? {
++                        if self.small_fill(which, sig, inst)? {
++                            return Ok(());
++                        }
++                    }
++                }
+                 let copies = self.call_args(sig, args.len(), tail)?;
+                 self.byval_copies(copies);
+-                let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
+                 if let Some((tag, carried)) = self.env.throw_tag(name)? {
+                     // Nothing runs after a throw; code that follows is dead.
+                     return self.throw(tag, sig, carried, args.first().copied());

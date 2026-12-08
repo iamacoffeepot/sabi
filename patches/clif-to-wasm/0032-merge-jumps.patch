@@ -1,0 +1,154 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index ee726a6..2fbd0fe 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -198,6 +198,10 @@ pub fn compile_function(
+         true => crate::unreachable_edges::rewrite(func, config.opts.unreachable_chains),
+         false => func,
+     };
++    let func = match config.opts.merge_jumps {
++        true => crate::merge_jumps::rewrite(func),
++        false => func,
++    };
+     let func = if config.opts.const_slots {
+         crate::const_slots::rewrite(func, env)?
+     } else {
+diff --git a/src/config.rs b/src/config.rs
+index e36066a..af3aac0 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -204,6 +204,10 @@ pub struct Optimizations {
+     /// destinations left, all but one of them for one case each, is a chain
+     /// of compares and branches.
+     pub unreachable_chains: bool,
++    /// Merge a block whose one incoming edge is a `jump` into the block that
++    /// jumps, so that expression trees and live ranges cross the edge: fewer
++    /// locals and `local.set`s (size; an engine merges such blocks itself).
++    pub merge_jumps: bool,
+ }
+ 
+ impl Optimizations {
+@@ -233,6 +237,7 @@ impl Optimizations {
+             const_loads: false,
+             unreachable_edges: false,
+             unreachable_chains: false,
++            merge_jumps: false,
+         }
+     }
+ }
+@@ -263,6 +268,7 @@ impl Default for Optimizations {
+             const_loads: true,
+             unreachable_edges: true,
+             unreachable_chains: true,
++            merge_jumps: true,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 3c9429c..801763c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -107,6 +107,7 @@ mod lower;
+ mod lower_atomic;
+ mod lower_float;
+ mod lower_simd;
++mod merge_jumps;
+ pub mod module;
+ pub mod object;
+ #[cfg(feature = "module")]
+diff --git a/src/merge_jumps.rs b/src/merge_jumps.rs
+new file mode 100644
+index 0000000..7a9552c
+--- /dev/null
++++ b/src/merge_jumps.rs
+@@ -0,0 +1,90 @@
++//! A block reached only by a `jump` is one block with the block that jumps.
++//!
++//! Cranelift keeps a block of one predecessor apart even when that predecessor
++//! ends in a plain `jump` to it (its own backends merge such blocks only when
++//! they lay out machine code). The structuring here already writes such a
++//! block inline at its one branch, so the `jump` costs nothing in the module,
++//! but expression trees and the locals' live ranges are built per block: a
++//! value defined above the `jump` and read once below it goes through a local,
++//! and each block parameter is a `local.set` on the edge. With the two blocks
++//! merged the value can stay on the operand stack and the parameter is the
++//! argument itself.
++
++use alloc::borrow::Cow;
++use alloc::vec::Vec;
++
++use cranelift_codegen::entity::SecondaryMap;
++use cranelift_codegen::ir::{Block, BlockArg, Function, Inst, InstructionData as D, Opcode, Value};
++
++/// `func` with every block whose one incoming edge is a `jump` merged into the
++/// block holding that `jump`, as the module doc says. Borrowed when no block
++/// qualifies.
++pub(crate) fn rewrite(func: Cow<'_, Function>) -> Cow<'_, Function> {
++    let merges = mergeable(&func);
++    if merges.is_empty() {
++        return func;
++    }
++    let mut func = func;
++    let f = func.to_mut();
++    for (block, jump) in merges {
++        merge(f, block, jump);
++    }
++    f.dfg.resolve_all_aliases();
++    func
++}
++
++/// Each block, in layout order, whose only incoming edge is a `jump` whose
++/// arguments are all plain values, with that `jump`. The entry block is left
++/// alone.
++fn mergeable(func: &Function) -> Vec<(Block, Inst)> {
++    let mut edges: SecondaryMap<Block, u32> = SecondaryMap::new();
++    let mut jump_to: SecondaryMap<Block, Option<Inst>> = SecondaryMap::new();
++    for block in func.layout.blocks() {
++        let Some(inst) = func.layout.last_inst(block) else { continue };
++        let data = &func.dfg.insts[inst];
++        for call in data.branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables) {
++            let target = call.block(&func.dfg.value_lists);
++            edges[target] += 1;
++            let plain_values = call.args(&func.dfg.value_lists).all(|arg| matches!(arg, BlockArg::Value(_)));
++            let plain_jump = data.opcode() == Opcode::Jump && plain_values;
++            jump_to[target] = plain_jump.then_some(inst);
++        }
++    }
++    let entry = func.layout.entry_block();
++    func.layout
++        .blocks()
++        .filter(|&block| Some(block) != entry && edges[block] == 1)
++        .filter_map(|block| jump_to[block].map(|jump| (block, jump)))
++        .collect()
++}
++
++/// Moves the instructions of `block` to the end of the block holding `jump`,
++/// in place of `jump`, with each parameter of `block` an alias of its argument.
++/// Left alone when the `jump` is in `block` itself (a cycle the entry does not
++/// reach, after earlier merges).
++fn merge(f: &mut Function, block: Block, jump: Inst) {
++    let Some(into) = f.layout.inst_block(jump) else { return };
++    if into == block {
++        return;
++    }
++    let D::Jump { destination, .. } = f.dfg.insts[jump] else { return };
++    let args: Vec<Value> = destination
++        .args(&f.dfg.value_lists)
++        .filter_map(|arg| match arg {
++            BlockArg::Value(value) => Some(value),
++            _ => None,
++        })
++        .collect();
++    let params = f.dfg.detach_block_params(block);
++    let params: Vec<Value> = params.as_slice(&f.dfg.value_lists).to_vec();
++    for (param, arg) in params.into_iter().zip(args) {
++        f.dfg.change_to_alias(param, arg);
++    }
++    f.layout.remove_inst(jump);
++    let moved: Vec<Inst> = f.layout.block_insts(block).collect();
++    for inst in moved {
++        f.layout.remove_inst(inst);
++        f.layout.append_inst(inst, into);
++    }
++    f.layout.remove_block(block);
++}

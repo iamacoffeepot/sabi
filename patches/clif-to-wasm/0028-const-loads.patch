@@ -1,0 +1,300 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index aacc55b..6f85953 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -199,6 +199,11 @@ pub fn compile_function(
+     } else {
+         func
+     };
++    let func = if config.opts.const_loads {
++        crate::const_loads::rewrite(func, env)?
++    } else {
++        func
++    };
+     let info = analysis::FuncInfo::compute(&func)?;
+     let trees = expr_trees::build(
+         &func,
+diff --git a/src/config.rs b/src/config.rs
+index 2b4958e..c46e669 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -181,6 +181,10 @@ pub struct Optimizations {
+     /// of the length: loads and stores for at most 16 bytes, `memory.copy`
+     /// for more, which engines run as a call into the host.
+     pub short_copies: bool,
++    /// Write a load of read-only data the unit defines, at an address known
++    /// when compiled, as the value it reads: an engine cannot prove linear
++    /// memory constant, so the load would run every time.
++    pub const_loads: bool,
+ }
+ 
+ impl Optimizations {
+@@ -205,6 +209,7 @@ impl Optimizations {
+             const_slots: false,
+             splat_fills: false,
+             short_copies: false,
++            const_loads: false,
+         }
+     }
+ }
+@@ -230,6 +235,7 @@ impl Default for Optimizations {
+             const_slots: true,
+             splat_fills: true,
+             short_copies: true,
++            const_loads: true,
+         }
+     }
+ }
+diff --git a/src/const_loads.rs b/src/const_loads.rs
+new file mode 100644
+index 0000000..b1a0bef
+--- /dev/null
++++ b/src/const_loads.rs
+@@ -0,0 +1,121 @@
++//! A load from read-only data this unit defines, at an address known when
++//! compiled, is the value it reads.
++//!
++//! Rust reads a constant allocation it did not fold by address: a `Layout`
++//! read as two words, an `Option` that is `None` read as a byte. In WASM such
++//! a load reads linear memory, which an engine cannot prove constant, so it
++//! stays a load every time it runs and hides the value from the tests after
++//! it. When the address is a data symbol plus constants, the symbol names
++//! read-only data this unit defines, and the bytes read hold no address the
++//! link will write, the load is the constant those bytes spell.
++
++use alloc::borrow::Cow;
++use alloc::vec::Vec;
++
++use cranelift_codegen::ir::{
++    self, Endianness, Function, GlobalValueData, Inst, InstBuilder, InstructionData as D, Opcode, Type, types,
++};
++
++use crate::{Env, Name, Result};
++
++/// A load to rewrite: the instruction, the value it reads, and the type of
++/// its result.
++struct Constant {
++    inst: Inst,
++    bits: u64,
++    ty: Type,
++}
++
++/// `func` with every load of read-only data at a constant address written
++/// as the value read. Borrowed when no load qualifies.
++pub(crate) fn rewrite<'a>(func: Cow<'a, Function>, env: &mut dyn Env) -> Result<Cow<'a, Function>> {
++    let mut constants: Vec<Constant> = Vec::new();
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            if let Some(constant) = constant_load(&func, env, inst)? {
++                constants.push(constant);
++            }
++        }
++    }
++    if constants.is_empty() {
++        return Ok(func);
++    }
++    let mut func = func;
++    let f = func.to_mut();
++    for Constant { inst, bits, ty } in constants {
++        let replace = f.replace(inst);
++        match ty {
++            types::F32 => replace.f32const(ir::immediates::Ieee32::with_bits(bits as u32)),
++            types::F64 => replace.f64const(ir::immediates::Ieee64::with_bits(bits)),
++            _ => replace.iconst(ty, bits as i64),
++        };
++    }
++    Ok(func)
++}
++
++/// The value `inst` reads, when it is a scalar load, little-endian, of
++/// read-only data at a symbol plus constants.
++fn constant_load(func: &Function, env: &mut dyn Env, inst: Inst) -> Result<Option<Constant>> {
++    let D::Load { opcode, arg, flags, offset } = func.dfg.insts[inst] else {
++        return Ok(None);
++    };
++    let ty = func.dfg.value_type(func.dfg.first_result(inst));
++    let Some((width, signed)) = access(opcode, ty) else {
++        return Ok(None);
++    };
++    let big = func.dfg.mem_flags[flags].explicit_endianness() == Some(Endianness::Big);
++    if big {
++        return Ok(None);
++    }
++    let Some((gv, added)) = crate::const_slots::symbol_of(func, arg) else {
++        return Ok(None);
++    };
++    let GlobalValueData::Symbol { ref name, offset: base, tls, .. } = func.global_values[gv] else {
++        return Ok(None);
++    };
++    if tls {
++        return Ok(None);
++    }
++    let Some(at) = base.bits().checked_add(added).and_then(|at| at.checked_add(i64::from(offset))) else {
++        return Ok(None);
++    };
++    let Some(read) = env.read_only_bytes(Name::resolve(func, name), at, width)? else {
++        return Ok(None);
++    };
++    let bits = extend(read, width, signed);
++    let mask = if ty.bits() >= 64 { u64::MAX } else { (1u64 << ty.bits()) - 1 };
++    let bits = match ty {
++        types::F32 | types::F64 => bits,
++        _ => bits & mask,
++    };
++    Ok(Some(Constant { inst, bits, ty }))
++}
++
++/// How many bytes a load of `opcode` with a result of `ty` reads, and
++/// whether it extends them by sign; `None` for a load not rewritten here.
++fn access(opcode: Opcode, ty: Type) -> Option<(u8, bool)> {
++    let scalar = matches!(ty, types::I8 | types::I16 | types::I32 | types::I64 | types::F32 | types::F64);
++    if !scalar {
++        return None;
++    }
++    let read = match opcode {
++        Opcode::Load => (u8::try_from(ty.bytes()).ok()?, false),
++        Opcode::Uload8 => (1, false),
++        Opcode::Sload8 => (1, true),
++        Opcode::Uload16 => (2, false),
++        Opcode::Sload16 => (2, true),
++        Opcode::Uload32 => (4, false),
++        Opcode::Sload32 => (4, true),
++        _ => return None,
++    };
++    Some(read)
++}
++
++/// `read`, the `width` bytes as a little-endian number, widened to 64 bits.
++fn extend(read: u64, width: u8, signed: bool) -> u64 {
++    if width >= 8 || !signed {
++        return read;
++    }
++    let shift = 64 - 8 * u32::from(width);
++    (((read << shift) as i64) >> shift) as u64
++}
+diff --git a/src/const_slots.rs b/src/const_slots.rs
+index 0f0eef2..5527249 100644
+--- a/src/const_slots.rs
++++ b/src/const_slots.rs
+@@ -233,7 +233,7 @@ fn copy_source(
+ /// The global value `v` is the address of, and an offset from it, when `v`
+ /// is a `symbol_value` of a symbol plus any number of
+ /// constants.
+-fn symbol_of(func: &Function, v: Value) -> Option<(GlobalValue, i64)> {
++pub(crate) fn symbol_of(func: &Function, v: Value) -> Option<(GlobalValue, i64)> {
+     let mut value = v;
+     let mut offset = 0i64;
+     loop {
+diff --git a/src/env.rs b/src/env.rs
+index 945f3ca..fa8f237 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -194,4 +194,18 @@ pub trait Env {
+         let _ = name;
+         Ok(false)
+     }
++
++    /// The `width` bytes (at most 8) at `offset` in `name`, as a
++    /// little-endian number, when `name` is read-only data whose contents
++    /// this environment knows and will not be replaced, the bytes lie inside
++    /// it, and none of them is part of an address the link writes. The
++    /// default implementation knows no contents and answers `None`.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if `name` does not name a known symbol.
++    fn read_only_bytes(&mut self, name: Name<'_>, offset: i64, width: u8) -> Result<Option<u64>> {
++        let _ = (name, offset, width);
++        Ok(None)
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 5e87eef..76141b2 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -94,6 +94,7 @@ pub use wasm_encoder;
+ mod analysis;
+ mod compile;
+ mod config;
++mod const_loads;
+ mod const_slots;
+ mod emit;
+ mod env;
+diff --git a/src/object.rs b/src/object.rs
+index 993caaf..dbaff6a 100644
+--- a/src/object.rs
++++ b/src/object.rs
+@@ -418,6 +418,27 @@ impl ObjectBuilder {
+         });
+     }
+ 
++    /// The `width` bytes (at most 8) at `offset` in the data `sym` defines,
++    /// as a little-endian number, when it is defined immutable, the bytes
++    /// lie inside it, and none is in a relocated field of `ptr_size` bytes.
++    pub(crate) fn read_only_bytes(&self, sym: SymbolId, offset: i64, width: u8, ptr_size: u32) -> Option<u64> {
++        let SymKind::Data { def: Some(n), .. } = self.symbols.get(sym.0 as usize)?.kind else {
++            return None;
++        };
++        let def = &self.segments[n].def;
++        let immutable = def.mutability == Mutability::Immutable;
++        let start = usize::try_from(offset).ok()?;
++        let end = start.checked_add(usize::from(width))?;
++        let inside = end <= def.bytes.len() && width <= 8;
++        let relocated = def.relocs.iter().any(|r| overlaps(r.offset, ptr_size, start, end));
++        if !immutable || !inside || relocated {
++            return None;
++        }
++        let mut bytes = [0u8; 8];
++        bytes[..usize::from(width)].copy_from_slice(&def.bytes[start..end]);
++        Some(u64::from_le_bytes(bytes))
++    }
++
+     /// Run function `sym` (of type `[] -> []`) at startup, lower
+     /// `priority` first.
+     pub fn init_function(&mut self, priority: u32, sym: SymbolId) {
+@@ -1222,3 +1243,11 @@ mod tests {
+         }
+     }
+ }
++
++/// Whether the field of `size` bytes at `field` shares a byte with
++/// `start..end`.
++fn overlaps(field: u32, size: u32, start: usize, end: usize) -> bool {
++    let field_start = field as usize;
++    let field_end = field_start + size as usize;
++    field_start < end && start < field_end
++}
+diff --git a/src/object_module.rs b/src/object_module.rs
+index 2083ee4..f527e1f 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -597,6 +597,29 @@ impl Env for ObjEnv<'_> {
+         let decl = self.m.declarations.get_data_decl(DataId::from_u32(u.index));
+         Ok(decl.linkage.is_definable() && !decl.writable && !decl.tls)
+     }
++
++    fn read_only_bytes(&mut self, name: Name<'_>, offset: i64, width: u8) -> Result<Option<u64>> {
++        let Name::User(u) = name else {
++            return Ok(None);
++        };
++        if u.namespace != 1 {
++            return Ok(None);
++        }
++        let id = DataId::from_u32(u.index);
++        let decl = self.m.declarations.get_data_decl(id);
++        // A preemptible definition may be replaced by another unit's at the
++        // link, and its bytes with it.
++        let kept = matches!(decl.linkage, Linkage::Local | Linkage::Hidden | Linkage::Export);
++        let constant = kept && !decl.writable && !decl.tls;
++        if !constant {
++            return Ok(None);
++        }
++        let Some(symbol) = self.m.data[id] else {
++            return Ok(None);
++        };
++        let ptr_size = self.m.config.module.address_type.bytes();
++        Ok(self.m.obj.read_only_bytes(symbol, offset, width, ptr_size))
++    }
+ }
+ 
+ impl Module for WasmObjectModule {

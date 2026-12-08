@@ -142,7 +142,8 @@ fn write_usage() {
          cargo xtask record corpus\n  \
          cargo xtask record ui [front-end | run-pass] [--jobs N]\n  \
          cargo xtask record upstream-locks\n  \
-         cargo xtask graph --manifest-path FILE --work DIR [--build] [--jobs N] [--fresh] [cargo flags...]"
+         cargo xtask graph --manifest-path FILE --work DIR [--build] [--jobs N] [--fresh] [-C FLAG]... [-Z FLAG]... \
+         [cargo flags...]"
     );
 }
 

@@ -47,6 +47,7 @@ use rustc_session::Session;
 use rustc_span::def_id::{DefId, LocalDefId};
 
 use crate::checked::{Liveness, Places, Root, Stage};
+use crate::copies;
 use crate::made::{self, Form};
 use crate::relocate::{Opened, Relocated};
 
@@ -76,6 +77,7 @@ pub(crate) fn hand(written: Vec<Vec<u8>>) {
 pub(crate) fn answer_from_what_is_handed(_: &Session, providers: &mut Providers) {
     UPSTREAM.get_or_init(|| *providers);
     made::note_what_is_made(providers);
+    copies::copy_small(providers);
     providers.queries.typeck_root = typeck_root;
     providers.queries.check_unsafety = check_unsafety;
     providers.queries.mir_borrowck = mir_borrowck;

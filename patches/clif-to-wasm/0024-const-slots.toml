@@ -1,0 +1,12 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/compile.rs:185-210"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/env.rs:170-185",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lib.rs:90-115",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:560-575",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/const_slots.rs",
+]
+hole = "A logic patch, not a hole; run time, output size and frames (round cg, seat lowering). One switch, a field of `Optimizations`, on by default. `const_slots`: a frame slot whose every `stack_addr` is used only as the destination of a `memcpy`/`memmove` of the whole slot from one read-only data symbol (result unused) or, through `iadd`, as the address of a load, is read from the data instead: each `stack_addr ss, K` becomes `symbol_value` of the symbol plus `K`, and the copies are removed, so the slot (and often the frame) goes. A Rust `const` array used by value arrives this way; `bstr::utf8::decode` copied 256 bytes per loop iteration, which Wasmtime runs as a call into the host (it expands constant copies of at most 128 bytes inline). Read-only comes from a new `Env::read_only` (default false): the object module answers true only for data this unit defines, not writable, not thread-local."
+filled_by = "patches/clif-to-wasm/0024-const-slots.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (on and off, and the neighbours of writable data and a slot also stored to), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

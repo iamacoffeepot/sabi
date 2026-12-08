@@ -1,0 +1,122 @@
+diff --git a/src/config.rs b/src/config.rs
+index cd923f2..d3f8fb7 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -159,6 +159,9 @@ pub struct Optimizations {
+     /// Write the else-edge of a two-way branch after the `if`'s `end`, with
+     /// no `else`, when its then-arm ends in a `trap` or a `return`.
+     pub exit_then_arm: bool,
++    /// Point a `br_table` entry whose edge is only a `br` at the `br`'s own
++    /// label, with no `block` of its own to land in first.
++    pub br_table_direct: bool,
+ }
+ 
+ impl Optimizations {
+@@ -176,6 +179,7 @@ impl Optimizations {
+             leaf_frames: false,
+             branch_if: false,
+             exit_then_arm: false,
++            br_table_direct: false,
+         }
+     }
+ }
+@@ -194,6 +198,7 @@ impl Default for Optimizations {
+             leaf_frames: true,
+             branch_if: true,
+             exit_then_arm: true,
++            br_table_direct: true,
+         }
+     }
+ }
+diff --git a/src/structure.rs b/src/structure.rs
+index 6d7f62f..5a7eac9 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -258,12 +258,7 @@ impl Structurer<'_> {
+                 }
+                 let opts = self.e.config.opts;
+                 if opts.branch_if && self.is_lone_branch(b, then) {
+-                    let t = then.block(&func.dfg.value_lists);
+-                    let label = match info.is_backward(b, t) {
+-                        true => Label::Loop(t),
+-                        false => Label::BlockFollowedBy(t),
+-                    };
+-                    self.e.ins(I::BrIf(self.br_depth(label)));
++                    self.e.ins(I::BrIf(self.br_depth(self.lone_label(b, then))));
+                     self.tasks.push(Task::Branch { src: b, call: els });
+                     return Ok(());
+                 }
+@@ -315,15 +310,42 @@ impl Structurer<'_> {
+                 .position(|d| analysis::same_call(func, d, call))
+                 .expect("edge is one of the block's destinations") as u32
+         };
+-        let targets: Vec<u32> = jt.as_slice().iter().map(pos).collect();
+-        let default = pos(&jt.default_block());
++        // A destination whose edge is only a `br` is reached straight from
++        // the table; every other one lands in a `block` of its own, after
++        // whose `end` its edge is written.
++        let direct = self.e.config.opts.br_table_direct;
++        let lone: Vec<bool> = dests
++            .iter()
++            .map(|&call| direct && self.is_lone_branch(b, call))
++            .collect();
++        let wrapped: Vec<BlockCall> = dests
++            .iter()
++            .zip(&lone)
++            .filter(|&(_, &is_lone)| !is_lone)
++            .map(|(&call, _)| call)
++            .collect();
+ 
+         // The blocks are `[] -> []`, so the index is computed inside them.
+-        let n = dests.len();
+-        for _ in 0..n {
++        for _ in &wrapped {
+             self.e.ins(I::Block(BlockType::Empty));
+             self.labels.push(Label::Other);
+         }
++        let mut next_wrapped = 0;
++        let mut depths = Vec::with_capacity(dests.len());
++        for (&call, &is_lone) in dests.iter().zip(&lone) {
++            let depth = match is_lone {
++                true => self.br_depth(self.lone_label(b, call)),
++                false => next_wrapped,
++            };
++            next_wrapped += u32::from(!is_lone);
++            depths.push(depth);
++        }
++        let targets: Vec<u32> = jt
++            .as_slice()
++            .iter()
++            .map(|call| depths[pos(call) as usize])
++            .collect();
++        let default = depths[pos(&jt.default_block()) as usize];
+         self.e.value(index)?;
+         if ity == types::I64 {
+             // Clamp to the table length so that wrapping cannot alias an
+@@ -341,8 +363,8 @@ impl Structurer<'_> {
+             self.e.free_scratches(mark);
+         }
+         self.e.ins(I::BrTable(Cow::Owned(targets), default));
+-        // After the i-th `end` comes the code for the i-th destination.
+-        for &call in dests.iter().rev() {
++        // After the i-th `end` comes the code for the i-th wrapped destination.
++        for &call in wrapped.iter().rev() {
+             self.tasks.push(Task::Branch { src: b, call });
+             self.tasks.push(Task::End);
+         }
+@@ -623,6 +645,15 @@ impl Structurer<'_> {
+         })
+     }
+ 
++    /// The label a lone branch (see [`Self::is_lone_branch`]) targets.
++    fn lone_label(&self, src: Block, call: BlockCall) -> Label {
++        let t = call.block(&self.e.func.dfg.value_lists);
++        match self.e.info.is_backward(src, t) {
++            true => Label::Loop(t),
++            false => Label::BlockFollowedBy(t),
++        }
++    }
++
+     /// Whether the code for the edge from `src` along `call` never reaches
+     /// its end: the target is emitted in place (one forward predecessor) and
+     /// ends in a `trap` or a `return`.

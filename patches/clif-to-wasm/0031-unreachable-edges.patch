@@ -1,0 +1,317 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index 6f85953..ee726a6 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -194,6 +194,10 @@ pub fn compile_function(
+     env: &mut dyn Env,
+ ) -> Result<CompiledFunction> {
+     let func = legalize_i128::prepare(func, &config.module)?;
++    let func = match config.opts.unreachable_edges {
++        true => crate::unreachable_edges::rewrite(func, config.opts.unreachable_chains),
++        false => func,
++    };
+     let func = if config.opts.const_slots {
+         crate::const_slots::rewrite(func, env)?
+     } else {
+diff --git a/src/config.rs b/src/config.rs
+index 16a19ba..e36066a 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -195,6 +195,15 @@ pub struct Optimizations {
+     /// when compiled, as the value it reads: an engine cannot prove linear
+     /// memory constant, so the load would run every time.
+     pub const_loads: bool,
++    /// Leave out every branch into a block that holds only `trap user1`,
++    /// Rust's unreachable: a `br_table` whose default is such a block and
++    /// that has two destinations left is one compare and branch, one left is
++    /// a jump, and a `brif` with one side unreachable is a jump.
++    pub unreachable_edges: bool,
++    /// With [`Optimizations::unreachable_edges`], a table of three or four
++    /// destinations left, all but one of them for one case each, is a chain
++    /// of compares and branches.
++    pub unreachable_chains: bool,
+ }
+ 
+ impl Optimizations {
+@@ -222,6 +231,8 @@ impl Optimizations {
+             short_copies_helper: false,
+             short_fills: false,
+             const_loads: false,
++            unreachable_edges: false,
++            unreachable_chains: false,
+         }
+     }
+ }
+@@ -250,6 +261,8 @@ impl Default for Optimizations {
+             short_copies_helper: true,
+             short_fills: true,
+             const_loads: true,
++            unreachable_edges: true,
++            unreachable_chains: true,
+         }
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 4cba38c..3c9429c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -112,6 +112,7 @@ pub mod object;
+ #[cfg(feature = "module")]
+ pub mod object_module;
+ mod structure;
++mod unreachable_edges;
+ mod wasm_types;
+ 
+ pub use compile::{
+diff --git a/src/unreachable_edges.rs b/src/unreachable_edges.rs
+new file mode 100644
+index 0000000..dfc5189
+--- /dev/null
++++ b/src/unreachable_edges.rs
+@@ -0,0 +1,246 @@
++//! A branch into a block Rust marks unreachable is not taken.
++//!
++//! A `match` on an enum of two variants reaches the backend as a switch on
++//! the discriminant with one case for each variant and an `otherwise` that is
++//! MIR's `Unreachable`, which `rustc_codegen_cranelift` writes as a block
++//! holding only `trap user1`. Cranelift's `Switch` writes the two neighbouring
++//! cases as a `br_table` whose default is that block, so the WebAssembly is a
++//! `br_table` of three labels, which an engine runs as a bounds test and an
++//! indirect jump. Running such a block is undefined behaviour in Rust, so the
++//! branch may go anywhere instead: a table with two destinations left is one
++//! compare and branch, a table with one is a jump, and a `brif` with one side
++//! unreachable (the range test `Switch` writes before a table of a 64-bit
++//! value) is a jump to the other side.
++
++use alloc::borrow::Cow;
++use alloc::vec::Vec;
++
++use cranelift_codegen::cursor::{Cursor, FuncCursor};
++use cranelift_codegen::ir::condcodes::IntCC;
++use cranelift_codegen::ir::{
++    Block, BlockArg, BlockCall, Function, Inst, InstBuilder, InstructionData as D, Opcode, TrapCode, Value,
++};
++
++/// What a branch becomes once its unreachable destinations are left out.
++enum Rewrite {
++    /// A jump to the one destination left.
++    Jump(BlockCall),
++    /// `brif (index == case)` to `taken`, else to `other`.
++    Equal { index: Value, case: u32, taken: BlockCall, other: BlockCall },
++    /// `brif (index < bound)` to `taken`, else to `other`.
++    Below { index: Value, bound: u32, taken: BlockCall, other: BlockCall },
++    /// For each test in order, `brif (index == case)` to its destination,
++    /// else on to the next test; after the last, `rest`.
++    Chain { index: Value, tests: Vec<(u32, BlockCall)>, rest: BlockCall },
++}
++
++/// Where the next branch of a chain goes: in place of the table, or at the
++/// end of a block the chain added.
++#[derive(Clone, Copy)]
++enum Place {
++    Replacing(Inst),
++    Ending(Block),
++}
++
++/// `func` with every branch into an unreachable block left out, as the module
++/// doc says; with `chains`, a table of three or four destinations left,
++/// all but one of them for one case each, is a chain of tests. Borrowed when
++/// no branch qualifies.
++pub(crate) fn rewrite(func: Cow<'_, Function>, chains: bool) -> Cow<'_, Function> {
++    let rewrites: Vec<(Inst, Rewrite)> = func
++        .layout
++        .blocks()
++        .filter_map(|block| func.layout.last_inst(block))
++        .filter_map(|inst| rewrite_of(&func, inst, chains).map(|rewrite| (inst, rewrite)))
++        .collect();
++    if rewrites.is_empty() {
++        return func;
++    }
++    let mut func = func;
++    let f = func.to_mut();
++    for (inst, rewrite) in rewrites {
++        let data = match rewrite {
++            Rewrite::Jump(destination) => D::Jump {
++                opcode: Opcode::Jump,
++                destination: copied(f, destination),
++            },
++            // A `brif` takes its first destination when the value is not zero.
++            Rewrite::Equal { index, case: 0, taken, other } => D::Brif {
++                opcode: Opcode::Brif,
++                arg: index,
++                blocks: [copied(f, other), copied(f, taken)],
++            },
++            Rewrite::Equal { index, case, taken, other } => {
++                let blocks = [copied(f, taken), copied(f, other)];
++                let arg = FuncCursor::new(f).at_inst(inst).ins().icmp_imm_u(IntCC::Equal, index, i64::from(case));
++                D::Brif { opcode: Opcode::Brif, arg, blocks }
++            }
++            Rewrite::Below { index, bound, taken, other } => {
++                let blocks = [copied(f, taken), copied(f, other)];
++                let arg = FuncCursor::new(f).at_inst(inst).ins().icmp_imm_u(
++                    IntCC::UnsignedLessThan,
++                    index,
++                    i64::from(bound),
++                );
++                D::Brif { opcode: Opcode::Brif, arg, blocks }
++            }
++            Rewrite::Chain { index, tests, rest } => {
++                write_chain(f, inst, index, &tests, rest);
++                continue;
++            }
++        };
++        f.dfg.insts[inst] = data;
++    }
++    func
++}
++
++/// The tests of a chain, the first in place of the table `inst`, each later
++/// one in a block of its own laid out after the one before.
++fn write_chain(f: &mut Function, inst: Inst, index: Value, tests: &[(u32, BlockCall)], rest: BlockCall) {
++    let mut place = Place::Replacing(inst);
++    let mut current = f.layout.inst_block(inst).expect("a branch is in the layout");
++    for (position, &(case, taken)) in tests.iter().enumerate() {
++        let last = position + 1 == tests.len();
++        let following = f.dfg.make_block();
++        let next = match last {
++            true => copied(f, rest),
++            false => {
++                f.layout.insert_block_after(following, current);
++                f.dfg.block_call(following, &[])
++            }
++        };
++        let mut cursor = match place {
++            Place::Replacing(inst) => FuncCursor::new(f).at_inst(inst),
++            Place::Ending(block) => FuncCursor::new(f).at_bottom(block),
++        };
++        // A `brif` takes its first destination when the value is not zero.
++        let (arg, zero) = match case {
++            0 => (index, true),
++            _ => (cursor.ins().icmp_imm_u(IntCC::Equal, index, i64::from(case)), false),
++        };
++        let taken = copied(f, taken);
++        let blocks = match zero {
++            true => [next, taken],
++            false => [taken, next],
++        };
++        let data = D::Brif { opcode: Opcode::Brif, arg, blocks };
++        match place {
++            Place::Replacing(inst) => f.dfg.insts[inst] = data,
++            Place::Ending(block) => {
++                let branch = f.dfg.make_inst(data);
++                f.layout.append_inst(branch, block);
++            }
++        }
++        place = Place::Ending(following);
++        current = following;
++    }
++}
++
++/// A new block call to the same block with the same arguments, so that no
++/// value list is shared with the jump table it came from.
++fn copied(f: &mut Function, call: BlockCall) -> BlockCall {
++    let block = call.block(&f.dfg.value_lists);
++    let args: Vec<BlockArg> = call.args(&f.dfg.value_lists).collect();
++    f.dfg.block_call(block, &args)
++}
++
++/// Whether `block` holds only `trap user1`, the trap `rustc_codegen_cranelift`
++/// writes for MIR's `Unreachable`.
++fn is_unreachable(func: &Function, block: Block) -> bool {
++    let mut insts = func.layout.block_insts(block);
++    let first = insts.next();
++    let alone = insts.next().is_none();
++    let marks_unreachable = |inst: Inst| match func.dfg.insts[inst] {
++        D::Trap { code, .. } => TrapCode::user(1) == Some(code),
++        _ => false,
++    };
++    alone && first.is_some_and(marks_unreachable)
++}
++
++/// What the branch `inst` becomes, when it has an unreachable destination and
++/// what is left is a jump or one test.
++fn rewrite_of(func: &Function, inst: Inst, chains: bool) -> Option<Rewrite> {
++    let pool = &func.dfg.value_lists;
++    let reachable = |call: &BlockCall| !is_unreachable(func, call.block(pool));
++    match func.dfg.insts[inst] {
++        D::Brif { blocks: [then, els], .. } => {
++            let then_reached = reachable(&then);
++            let else_reached = reachable(&els);
++            match (then_reached, else_reached) {
++                (true, false) => Some(Rewrite::Jump(then)),
++                (false, true) => Some(Rewrite::Jump(els)),
++                _ => None,
++            }
++        }
++        D::BranchTable { arg, table, .. } => {
++            let jt = &func.dfg.jump_tables[table];
++            if reachable(&jt.default_block()) {
++                return None;
++            }
++            table_rewrite(func, arg, jt.as_slice(), reachable, chains)
++        }
++        _ => None,
++    }
++}
++
++/// The rewrite of a table whose default is unreachable, from its entries:
++/// one destination left is a jump; two are a test of the one case of one of
++/// them, or of the bound below which every case is one of them.
++fn table_rewrite(
++    func: &Function,
++    index: Value,
++    entries: &[BlockCall],
++    reachable: impl Fn(&BlockCall) -> bool,
++    chains: bool,
++) -> Option<Rewrite> {
++    let same = |a: &BlockCall, b: &BlockCall| crate::analysis::same_call(func, a, b);
++    let mut destinations: Vec<BlockCall> = Vec::new();
++    for call in entries.iter().filter(|call| reachable(call)) {
++        let seen = destinations.iter().any(|known| same(known, call));
++        if !seen {
++            destinations.push(*call);
++        }
++    }
++    // The cases of each destination; an unreachable entry belongs to none.
++    let cases = |destination: &BlockCall| -> Vec<u32> {
++        let positions = entries.iter().enumerate();
++        positions
++            .filter(|(_, call)| reachable(call) && same(call, destination))
++            .map(|(case, _)| case as u32)
++            .collect()
++    };
++    let [first, second] = match destinations.as_slice() {
++        [only] => return Some(Rewrite::Jump(*only)),
++        &[first, second] => [first, second],
++        [_, _, _] | [_, _, _, _] if chains => return chain(index, &destinations, cases),
++        _ => return None,
++    };
++    let (first_cases, second_cases) = (cases(&first), cases(&second));
++    for (taken, other, taken_cases) in [(first, second, &first_cases), (second, first, &second_cases)] {
++        if let [case] = taken_cases.as_slice() {
++            return Some(Rewrite::Equal { index, case: *case, taken, other });
++        }
++    }
++    // Every case of `first` below every case of `second`.
++    let bound = *second_cases.first()?;
++    let split = first_cases.last().is_some_and(|&last| last < bound);
++    split.then_some(Rewrite::Below { index, bound, taken: first, other: second })
++}
++
++/// A chain of tests for a table of three or four destinations, when all but
++/// one of them (the one with the most cases, the last of equals) have one
++/// case each: the single cases in order, then the rest.
++fn chain(index: Value, destinations: &[BlockCall], cases: impl Fn(&BlockCall) -> Vec<u32>) -> Option<Rewrite> {
++    let mut by_count: Vec<(Vec<u32>, BlockCall)> = destinations.iter().map(|call| (cases(call), *call)).collect();
++    by_count.sort_by_key(|(cases, _)| cases.len());
++    let (_, rest) = by_count.pop()?;
++    let mut tests = Vec::with_capacity(by_count.len());
++    for (cases, call) in by_count {
++        let [case] = cases.as_slice() else {
++            return None;
++        };
++        tests.push((*case, call));
++    }
++    tests.sort_by_key(|&(case, _)| case);
++    Some(Rewrite::Chain { index, tests, rest })
++}

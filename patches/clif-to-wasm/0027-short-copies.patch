@@ -1,0 +1,193 @@
+diff --git a/src/config.rs b/src/config.rs
+index 9074f0e..2b4958e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -177,6 +177,10 @@ pub struct Optimizations {
+     /// Write a `memset` like [`Optimizations::small_fills`] does when its
+     /// byte is not a constant: the byte is repeated by a multiplication.
+     pub splat_fills: bool,
++    /// Write a `memcpy` or `memmove` whose length is not a constant as a test
++    /// of the length: loads and stores for at most 16 bytes, `memory.copy`
++    /// for more, which engines run as a call into the host.
++    pub short_copies: bool,
+ }
+ 
+ impl Optimizations {
+@@ -200,6 +204,7 @@ impl Optimizations {
+             small_fills: false,
+             const_slots: false,
+             splat_fills: false,
++            short_copies: false,
+         }
+     }
+ }
+@@ -224,6 +229,7 @@ impl Default for Optimizations {
+             small_fills: true,
+             const_slots: true,
+             splat_fills: true,
++            short_copies: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 9207a1e..4291cbf 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -116,6 +116,19 @@ pub(crate) fn is64(ty: Type) -> bool {
+ /// 8-byte stores and three narrower ones.
+ const SMALL_FILL_BYTES: i64 = 16;
+ 
++/// The longest copy of a length not known when compiled that
++/// [`Emitter::short_copy`] writes as loads and stores: two 8-byte pieces.
++const SHORT_COPY_BYTES: i32 = 16;
++
++/// A piece of a short copy: the bytes at its start, at its end, or the one
++/// in its middle.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Piece {
++    Start,
++    End,
++    Middle,
++}
++
+ /// What a small fill stores: the byte repeated, known here, or computed on
+ /// the stack into a value of the type given.
+ #[derive(Clone, Copy)]
+@@ -547,6 +560,15 @@ impl<'ctx> Emitter<'ctx> {
+             },
+             _ => I::MemoryFill(mem),
+         };
++        let copies = which == crate::MemoryInstruction::Copy;
++        let narrow = address == ValType::I32;
++        let length = self.func.dfg.inst_args(inst)[2];
++        let unknown = self.constant_value(length).is_none();
++        let short = copies && narrow && unknown && self.config.opts.short_copies;
++        if short {
++            self.short_copy(inst);
++            return Ok(());
++        }
+         let destination = self.func.dfg.first_result(inst);
+         if !self.info.is_live(destination) {
+             self.ins(instruction);
+@@ -564,6 +586,121 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
++    /// A `memcpy` or `memmove` whose length is not a constant, its three
++    /// operands on the stack, written as a test of the length: a copy of at
++    /// most [`SHORT_COPY_BYTES`] is loads and then stores of pieces that start
++    /// or end at an end of the range (two pieces overlap when the length is
++    /// not twice a width), and a longer one is `memory.copy`. An engine runs a
++    /// `memory.copy` whose length is not a constant as a call into the host,
++    /// and most such copies are a few bytes (a piece of a string, a short
++    /// slice). Every load is before every store, so ranges that overlap copy
++    /// as `memmove` does. A load or store traps only on the bytes past the end
++    /// of memory where `memory.copy` traps before it writes any; a Rust
++    /// program never copies a range it does not own.
++    fn short_copy(&mut self, inst: Inst) {
++        let mem = self.config.module.memory_index.0;
++        let locals = self.scratches::<4>(ValType::I32);
++        let [destination, source, length, _] = locals;
++        self.local_set(length);
++        self.local_set(source);
++        self.local_set(destination);
++
++        self.local_get(length);
++        self.ins(I::I32Const(SHORT_COPY_BYTES));
++        self.ins(I::I32GtU);
++        self.ins(I::If(BlockType::Empty));
++        self.local_get(destination);
++        self.local_get(source);
++        self.local_get(length);
++        self.ins(I::MemoryCopy {
++            src_mem: mem,
++            dst_mem: mem,
++        });
++        self.ins(I::Else);
++        for width in [8, 4] {
++            self.local_get(length);
++            self.ins(I::I32Const(width));
++            self.ins(I::I32GeU);
++            self.ins(I::If(BlockType::Empty));
++            self.copy_piece(locals, Piece::Start, width);
++            self.copy_piece(locals, Piece::End, width);
++            self.store_pieces(width, 2);
++            self.ins(I::Else);
++        }
++        // One to three bytes: the first, the last and the middle one.
++        self.local_get(length);
++        self.ins(I::If(BlockType::Empty));
++        self.copy_piece(locals, Piece::Start, 1);
++        self.copy_piece(locals, Piece::End, 1);
++        self.copy_piece(locals, Piece::Middle, 1);
++        self.store_pieces(1, 3);
++        for _ in 0..4 {
++            self.ins(I::End);
++        }
++
++        let result = self.func.dfg.first_result(inst);
++        if self.info.is_live(result) {
++            self.local_get(destination);
++        } else {
++            self.result_left_off = true;
++        }
++    }
++
++    /// Pushes the address a piece of a short copy is stored to, then the
++    /// piece, loaded from the source.
++    fn copy_piece(&mut self, [destination, source, length, at]: [Local; 4], piece: Piece, width: i32) {
++        let memarg = MemArg {
++            offset: 0,
++            align: 0,
++            target: MemArgTarget::Memory(self.config.module.memory_index.0),
++            ordering: None,
++        };
++        let load = match width {
++            8 => I::I64Load(memarg),
++            4 => I::I32Load(memarg),
++            _ => I::I32Load8U(memarg),
++        };
++        if piece == Piece::Start {
++            self.local_get(destination);
++            self.local_get(source);
++            self.ins(load);
++            return;
++        }
++        let (amount, operation) = match piece {
++            Piece::End => (width, I::I32Sub),
++            _ => (1, I::I32ShrU),
++        };
++        self.local_get(length);
++        self.ins(I::I32Const(amount));
++        self.ins(operation);
++        self.local_tee(at);
++        self.local_get(destination);
++        self.ins(I::I32Add);
++        self.local_get(source);
++        self.local_get(at);
++        self.ins(I::I32Add);
++        self.ins(load);
++    }
++
++    /// Stores the `count` pieces of `width` bytes on the stack, the last
++    /// loaded first.
++    fn store_pieces(&mut self, width: i32, count: usize) {
++        for _ in 0..count {
++            let memarg = MemArg {
++                offset: 0,
++                align: 0,
++                target: MemArgTarget::Memory(self.config.module.memory_index.0),
++                ordering: None,
++            };
++            let store = match width {
++                8 => I::I64Store(memarg),
++                4 => I::I32Store(memarg),
++                _ => I::I32Store8(memarg),
++            };
++            self.ins(store);
++        }
++    }
++
+     /// A call of `memset` whose length is a constant 1 to
+     /// [`SMALL_FILL_BYTES`] and whose returned destination is dead, written as
+     /// stores of the byte repeated, widest first: `memory.fill` runs as a call

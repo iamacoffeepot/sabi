@@ -1,0 +1,10 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/compile.rs:185-210"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lib.rs:90-115",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/unreachable_edges.rs",
+]
+hole = "A logic patch, not a hole; run time (round cg, seat lowering). One switch, a field of `Optimizations`, on by default: `unreachable_edges`, a CLIF rewrite run first in `compile_function`. A block holding only `trap user1` is MIR's `Unreachable` as `rustc_codegen_cranelift` writes it (undefined behaviour to reach). A `br_table` whose default is such a block, its unreachable entries left out, becomes a `jump` when one destination is left and one `brif` when two are: on the index itself when one destination has only case 0, on `index == k` when it has only case k, on `index < k` when every case of one is below every case of the other; otherwise it stays, unless the part `unreachable_chains` (on by default, measured) finds three or four destinations left, all but one of them for one case each: then a chain of tests, the single cases in order, the rest last, each later test in a block of its own. A `brif` with one side unreachable becomes a `jump` to the other (the range test Cranelift's `Switch` writes before a table of a 64-bit value). Source: a `match` of two variants is a `br_table` of three labels, which an engine runs as a bounds test and an indirect jump (the scorer: 2,473 sites on the tree, 6,129 on jaq)."
+filled_by = "patches/clif-to-wasm/0031-unreachable-edges.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (a table of two equal to the `brif` written by hand, on and off; a table with a reachable default and one of three destinations left alone; a destination of one case; a branch into unreachable a jump), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

@@ -15,6 +15,8 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::config::DebugInfo;
 use rustc_span::RemapPathScopeComponents;
 
+use crate::program_settings;
+
 /// The crate-wide facts every unit of one compilation carries.
 pub struct CrateFacts {
     /// The WASM import module and field of each foreign function whose `extern` block names a module, by the
@@ -23,11 +25,23 @@ pub struct CrateFacts {
     pub imports: BTreeMap<String, WasmImport>,
     /// Fixed when the options are read: `None` says the crate is compiled without debug information.
     pub debug: Option<DebugUnit>,
+    /// The emit program's settings the crate's options give (`program_settings.rs`), by whole name: every unit's
+    /// flags carry them beside Cranelift's own.
+    pub emit_settings: BTreeMap<String, String>,
 }
 
 impl CrateFacts {
     pub fn of(tcx: TyCtxt<'_>) -> CrateFacts {
-        CrateFacts { imports: imports(tcx), debug: debug(tcx) }
+        CrateFacts { imports: imports(tcx), debug: debug(tcx), emit_settings: emit_settings(tcx) }
+    }
+}
+
+/// The emit program's settings among the words of `-C llvm-args`. The backend's `init` has read the same words
+/// and refused a malformed one before any unit is lowered, so a refusal here is reported the same way.
+fn emit_settings(tcx: TyCtxt<'_>) -> BTreeMap<String, String> {
+    match program_settings::read(&tcx.sess.opts.cg.llvm_args) {
+        Ok(words) => words.emit,
+        Err(refusal) => tcx.dcx().fatal(refusal),
     }
 }
 

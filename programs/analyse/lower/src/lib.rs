@@ -22,6 +22,7 @@ pub mod backend;
 pub mod facts;
 pub mod locations;
 pub mod module;
+pub mod program_settings;
 pub mod target;
 pub mod target_features;
 pub mod unit_ir;

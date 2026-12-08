@@ -13,7 +13,7 @@ use crate::engine::{self, Limits};
 use crate::wasi::{self, Exit, Files, Wasi};
 
 /// Native thread stack given to executed modules (`MAX_WASM_STACK_BYTES + HOST_STACK_MARGIN_BYTES`).
-const THREAD_STACK_BYTES: usize = (64 << 20) + (16 << 20);
+pub const THREAD_STACK_BYTES: usize = (64 << 20) + (16 << 20);
 
 /// Result of running a `wasm32-unknown-unknown` corpus probe module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,10 +153,10 @@ pub struct CommandOutcome {
 
 /// Shared writable buffer implementing `io::Write` for capturing guest stdout/stderr.
 #[derive(Clone, Default)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+pub struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
 impl SharedBuffer {
-    fn take(&self) -> Vec<u8> {
+    pub fn take(&self) -> Vec<u8> {
         self.0.lock().map_or_default(|mut guard| mem::take(&mut *guard))
     }
 }

@@ -114,7 +114,7 @@ pub fn build(name: &str, target: &str, module: &RecordingModule, facts: &CrateFa
         name: name.to_owned(),
         target: target.to_owned(),
         cranelift_version: cranelift_codegen::VERSION.to_owned(),
-        flags: flags(module),
+        flags: flags(module, facts),
         symbols: symbols(declarations, facts, &merged),
         functions,
         data,
@@ -223,9 +223,12 @@ fn written_as(data_id: DataId, merged: &BTreeMap<DataId, DataId>) -> DataId {
     current
 }
 
-/// Every shared Cranelift setting as the frontend had it, defaults included.
-fn flags(module: &RecordingModule) -> BTreeMap<String, String> {
-    module.isa().flags().iter().map(|value| (value.name.to_owned(), value.value_string())).collect()
+/// Every shared Cranelift setting as the frontend had it, defaults included, and beside them the emit program's
+/// own settings the crate was compiled with. The two never share a name: a setting of emit's begins `emit.`, and
+/// no Cranelift setting has a dot.
+fn flags(module: &RecordingModule, facts: &CrateFacts) -> BTreeMap<String, String> {
+    let shared = module.isa().flags().iter().map(|value| (value.name.to_owned(), value.value_string()));
+    shared.chain(facts.emit_settings.clone()).collect()
 }
 
 fn symbols(declarations: &ModuleDeclarations, facts: &CrateFacts, merged: &BTreeMap<DataId, DataId>) -> Vec<Symbol> {
@@ -426,7 +429,8 @@ mod tests {
     /// Crate facts that give one symbol name a WASM import module.
     fn facts_importing(symbol: &str) -> CrateFacts {
         let import = WasmImport { module: "host".to_owned(), field: "call".to_owned() };
-        CrateFacts { imports: BTreeMap::from([(symbol.to_owned(), import)]), debug: None }
+        let imports = BTreeMap::from([(symbol.to_owned(), import)]);
+        CrateFacts { imports, debug: None, emit_settings: BTreeMap::new() }
     }
 
     fn text(function: &Function) -> &str {
@@ -497,7 +501,7 @@ mod tests {
             module.define_data(data, &description).unwrap();
         }
 
-        let facts = CrateFacts { imports: BTreeMap::new(), debug: None };
+        let facts = CrateFacts { imports: BTreeMap::new(), debug: None, emit_settings: BTreeMap::new() };
         let unit = build("unit", "wasm32-unknown-unknown", &module, &facts);
         let alignments: BTreeMap<&str, _> = unit
             .data
@@ -550,7 +554,7 @@ mod tests {
         builder.finalize(module.target_config());
         module.define_function(reader, &mut context).unwrap();
 
-        let facts = CrateFacts { imports: BTreeMap::new(), debug: None };
+        let facts = CrateFacts { imports: BTreeMap::new(), debug: None, emit_settings: BTreeMap::new() };
         let unit = build("unit", "wasm32-unknown-unknown", &module, &facts);
         let objects: Vec<(&str, u64)> = unit
             .data
@@ -577,6 +581,7 @@ mod tests {
                 .map(|name| (name.to_owned(), WasmImport { module: "host".to_owned(), field: name.to_owned() }))
                 .into(),
             debug: None,
+            emit_settings: BTreeMap::new(),
         };
 
         let unit = build("unit", "wasm32-unknown-unknown", &module, &facts);
@@ -589,6 +594,19 @@ mod tests {
             })
             .collect();
         assert_eq!(imports, [Some("host"), None]);
+    }
+
+    /// The bug: a crate compiled with an emit setting whose units do not carry it, so that emit runs every pass
+    /// and a build that asked for one off is answered as if it had not.
+    #[test]
+    fn a_unit_carries_the_emit_settings_of_its_crate_beside_the_shared_ones() {
+        let module = module();
+        let emit_settings = BTreeMap::from([("emit.inline".to_owned(), "off".to_owned())]);
+        let facts = CrateFacts { imports: BTreeMap::new(), debug: None, emit_settings };
+
+        let unit = build("unit", "wasm32-unknown-unknown", &module, &facts);
+        assert_eq!(unit.flags.get("emit.inline").map(String::as_str), Some("off"));
+        assert!(unit.flags.contains_key("opt_level"));
     }
 
     /// The bug: a unit this crate builds that the contract's own reader refuses, which every program after this

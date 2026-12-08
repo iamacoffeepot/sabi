@@ -1,0 +1,10 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:85-160"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/env.rs:170-185",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/object_module.rs:180-215",
+]
+hole = "A logic patch, not a hole; output size (round cg, seat lowering). One switch, a field of `Optimizations`, on by default: `short_copies_helper`. On, a short copy (0027) is a `call` of one helper each object defines on the first ask (new `Env::short_copy_helper`, default none, which keeps the copy inline; off, the copy is inline as in 0027), of type `[i32 i32 i32] -> [i32]`, whose body is the same test of the length and pieces, returning the destination as `memmove` does. The copy's instruction list moves into a free function both forms write. The longest copy written as pieces stays 16 bytes (`SHORT_COPY_BYTES`): with the helper, 32 measured flat (instructions -0.03% tree, 0 jaq) and 8 costs instructions (+0.13% tree, inline form). Measured against the inline form for its size and its instructions; the link's fold merges the identical helpers across objects into one, which at its size the link's inliner leaves a call at every site."
+filled_by = "patches/clif-to-wasm/0029-short-copy-helper.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (the call with its result dropped and returned, the inline copy unchanged byte for byte, and an environment without a helper kept inline), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

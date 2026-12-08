@@ -1,0 +1,355 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index 70943a0..aacc55b 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -194,6 +194,11 @@ pub fn compile_function(
+     env: &mut dyn Env,
+ ) -> Result<CompiledFunction> {
+     let func = legalize_i128::prepare(func, &config.module)?;
++    let func = if config.opts.const_slots {
++        crate::const_slots::rewrite(func, env)?
++    } else {
++        func
++    };
+     let info = analysis::FuncInfo::compute(&func)?;
+     let trees = expr_trees::build(
+         &func,
+diff --git a/src/config.rs b/src/config.rs
+index daef84b..7d3eab7 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -171,6 +171,9 @@ pub struct Optimizations {
+     /// 16 bytes, whose returned destination is dead, as plain stores instead
+     /// of `memory.fill`, which engines run as a call into the host.
+     pub small_fills: bool,
++    /// Read a frame slot that only copies of one read-only data object fill
++    /// and only loads read from the data itself, and leave the copies out.
++    pub const_slots: bool,
+ }
+ 
+ impl Optimizations {
+@@ -192,6 +195,7 @@ impl Optimizations {
+             remat_symbols: false,
+             drop_empty_if: false,
+             small_fills: false,
++            const_slots: false,
+         }
+     }
+ }
+@@ -214,6 +218,7 @@ impl Default for Optimizations {
+             remat_symbols: true,
+             drop_empty_if: true,
+             small_fills: true,
++            const_slots: true,
+         }
+     }
+ }
+diff --git a/src/const_slots.rs b/src/const_slots.rs
+new file mode 100644
+index 0000000..4b29bf8
+--- /dev/null
++++ b/src/const_slots.rs
+@@ -0,0 +1,246 @@
++//! A frame slot filled by a copy of read-only data and then only read: its
++//! reads read the data, and the copies go.
++//!
++//! A Rust `const` array used by value arrives as a slot that a `memcpy` of
++//! the whole slot fills from a data symbol, read by loads at addresses built
++//! from the slot's address. The slot cannot become values (its index is not
++//! a constant), so every call, or every iteration of a loop, copies the
++//! whole table into the frame; an engine runs a long copy as a call into the
++//! host. When nothing else touches the slot, every `stack_addr` of it is the
++//! data symbol's address at the same offset, and the copies are dead.
++
++use alloc::borrow::Cow;
++use alloc::collections::BTreeMap;
++use alloc::vec;
++use alloc::vec::Vec;
++
++use cranelift_codegen::ir::{
++    self, Function, GlobalValue, GlobalValueData, Inst, InstBuilder, InstructionData as D, Opcode,
++    StackSlot, Value, ValueDef, immediates::Imm64,
++};
++
++use crate::{Env, MemoryInstruction, Name, Result};
++
++/// What the slot's references were found to be: the copies that fill it, and
++/// the `stack_addr`s that name it.
++#[derive(Default)]
++struct Uses {
++    copies: Vec<Inst>,
++    addresses: Vec<Inst>,
++}
++
++/// The copy's source, when one copy of the slot reads read-only data: the
++/// symbol and its offset.
++#[derive(Clone, PartialEq)]
++struct Source {
++    name: ir::ExternalName,
++    offset: i64,
++    colocated: bool,
++}
++
++/// `func` with every slot that only copies of one read-only data object fill
++/// and only loads read, read from the data instead. Borrowed when no slot
++/// qualifies.
++pub(crate) fn rewrite<'a>(func: Cow<'a, Function>, env: &mut dyn Env) -> Result<Cow<'a, Function>> {
++    let users = users(&func);
++    let mut slots: BTreeMap<StackSlot, Uses> = BTreeMap::new();
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            if let D::StackAddr { stack_slot, .. } = func.dfg.insts[inst] {
++                slots.entry(stack_slot).or_default().addresses.push(inst);
++            }
++        }
++    }
++    let mut sources: Vec<(StackSlot, Source)> = Vec::new();
++    for (&slot, uses) in &mut slots {
++        if let Some(source) = only_read(&func, env, &users, slot, uses)? {
++            sources.push((slot, source));
++        }
++    }
++    if sources.is_empty() {
++        return Ok(func);
++    }
++    let mut func = func;
++    let f = func.to_mut();
++    for (slot, source) in sources {
++        let uses = &slots[&slot];
++        for &copy in &uses.copies {
++            f.layout.remove_inst(copy);
++        }
++        for &address in &uses.addresses {
++            let D::StackAddr { offset, .. } = f.dfg.insts[address] else {
++                unreachable!("collected as a stack_addr");
++            };
++            let ty = f.dfg.value_type(f.dfg.first_result(address));
++            let gv = symbol(f, &source, i64::from(offset));
++            f.replace(address).symbol_value(ty, gv);
++        }
++    }
++    Ok(func)
++}
++
++/// Every instruction that uses each value, block arguments included.
++fn users(func: &Function) -> BTreeMap<Value, Vec<Inst>> {
++    let mut users: BTreeMap<Value, Vec<Inst>> = BTreeMap::new();
++    for block in func.layout.blocks() {
++        for inst in func.layout.block_insts(block) {
++            for value in func.dfg.inst_values(inst) {
++                users.entry(func.dfg.resolve_aliases(value)).or_default().push(inst);
++            }
++        }
++    }
++    users
++}
++
++/// The one read-only source every copy of `slot` reads, when the slot's
++/// addresses are used only as the destination of such a copy of the whole
++/// slot or, through `iadd`, as the address of a load. Fills `uses.copies`.
++fn only_read(
++    func: &Function,
++    env: &mut dyn Env,
++    users: &BTreeMap<Value, Vec<Inst>>,
++    slot: StackSlot,
++    uses: &mut Uses,
++) -> Result<Option<Source>> {
++    let size = i64::from(func.sized_stack_slots[slot].size);
++    let mut source: Option<Source> = None;
++    for &address in &uses.addresses {
++        let D::StackAddr { offset, .. } = func.dfg.insts[address] else {
++            return Ok(None);
++        };
++        let mut work = vec![func.dfg.first_result(address)];
++        while let Some(value) = work.pop() {
++            for &user in users.get(&value).map(Vec::as_slice).unwrap_or(&[]) {
++                let data = &func.dfg.insts[user];
++                let opcode = data.opcode();
++                let args = func.dfg.inst_args(user);
++                let loaded = is_load(opcode) && args.first() == Some(&value);
++                if loaded {
++                    continue;
++                }
++                let added = opcode == Opcode::Iadd && args.iter().filter(|&&a| a == value).count() == 1;
++                if added {
++                    work.push(func.dfg.first_result(user));
++                    continue;
++                }
++                let whole = i64::from(offset) == 0 && value == func.dfg.first_result(address);
++                let Some(read) = copy_source(func, env, users, user, value, size)? else {
++                    return Ok(None);
++                };
++                let same = source.as_ref().is_none_or(|known| *known == read);
++                if !whole || !same {
++                    return Ok(None);
++                }
++                source = Some(read);
++                if !uses.copies.contains(&user) {
++                    uses.copies.push(user);
++                }
++            }
++        }
++    }
++    Ok(source)
++}
++
++fn is_load(opcode: Opcode) -> bool {
++    matches!(
++        opcode,
++        Opcode::Load
++            | Opcode::Uload8
++            | Opcode::Sload8
++            | Opcode::Uload16
++            | Opcode::Sload16
++            | Opcode::Uload32
++            | Opcode::Sload32
++    )
++}
++
++/// The source of `call`, when it is a `memcpy` or `memmove` of `size` bytes
++/// into `destination` from a read-only data symbol, its result unused.
++fn copy_source(
++    func: &Function,
++    env: &mut dyn Env,
++    users: &BTreeMap<Value, Vec<Inst>>,
++    call: Inst,
++    destination: Value,
++    size: i64,
++) -> Result<Option<Source>> {
++    let D::Call { func_ref, .. } = func.dfg.insts[call] else {
++        return Ok(None);
++    };
++    let name = Name::resolve(func, &func.dfg.ext_funcs[func_ref].name);
++    let copies = env.memory_instruction(name)? == Some(MemoryInstruction::Copy);
++    let args = func.dfg.inst_args(call);
++    let shaped = args.len() == 3 && args[0] == destination && args[1] != destination;
++    let results = func.dfg.inst_results(call);
++    if !copies || !shaped || results.len() != 1 {
++        return Ok(None);
++    }
++    let result_used = users.contains_key(&func.dfg.resolve_aliases(results[0]));
++    let whole = constant(func, args[2]) == Some(size);
++    if result_used || !whole {
++        return Ok(None);
++    }
++    let Some((gv, offset)) = symbol_of(func, args[1]) else {
++        return Ok(None);
++    };
++    let GlobalValueData::Symbol { ref name, offset: base, colocated, tls } = func.global_values[gv] else {
++        return Ok(None);
++    };
++    if tls {
++        return Ok(None);
++    }
++    let read_only = env.read_only(Name::resolve(func, name))?;
++    if !read_only {
++        return Ok(None);
++    }
++    Ok(Some(Source { name: name.clone(), offset: base.bits() + offset, colocated }))
++}
++
++/// The global value `v` is the address of, and an offset from it, when `v`
++/// is a `symbol_value` of a symbol plus any number of
++/// constants.
++fn symbol_of(func: &Function, v: Value) -> Option<(GlobalValue, i64)> {
++    let mut value = v;
++    let mut offset = 0i64;
++    loop {
++        let ValueDef::Result(inst, 0) = func.dfg.value_def(func.dfg.resolve_aliases(value)) else {
++            return None;
++        };
++        match func.dfg.insts[inst] {
++            D::UnaryGlobalValue { opcode: Opcode::SymbolValue, global_value } => {
++                return Some((global_value, offset));
++            }
++            D::Binary { opcode: Opcode::Iadd, args: [a, b] } => {
++                let (base, k) = match (constant(func, a), constant(func, b)) {
++                    (_, Some(k)) => (a, k),
++                    (Some(k), None) => (b, k),
++                    (None, None) => return None,
++                };
++                value = base;
++                offset = offset.checked_add(k)?;
++            }
++            _ => return None,
++        }
++    }
++}
++
++/// The value of `v` when it is an `iconst`.
++fn constant(func: &Function, v: Value) -> Option<i64> {
++    let ValueDef::Result(inst, 0) = func.dfg.value_def(func.dfg.resolve_aliases(v)) else {
++        return None;
++    };
++    match func.dfg.insts[inst] {
++        D::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
++        _ => None,
++    }
++}
++
++/// A global value for `source` plus `offset`.
++fn symbol(func: &mut Function, source: &Source, offset: i64) -> GlobalValue {
++    func.create_global_value(GlobalValueData::Symbol {
++        name: source.name.clone(),
++        offset: Imm64::new(source.offset + offset),
++        colocated: source.colocated,
++        tls: false,
++    })
++}
+diff --git a/src/env.rs b/src/env.rs
+index e4a6a76..945f3ca 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -182,4 +182,16 @@ pub trait Env {
+         let _ = name;
+         Ok(None)
+     }
++
++    /// Whether `name` is data the module declares read-only, so that nothing
++    /// writes it while the program runs. The default implementation answers
++    /// `false` for every name.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if `name` does not name a known symbol.
++    fn read_only(&mut self, name: Name<'_>) -> Result<bool> {
++        let _ = name;
++        Ok(false)
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 6fac839..5e87eef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -94,6 +94,7 @@ pub use wasm_encoder;
+ mod analysis;
+ mod compile;
+ mod config;
++mod const_slots;
+ mod emit;
+ mod env;
+ mod error;
+diff --git a/src/object_module.rs b/src/object_module.rs
+index eb12dcc..2083ee4 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -584,6 +584,19 @@ impl Env for ObjEnv<'_> {
+         let decl = self.m.declarations.get_function_decl(id);
+         Ok(self.m.memory_instruction_of(&decl.linkage_name(id)))
+     }
++
++    fn read_only(&mut self, name: Name<'_>) -> Result<bool> {
++        let Name::User(u) = name else {
++            return Ok(false);
++        };
++        if u.namespace != 1 {
++            return Ok(false);
++        }
++        // Data another unit defines is declared here without its
++        // mutability, so only data this unit defines is known read-only.
++        let decl = self.m.declarations.get_data_decl(DataId::from_u32(u.index));
++        Ok(decl.linkage.is_definable() && !decl.writable && !decl.tls)
++    }
+ }
+ 
+ impl Module for WasmObjectModule {

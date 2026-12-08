@@ -1,0 +1,5 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/const_slots.rs"
+hole = "A logic patch, not a hole; emit time (round cg, seat lowering). `const_slots` (0024) built a map of every value's users in every function before it knew whether the function had a frame slot: 1.5% of emit's instructions on the heaviest jaq unit. It now returns at once unless some call's operands could fill a slot whole from a symbol (first a `stack_addr` of the slot at offset 0, then a symbol's address plus constants, then the slot's size): a condition every slot the rewrite takes already met, so output is unchanged, and only those slots are looked at further, with the users map built only then."
+filled_by = "patches/clif-to-wasm/0025-const-slots-cost.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (the const_slots tests, unchanged), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

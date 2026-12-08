@@ -1,0 +1,560 @@
+diff --git a/src/config.rs b/src/config.rs
+index 4adf84e..f047aa1 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -139,6 +139,21 @@ pub struct Optimizations {
+     pub coalesce: bool,
+     /// Fuse `local.set x; local.get x` into `local.tee x`.
+     pub use_tee: bool,
++    /// Fold `iadd x, K` (a constant `K`) under a load or store into the
++    /// memarg's `offset=`.
++    pub fold_offsets: bool,
++    /// Write no `br` to a merge block that the code reaches by running on.
++    pub fall_through: bool,
++    /// Write no `else` for an else-arm with no code.
++    pub skip_empty_else: bool,
++    /// End the body without the `return` that is its last instruction.
++    pub trailing_return: bool,
++    /// Lay out only the stack slots a live instruction names, and give a
++    /// function a frame only when one is left.
++    pub frame_by_reference: bool,
++    /// Keep the frame of a function that calls nothing below the stack
++    /// pointer without moving the stack pointer global.
++    pub leaf_frames: bool,
+ }
+ 
+ impl Optimizations {
+@@ -148,6 +163,12 @@ impl Optimizations {
+             stack_values: false,
+             coalesce: false,
+             use_tee: false,
++            fold_offsets: false,
++            fall_through: false,
++            skip_empty_else: false,
++            trailing_return: false,
++            frame_by_reference: false,
++            leaf_frames: false,
+         }
+     }
+ }
+@@ -158,6 +179,12 @@ impl Default for Optimizations {
+             stack_values: true,
+             coalesce: true,
+             use_tee: true,
++            fold_offsets: true,
++            fall_through: true,
++            skip_empty_else: true,
++            trailing_return: true,
++            frame_by_reference: true,
++            leaf_frames: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index f3a3592..4fa0d70 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -31,7 +31,7 @@ use crate::{
+ use alloc::borrow::Cow;
+ use alloc::format;
+ use alloc::vec::Vec;
+-use cranelift_codegen::entity::SecondaryMap;
++use cranelift_codegen::entity::{EntitySet, SecondaryMap};
+ use cranelift_codegen::ir::{
+     AbiParam, ArgumentExtension, ArgumentPurpose, Endianness, FuncRef, Function, Inst,
+     InstructionData as D, MemFlags, Opcode, SigRef, Signature, SourceLoc, StackSlot, Type, Value,
+@@ -71,6 +71,10 @@ struct Frame {
+     size: u32,
+     /// The stack pointer global.
+     sp: GlobalIndex,
++    /// Whether the prologue moved the stack pointer global below the frame,
++    /// so the epilogue moves it back. A function that calls nothing keeps
++    /// its frame below the stack pointer without writing the global.
++    written_back: bool,
+ }
+ 
+ pub(crate) struct Emitter<'ctx> {
+@@ -187,7 +191,9 @@ impl<'ctx> Emitter<'ctx> {
+                 }
+             }
+         }
+-        if !func.sized_stack_slots.is_empty() || byval_size > 0 {
++        let referenced = self.referenced_slots();
++        let any_slot = func.sized_stack_slots.keys().any(|slot| referenced.contains(slot));
++        if any_slot || byval_size > 0 {
+             let Some(sp) = config.module.stack_pointer_global else {
+                 return error::unsupported(
+                     "stack slots without ModuleLayout::stack_pointer_global",
+@@ -195,6 +201,9 @@ impl<'ctx> Emitter<'ctx> {
+             };
+             let mut size: u32 = 0;
+             for (slot, data) in func.sized_stack_slots.iter() {
++                if !referenced.contains(slot) {
++                    continue;
++                }
+                 if data.align_shift > 4 {
+                     return error::unsupported("stack slot alignment above 16");
+                 }
+@@ -217,7 +226,13 @@ impl<'ctx> Emitter<'ctx> {
+             let (byval_base, size) = size;
+             self.byval_base = byval_base;
+             let fp = self.new_local(config.module.ptr_ty());
+-            self.frame = Some(Frame { fp, size, sp });
++            let written_back = !config.opts.leaf_frames || self.makes_a_call()?;
++            self.frame = Some(Frame {
++                fp,
++                size,
++                sp,
++                written_back,
++            });
+             // Trap if allocating `size` bytes would push `sp` below `limit`
+             // (or if `sp` is already below `limit`). Checking `sp < limit + size`
+             // rather than `sp - size < limit` or `sp - limit < size` avoids
+@@ -238,8 +253,12 @@ impl<'ctx> Emitter<'ctx> {
+             self.global_get(sp);
+             self.ptr_const(size as i64);
+             self.ptr_sub();
+-            self.local_tee(fp);
+-            self.global_set(sp);
++            if written_back {
++                self.local_tee(fp);
++                self.global_set(sp);
++            } else {
++                self.local_set(fp);
++            }
+         }
+ 
+         // Callers may pass arbitrary bits in the upper bits of narrow
+@@ -268,8 +287,64 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
++    /// The slots a live instruction names. With `frame_by_reference` off,
++    /// every declared slot.
++    fn referenced_slots(&self) -> EntitySet<StackSlot> {
++        let func = self.func;
++        let mut referenced = EntitySet::new();
++        if !self.config.opts.frame_by_reference {
++            for slot in func.sized_stack_slots.keys() {
++                referenced.insert(slot);
++            }
++            return referenced;
++        }
++        for &block in &self.info.rpo {
++            for inst in func.layout.block_insts(block) {
++                if !self.info.live_inst[inst] {
++                    continue;
++                }
++                if let D::StackAddr { stack_slot, .. } = func.dfg.insts[inst] {
++                    referenced.insert(stack_slot);
++                }
++            }
++        }
++        referenced
++    }
++
++    /// Whether a live instruction of the function is lowered to a call or a
++    /// throw: anything that runs code which could see the stack pointer.
++    /// A call written as a memory instruction is not one.
++    fn makes_a_call(&mut self) -> Result<bool> {
++        let func = self.func;
++        for &block in &self.info.rpo {
++            for inst in func.layout.block_insts(block) {
++                if !self.info.live_inst[inst] {
++                    continue;
++                }
++                let data = &func.dfg.insts[inst];
++                if !data.opcode().is_call() {
++                    continue;
++                }
++                let D::Call { func_ref, .. } = *data else {
++                    return Ok(true);
++                };
++                let name = Name::resolve(func, &func.dfg.ext_funcs[func_ref].name);
++                if self.env.memory_instruction(name)?.is_none() {
++                    return Ok(true);
++                }
++            }
++        }
++        Ok(false)
++    }
++
+     pub fn epilogue(&mut self) {
+-        if let Some(Frame { fp, size, sp }) = self.frame {
++        if let Some(Frame {
++            fp,
++            size,
++            sp,
++            written_back: true,
++        }) = self.frame
++        {
+             self.local_get(fp);
+             self.ptr_const(size as i64);
+             self.ptr_add();
+@@ -299,6 +374,16 @@ impl<'ctx> Emitter<'ctx> {
+         self.ins(I::LocalTee(l.0));
+     }
+ 
++    /// Start the else-arm of the innermost `if`.
++    pub(crate) fn else_arm(&mut self) {
++        self.body.else_arm(self.config.opts.skip_empty_else);
++    }
++
++    /// End the innermost `if`.
++    pub(crate) fn end_if(&mut self) {
++        self.body.end_if();
++    }
++
+     pub fn global_get(&mut self, g: GlobalIndex) {
+         if self.config.module.relocatable {
+             self.body.op(&[0x23]);
+@@ -564,7 +649,10 @@ impl<'ctx> Emitter<'ctx> {
+     pub fn finish(mut self) -> Result<CompiledFunction> {
+         let (params, results) =
+             wasm_types::wasm_signature(&self.func.signature, &self.config.module)?;
+-        self.ins(I::Unreachable);
++        let returned = self.config.opts.trailing_return && self.body.drop_trailing_return();
++        if !returned {
++            self.ins(I::Unreachable);
++        }
+         self.ins(I::End);
+         let (body, relocs, srclocs) = self.body.finish();
+         let mut decls: Vec<(u32, ValType)> = Vec::new();
+@@ -789,6 +877,11 @@ impl<'ctx> Emitter<'ctx> {
+         if let Some(folded) = self.frame_address(offset) {
+             return Ok(folded);
+         }
++        if self.config.opts.fold_offsets {
++            if let Some(folded) = self.added_address(offset)? {
++                return Ok(folded);
++            }
++        }
+         self.address()?;
+         if offset >= 0 {
+             Ok(offset as u64)
+@@ -820,11 +913,7 @@ impl<'ctx> Emitter<'ctx> {
+         else {
+             return None;
+         };
+-        let pointer = match self.config.module.address_type {
+-            AddressType::I32 => types::I32,
+-            AddressType::I64 => types::I64,
+-        };
+-        if self.ty(v) != pointer {
++        if self.ty(v) != self.pointer_type() {
+             return None;
+         }
+         let total = i64::from(self.slot_offset[stack_slot])
+@@ -838,6 +927,118 @@ impl<'ctx> Emitter<'ctx> {
+         Some(total as u64)
+     }
+ 
++    /// If the next operand is `iadd x, K` or `iadd K, x` of the address type,
++    /// with `K` a constant and the add folded into the tree being emitted,
++    /// take it without writing the add: push `x` (the frame pointer when `x`
++    /// is a stack slot's address) and return the constant part plus `offset`
++    /// for the memarg. `None` (nothing taken) for any other operand, or when
++    /// the sum is negative or does not fit the memarg.
++    ///
++    /// The memarg's add does not wrap where CLIF's does. The two differ only
++    /// when `x + K` passes the top of the address space: CLIF's address is
++    /// then below `K`, and the memarg's is past every byte of a 32-bit
++    /// memory, so the access traps where CLIF's would have reached the lowest
++    /// bytes of memory. A Rust program reaches an address that way only by
++    /// wrapping pointer arithmetic across address 0.
++    fn added_address(&mut self, offset: i32) -> Result<Option<u64>> {
++        let &(next, end) = self.cursors.last().expect("operand() outside inst()");
++        assert!(next < end, "too many operands requested");
++        let Some((base, constant)) = self.constant_addend(self.operand_stack[next]) else {
++            return Ok(None);
++        };
++        let slot = self.slot_address(base);
++        let total = constant + i64::from(offset) + slot.unwrap_or(0);
++        let limit = match self.config.module.address_type {
++            AddressType::I32 => i64::from(u32::MAX),
++            AddressType::I64 => i64::MAX,
++        };
++        if !(0..=limit).contains(&total) {
++            return Ok(None);
++        }
++        self.cursors.last_mut().expect("checked above").0 += 1;
++        match slot {
++            Some(_) => self.local_get(self.fp()),
++            None => self.value(base)?,
++        }
++        Ok(Some(total as u64))
++    }
++
++    /// The parts of `v` when it is `iadd x, K` or `iadd K, x` of the address
++    /// type, `K` a constant, folded into the tree being emitted: `x` and `K`.
++    fn constant_addend(&self, v: Value) -> Option<(Value, i64)> {
++        let dfg = &self.func.dfg;
++        let ValueDef::Result(d, _) = dfg.value_def(v) else {
++            return None;
++        };
++        let D::Binary {
++            opcode: Opcode::Iadd,
++            args: [a, b],
++        } = dfg.insts[d]
++        else {
++            return None;
++        };
++        let folded = self.trees.is_inlined(d);
++        let of_address_type = self.ty(v) == self.pointer_type();
++        if !folded || !of_address_type {
++            return None;
++        }
++        match (self.constant_value(a), self.constant_value(b)) {
++            (_, Some(k)) => Some((a, k)),
++            (Some(k), None) => Some((b, k)),
++            (None, None) => None,
++        }
++    }
++
++    /// The value of `v` when it is an `iconst` of `i32` or `i64`, read as
++    /// signed at its own width.
++    fn constant_value(&self, v: Value) -> Option<i64> {
++        let dfg = &self.func.dfg;
++        let ValueDef::Result(d, _) = dfg.value_def(v) else {
++            return None;
++        };
++        let D::UnaryImm {
++            opcode: Opcode::Iconst,
++            imm,
++        } = dfg.insts[d]
++        else {
++            return None;
++        };
++        match self.ty(v) {
++            types::I32 => Some(i64::from(imm.bits() as i32)),
++            types::I64 => Some(imm.bits()),
++            _ => None,
++        }
++    }
++
++    /// The frame offset `v` points at when it is a stack slot's address of
++    /// the address type.
++    fn slot_address(&self, v: Value) -> Option<i64> {
++        let ValueDef::Result(d, _) = self.func.dfg.value_def(v) else {
++            return None;
++        };
++        let D::StackAddr {
++            opcode: Opcode::StackAddr,
++            stack_slot,
++            offset,
++        } = self.func.dfg.insts[d]
++        else {
++            return None;
++        };
++        let of_address_type = self.ty(v) == self.pointer_type();
++        if !of_address_type {
++            return None;
++        }
++        Some(i64::from(self.slot_offset[stack_slot]) + i64::from(i32::from(offset)))
++    }
++
++    /// The CLIF type of an address.
++    fn pointer_type(&self) -> Type {
++        match self.config.module.address_type {
++            AddressType::I32 => types::I32,
++            AddressType::I64 => types::I64,
++        }
++    }
++
+     /// Emit `stack_addr` for `stack_slot` + `offset` with result type `ty`.
+     pub(crate) fn stack_addr(
+         &mut self,
+@@ -1085,6 +1286,11 @@ struct Body {
+     bytes: Vec<u8>,
+     pending_set: Option<u32>,
+     use_tee: bool,
++    /// An `else` written only once its arm writes something: an `if` whose
++    /// else-arm stays empty ends without one.
++    else_arm: ElseArm,
++    /// Where the last instruction written, when it was a `return`, starts.
++    last_return: LastReturn,
+     relocs: Vec<Reloc>,
+     /// Where each run of `bytes` lowered from one instruction starts.
+     srclocs: Vec<BodySrcLoc>,
+@@ -1099,6 +1305,8 @@ impl Body {
+             bytes: Vec::new(),
+             pending_set: None,
+             use_tee,
++            else_arm: ElseArm::Written,
++            last_return: LastReturn::Other,
+             relocs: Vec::new(),
+             srclocs: Vec::new(),
+             unplaced: 0,
+@@ -1140,6 +1348,8 @@ impl Body {
+     /// Raw opcode bytes, for instructions whose immediates are relocated.
+     fn op(&mut self, opcode: &[u8]) {
+         self.flush();
++        self.write_else();
++        self.last_return = LastReturn::Other;
+         self.bytes.extend_from_slice(opcode);
+     }
+ 
+@@ -1179,15 +1389,65 @@ impl Body {
+             I::LocalSet(l).encode(&mut self.bytes);
+             self.place_marks_after_set();
+         }
++        self.write_else();
+         if let I::LocalSet(l) = i {
+             self.pending_set = Some(l);
+             return;
+         }
++        self.last_return = match i {
++            I::Return => LastReturn::At(self.bytes.len()),
++            _ => LastReturn::Other,
++        };
+         i.encode(&mut self.bytes);
+     }
+ 
++    /// Start an `if`'s else-arm; with `lazy`, the `else` is written only
++    /// when the arm writes its first instruction.
++    fn else_arm(&mut self, lazy: bool) {
++        self.flush();
++        self.else_arm = ElseArm::Pending;
++        if !lazy {
++            self.write_else();
++        }
++    }
++
++    fn write_else(&mut self) {
++        if self.else_arm == ElseArm::Pending {
++            self.else_arm = ElseArm::Written;
++            I::Else.encode(&mut self.bytes);
++        }
++    }
++
++    /// End an `if`. An else-arm that wrote nothing leaves no `else`.
++    fn end_if(&mut self) {
++        self.flush();
++        self.else_arm = ElseArm::Written;
++        self.last_return = LastReturn::Other;
++        I::End.encode(&mut self.bytes);
++    }
++
++    /// Take off a `return` that is the last instruction of the body, which
++    /// the function's own `end` does as well. Whether one was taken off.
++    fn drop_trailing_return(&mut self) -> bool {
++        self.flush();
++        let LastReturn::At(start) = self.last_return else {
++            return false;
++        };
++        let last = start + 1 == self.bytes.len();
++        if !last {
++            return false;
++        }
++        self.bytes.truncate(start);
++        for m in &mut self.srclocs {
++            m.offset = m.offset.min(start as u32);
++        }
++        self.last_return = LastReturn::Other;
++        true
++    }
++
+     fn finish(mut self) -> (Vec<u8>, Vec<Reloc>, Vec<BodySrcLoc>) {
+         self.flush();
++        self.write_else();
+         // Drop the runs with no bytes (an instruction whose first code is its
+         // first operand's) and join neighbours from one location.
+         let mut srclocs: Vec<BodySrcLoc> = Vec::new();
+@@ -1206,6 +1466,20 @@ impl Body {
+     }
+ }
+ 
++/// Whether the `else` of the innermost open `if` is still to be written.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum ElseArm {
++    Written,
++    Pending,
++}
++
++/// The last instruction a [`Body`] wrote, when it was a `return`.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum LastReturn {
++    At(usize),
++    Other,
++}
++
+ /// Returns `v` as a signed LEB padded to `N` bytes. With `N` = 5, a `u32`
+ /// encodes the same as an unsigned LEB: it is non-negative and fits in 35 bits.
+ pub(crate) fn padded_leb<const N: usize>(mut v: i64) -> [u8; N] {
+diff --git a/src/structure.rs b/src/structure.rs
+index 6b84505..cdb3cc3 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -136,11 +136,15 @@ impl Structurer<'_> {
+                     }
+                     self.branch(src, call)?;
+                 }
+-                Task::Else => self.e.ins(I::Else),
++                Task::Else => self.e.else_arm(),
+                 Task::Unreachable => self.e.ins(I::Unreachable),
+                 Task::End => {
+-                    self.labels.pop();
+-                    self.e.ins(I::End);
++                    let closed = self.labels.pop();
++                    if closed == Some(Label::If) {
++                        self.e.end_if();
++                    } else {
++                        self.e.ins(I::End);
++                    }
+                 }
+             }
+         }
+@@ -544,6 +548,41 @@ impl Structurer<'_> {
+         self.e.at(term.expect("block has a terminator"));
+     }
+ 
++    /// Whether code that ends here, writing nothing more, runs on into the
++    /// tree of the merge block `t`: every task before it only closes labels,
++    /// the last of them the `block` that `t` follows. A then-arm runs on
++    /// after its `if`'s `end`, past the else-arm. In the dispatch loop of an
++    /// irreducible function, never.
++    fn falls_through_to(&self, t: Block) -> bool {
++        if self.dispatch_label.is_some() {
++            return false;
++        }
++        let mut open = self.labels.len();
++        let mut past_else_arm = false;
++        for task in self.tasks.iter().rev() {
++            match task {
++                Task::End => {
++                    let Some(inner) = open.checked_sub(1) else {
++                        return false;
++                    };
++                    open = inner;
++                    past_else_arm = false;
++                    match self.labels[open] {
++                        Label::BlockFollowedBy(y) => return y == t,
++                        Label::If | Label::Loop(_) | Label::Other => {}
++                        Label::Dispatch => return false,
++                    }
++                }
++                Task::Else => past_else_arm = true,
++                _ if past_else_arm => {}
++                Task::Tree(_) | Task::Branch { .. } | Task::Catch { .. } | Task::Unreachable => {
++                    return false;
++                }
++            }
++        }
++        false
++    }
++
+     /// Move the block arguments into the target's parameters and transfer
+     /// control.
+     fn branch(&mut self, src: Block, call: BlockCall) -> Result<()> {
+@@ -583,7 +622,10 @@ impl Structurer<'_> {
+         } else if info.is_backward(src, t) {
+             self.e.ins(I::Br(self.br_depth(Label::Loop(t))));
+         } else if info.is_merge(t) {
+-            self.e.ins(I::Br(self.br_depth(Label::BlockFollowedBy(t))));
++            let skip = self.e.config.opts.fall_through && self.falls_through_to(t);
++            if !skip {
++                self.e.ins(I::Br(self.br_depth(Label::BlockFollowedBy(t))));
++            }
+         } else {
+             self.tasks.push(Task::Tree(t));
+         }

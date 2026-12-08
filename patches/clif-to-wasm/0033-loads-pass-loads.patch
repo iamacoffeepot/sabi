@@ -1,0 +1,133 @@
+diff --git a/src/compile.rs b/src/compile.rs
+index 2fbd0fe..06cbbcd 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -218,6 +218,7 @@ pub fn compile_function(
+         &info,
+         config.opts.stack_values,
+         config.opts.remat_symbols,
++        config.opts.loads_pass_loads,
+     );
+     let locals = locals::allocate(&func, &info, &trees, config.opts.coalesce)?;
+     structure::emit_function(&func, config, env, &info, &trees, locals)
+diff --git a/src/config.rs b/src/config.rs
+index af3aac0..9d3b058 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -208,6 +208,10 @@ pub struct Optimizations {
+     /// jumps, so that expression trees and live ranges cross the edge: fewer
+     /// locals and `local.set`s (size; an engine merges such blocks itself).
+     pub merge_jumps: bool,
++    /// A plain load may move past another plain load to its one use, so its
++    /// value stays on the operand stack (size; the engine schedules loads
++    /// itself).
++    pub loads_pass_loads: bool,
+ }
+ 
+ impl Optimizations {
+@@ -238,6 +242,7 @@ impl Optimizations {
+             unreachable_edges: false,
+             unreachable_chains: false,
+             merge_jumps: false,
++            loads_pass_loads: false,
+         }
+     }
+ }
+@@ -269,6 +274,7 @@ impl Default for Optimizations {
+             unreachable_edges: true,
+             unreachable_chains: true,
+             merge_jumps: true,
++            loads_pass_loads: true,
+         }
+     }
+ }
+diff --git a/src/expr_trees.rs b/src/expr_trees.rs
+index cecf652..d463fdf 100644
+--- a/src/expr_trees.rs
++++ b/src/expr_trees.rs
+@@ -146,27 +146,39 @@ pub(crate) fn build(
+     info: &FuncInfo,
+     stack_values: bool,
+     remat_symbols: bool,
++    loads_pass_loads: bool,
+ ) -> ExprTrees {
+     let mut s = ExprTrees {
+         root_of: SecondaryMap::new(),
+     };
+     let mut color: SecondaryMap<Inst, u32> = SecondaryMap::new();
+     let mut effectful: SecondaryMap<Inst, bool> = SecondaryMap::new();
++    // With `loads_pass_loads`, the same count over the effectful instructions
++    // that are not a plain load: a plain load may move past a plain load.
++    let mut write_color: SecondaryMap<Inst, u32> = SecondaryMap::new();
++    let mut plain_load: SecondaryMap<Inst, bool> = SecondaryMap::new();
+     let mut ops = Vec::new();
+     // (value, allow side effects, depth)
+     let mut worklist: Vec<(Value, bool, u32)> = Vec::new();
+ 
+     for &block in &info.rpo {
+         let mut c = 0;
++        let mut w = 0;
+         for inst in func.layout.block_insts(block) {
+             if !info.live_inst[inst] || analysis::is_remat_with(func, inst, remat_symbols) {
+                 continue;
+             }
+             s.root_of[inst] = Some(inst);
+             color[inst] = c;
++            write_color[inst] = w;
+             if analysis::has_lowering_side_effect(func, inst) {
+                 effectful[inst] = true;
+                 c += 1;
++                let load = loads_pass_loads && is_plain_load(func, inst);
++                plain_load[inst] = load;
++                if !load {
++                    w += 1;
++                }
+             }
+         }
+         if !stack_values {
+@@ -178,6 +190,7 @@ pub(crate) fn build(
+                 continue;
+             }
+             let mut moved = 0;
++            let mut moved_writes = 0;
+             operands(func, info, root, &mut ops);
+             worklist.extend(ops.iter().map(|o| (o.value, !o.conditional, 1)));
+ 
+@@ -194,10 +207,20 @@ pub(crate) fn build(
+                     continue;
+                 }
+                 if effectful[d] {
+-                    if !allow_effects || color[root] - color[d] - 1 != moved {
++                    // Every effectful instruction between `d` and the root is
++                    // already in the tree, after `d`; for a plain load, every
++                    // one that is not a plain load.
++                    let in_order = match plain_load[d] {
++                        true => write_color[root] - write_color[d] == moved_writes,
++                        false => color[root] - color[d] - 1 == moved,
++                    };
++                    if !allow_effects || !in_order {
+                         continue;
+                     }
+                     moved += 1;
++                    if !plain_load[d] {
++                        moved_writes += 1;
++                    }
+                 }
+                 s.root_of[d] = Some(root);
+                 operands(func, info, d, &mut ops);
+@@ -211,6 +234,15 @@ pub(crate) fn build(
+     s
+ }
+ 
++/// Whether `inst` only reads memory: a load that writes nothing, calls
++/// nothing and has no other effect than a trap. Two of them may run in either
++/// order: each reads what it read before, and either trap ends the program.
++fn is_plain_load(func: &Function, inst: Inst) -> bool {
++    let op = func.dfg.insts[inst].opcode();
++    let reads_only = op.can_load() && !op.can_store() && !op.is_call() && !op.other_side_effects();
++    reads_only && op != Opcode::GetPinnedReg && op != Opcode::AtomicLoad
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
