@@ -25,7 +25,7 @@
 use wasm_rustc_contracts::{NamedNativeLibrary, NativeLibrary, Object, Ref};
 
 /// The libraries given to this build, in the order they were given.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Available {
     libraries: Vec<(String, Vec<Ref<Object>>)>,
     /// What every link of the target takes, whatever the crate names: start objects, then archives.

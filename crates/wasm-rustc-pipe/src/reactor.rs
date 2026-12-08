@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -27,6 +27,51 @@ use crate::native;
 use crate::natives::{self, Available};
 use crate::request::{self, CrateEnd};
 use crate::rules::{Programs, Role, Rule, Runs, rule_for};
+
+/// A bounded permit pool shared across crates when a build graph runs in parallel.
+///
+/// Every permit is held only around a single leaf program run (analyse, one emit unit, or link),
+/// never across a wait on another thread, so total concurrent runs stay bounded without deadlock.
+pub struct Permits {
+    limit: usize,
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+pub struct PermitGuard<'a> {
+    pool: &'a Permits,
+}
+
+impl Permits {
+    /// Creates a pool allowing at most `limit` concurrent program runs (clamped to at least 1).
+    pub fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        Self { limit, available: Mutex::new(limit), ready: Condvar::new() }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn acquire(&self) -> PermitGuard<'_> {
+        let mut available = self.available.lock().unwrap_or_else(PoisonError::into_inner);
+        while *available == 0 {
+            available = self.ready.wait(available).unwrap_or_else(PoisonError::into_inner);
+        }
+        *available -= 1;
+        drop(available);
+        PermitGuard { pool: self }
+    }
+}
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        let mut available = self.pool.available.lock().unwrap_or_else(PoisonError::into_inner);
+        *available += 1;
+        drop(available);
+        self.pool.ready.notify_one();
+    }
+}
 
 /// How a result came to be.
 type EmitSlot = Mutex<Option<Result<(Digest, How, u64, u64), PipeError>>>;
@@ -213,6 +258,7 @@ pub struct Reactor<'a> {
     ends: Ends,
     /// The native libraries this build may name (`natives.rs`).
     natives: Available,
+    permits: Option<Arc<Permits>>,
     waiting: VecDeque<ErasedRef>,
     stage: Stage,
     runs: Vec<RunRecord>,
@@ -266,6 +312,7 @@ impl<'a> Reactor<'a> {
             input,
             ends,
             natives,
+            permits: None,
             waiting: VecDeque::new(),
             stage: Stage::Analysing,
             runs: Vec::new(),
@@ -277,6 +324,12 @@ impl<'a> Reactor<'a> {
             standard_error: Vec::new(),
             outputs: Vec::new(),
         }
+    }
+
+    /// Bounds concurrent program runs of this reactor with a shared permit pool.
+    pub fn with_permits(mut self, permits: Arc<Permits>) -> Self {
+        self.permits = Some(permits);
+        self
     }
 
     /// Announces the crate's analyse input and reacts until nothing is waiting.
@@ -358,7 +411,10 @@ impl<'a> Reactor<'a> {
 
         let store = self.store;
         let mode = self.mode;
-        let max_workers = thread::available_parallelism().map_or(1, NonZeroUsize::get).min(units.len());
+        let permits = self.permits.as_deref();
+        let max_workers = permits
+            .map_or_else(|| thread::available_parallelism().map_or(1, NonZeroUsize::get), Permits::limit)
+            .min(units.len());
         let next_index = AtomicUsize::new(0);
         let slots: Vec<EmitSlot> = (0..units.len()).map(|_| Mutex::new(None)).collect();
 
@@ -373,6 +429,7 @@ impl<'a> Reactor<'a> {
                             break;
                         }
                         let input = units[index];
+                        let _permit = permits.map(Permits::acquire);
                         let outcome = run_module_with(store, program, rule, mode, input);
                         if let Ok(mut guard) = slots[index].lock() {
                             *guard = Some(outcome);
@@ -398,6 +455,7 @@ impl<'a> Reactor<'a> {
     }
 
     fn run(&mut self, rule: &Rule, input: Digest) -> Result<Digest, PipeError> {
+        let _permit = self.permits.as_deref().map(Permits::acquire);
         let (result, how, wall_millis, memory_bytes) = match self.programs.runs(rule.role) {
             Runs::Module(program) => self.run_module(program, rule, input)?,
             Runs::Native(command) => {

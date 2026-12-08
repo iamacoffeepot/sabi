@@ -7,6 +7,7 @@ mod build_web;
 mod check;
 mod command;
 mod fetch;
+mod graph;
 mod prepare;
 mod prepare_rust;
 mod provenance;
@@ -24,6 +25,7 @@ use std::process::ExitCode;
 
 use build::BuildTarget;
 use check::CheckStep;
+use graph::GraphArgs;
 use prepare::PrepareTarget;
 use ui::UiRun;
 use verify::VerifyTarget;
@@ -33,6 +35,7 @@ enum Action {
     Build(BuildTarget),
     Check(Vec<CheckStep>),
     Fetch(Option<String>),
+    Graph(Box<GraphArgs>),
     Prepare(PrepareTarget),
     RecordCorpus,
     RecordUi(UiRun),
@@ -68,6 +71,7 @@ fn dispatch(action: Action) -> Result<(), String> {
         Action::Build(target) => build::run(target),
         Action::Check(steps) => check::run(&steps),
         Action::Fetch(only) => fetch::run(only.as_deref()),
+        Action::Graph(args) => graph::run(&args),
         Action::Prepare(target) => prepare::run(target),
         Action::RecordCorpus => verify::record_corpus(),
         Action::RecordUi(run) => ui::record(&run),
@@ -96,6 +100,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             let steps = check::parse_steps(rest)?;
             Ok(Action::Check(steps))
         }
+        "graph" => Ok(Action::Graph(Box::new(GraphArgs::parse(rest)?))),
         "fetch" => {
             if rest.len() > 1 {
                 return Err("`fetch` takes at most one upstream name".to_owned());
@@ -135,7 +140,8 @@ fn write_usage() {
          cargo xtask verify ui [front-end | run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]\n  \
          cargo xtask record corpus\n  \
          cargo xtask record ui [front-end | run-pass] [--jobs N]\n  \
-         cargo xtask record upstream-locks"
+         cargo xtask record upstream-locks\n  \
+         cargo xtask graph --manifest-path FILE --work DIR [--build] [--jobs N] [--fresh] [cargo flags...]"
     );
 }
 
@@ -182,6 +188,10 @@ mod tests {
         assert_eq!(parse_args(&strings(&["verify", "repro", "--full"])), Ok(Action::Verify(VerifyTarget::ReproFull)));
         assert_eq!(parse_args(&strings(&["record", "corpus"])), Ok(Action::RecordCorpus));
         assert_eq!(parse_args(&strings(&["record", "upstream-locks"])), Ok(Action::RecordUpstreamLocks));
+        assert!(matches!(
+            parse_args(&strings(&["graph", "--manifest-path", "Cargo.toml", "--work", "out"])),
+            Ok(Action::Graph(_))
+        ));
     }
 
     #[test]
