@@ -11,13 +11,15 @@
 
 use std::panic::{self, AssertUnwindSafe};
 
+use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
+use rustc_hir::OwnerId;
 use rustc_middle::ty::TyCtxt;
-use rustc_span::def_id::DefId;
+use rustc_span::def_id::{DefId, LocalDefId};
 use wasm_rustc_analyse_lower::facts::CrateFacts;
 use wasm_rustc_analyse_lower::units;
 use wasm_rustc_contracts::{
     Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CheckedBodies, CompareCheckedTask, ComparedChecked, ItemName,
-    Kind, LowerUnitTask, tag_of, unframe,
+    Kind, LowerUnitTask, OptimiseGroupTask, tag_of, unframe,
 };
 use wasm_rustc_program::{ProgramError, Run};
 
@@ -76,10 +78,20 @@ pub fn task(run: &Run) -> Result<(), Fault> {
     if kind == CheckGroupTask::TAG {
         let CheckGroupTask { group, groups } = unframe(&framed).map_err(undecoded)?;
         let written = looking(|tcx| {
-            let every_body = bodies(tcx);
+            let of_group = group_of(tcx, group, groups);
             let said_before = diagnostics_bytes();
-            let of_group = group_of(&every_body, group, groups);
-            checked::write(tcx, of_group, Wanted::WhatARunTakes, || diagnostics_bytes() != said_before)
+            checked::write(tcx, &of_group, Wanted::WhatARunTakes, || diagnostics_bytes() != said_before)
+        })?;
+        let written = written.map_err(Fault::NotCarried)?;
+        run.finish(&CheckedBodies(written))?;
+        return Ok(());
+    }
+    if kind == OptimiseGroupTask::TAG {
+        let OptimiseGroupTask { group, groups } = unframe(&framed).map_err(undecoded)?;
+        let written = looking(|tcx| {
+            let of_group = group_of(tcx, group, groups);
+            let said_before = diagnostics_bytes();
+            checked::write(tcx, &of_group, Wanted::Optimised, || diagnostics_bytes() != said_before)
         })?;
         let written = written.map_err(Fault::NotCarried)?;
         run.finish(&CheckedBodies(written))?;
@@ -127,17 +139,33 @@ fn looking<T>(look: impl for<'tcx> FnOnce(TyCtxt<'tcx>) -> T) -> Result<T, Fault
 
 /// Every item of the crate that has a body, in ascending order of its name.
 fn bodies(tcx: TyCtxt<'_>) -> Vec<ItemName> {
-    let mut names: Vec<ItemName> = tcx.hir_body_owners().map(|owner| item_name(tcx, owner.to_def_id())).collect();
-    names.sort_unstable_by_key(|name| (name.crate_id, name.path_hash));
-    names
+    tcx.hir_body_owners().map(|owner| item_name(tcx, owner.to_def_id())).collect()
 }
 
-/// Run `group` of `bodies` split into `groups` runs of equal length, the last one shorter: none of them when the
-/// group is past the last body.
-fn group_of(bodies: &[ItemName], group: u64, groups: u64) -> &[ItemName] {
-    let (group, groups) = (usize::try_from(group).unwrap_or(usize::MAX), usize::try_from(groups).unwrap_or(usize::MAX));
-    let length = bodies.len().div_ceil(groups.max(1)).max(1);
-    bodies.chunks(length).nth(group).unwrap_or_default()
+/// The bodies of group `group` when the crate's bodies are split into `groups` groups of about equal weight, in
+/// the order of the source. An item's weight is the number of nodes its HIR has, and every body of an item (its
+/// closures, its constants) is in the item's group: they are checked with it. An item belongs to the group its
+/// place in the crate's whole weight falls in, so every task splits the bodies alike.
+fn group_of(tcx: TyCtxt<'_>, group: u64, groups: u64) -> Vec<ItemName> {
+    let bodies: Vec<LocalDefId> = tcx.hir_body_owners().collect();
+    let item_of = |body: LocalDefId| tcx.local_def_id_to_hir_id(body).owner;
+    let weight_of = |item: OwnerId| tcx.hir_owner_nodes(item).nodes.len() as u128;
+
+    let mut weighed: FxIndexMap<OwnerId, u128> = FxIndexMap::default();
+    for body in &bodies {
+        let item = item_of(*body);
+        weighed.entry(item).or_insert_with(|| weight_of(item));
+    }
+    let whole: u128 = weighed.values().sum::<u128>().max(1);
+
+    let mut before = 0;
+    let mut groups_of_items: FxHashMap<OwnerId, u128> = FxHashMap::default();
+    for (item, weight) in &weighed {
+        groups_of_items.insert(*item, before * u128::from(groups) / whole);
+        before += weight;
+    }
+    let in_group = |body: &LocalDefId| groups_of_items.get(&item_of(*body)) == Some(&u128::from(group));
+    bodies.iter().filter(|body| in_group(body)).map(|body| item_name(tcx, body.to_def_id())).collect()
 }
 
 /// How many bytes of diagnostics the paused compilation has emitted so far.

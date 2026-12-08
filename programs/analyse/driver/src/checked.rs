@@ -31,13 +31,15 @@ use rustc_data_structures::steal::Steal;
 use rustc_hir::ConstContext;
 use rustc_hir::def::DefKind;
 use rustc_index::IndexVec;
-use rustc_middle::mir::{Body, Promoted};
+use rustc_middle::mir::{Body, ConstQualifs, ConstValue, CoroutineLayout, Promoted};
 use rustc_middle::ty::{self, DefinitionSiteHiddenType, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_serialize::{Decodable, Decoder as _, Encodable, Encoder as _};
 use rustc_span::Symbol;
-use rustc_span::def_id::{DefPathHash, LocalDefId};
+use rustc_span::def_id::{DefId, DefPathHash, LocalDefId};
 use wasm_rustc_contracts::ItemName;
 
+use crate::handed::{self, Derived};
+use crate::made::Form;
 use crate::relocate::{Encoder, Opened, Relocated};
 
 /// The hidden types a borrow check settled, in the order it settled them.
@@ -59,6 +61,38 @@ struct Checked<'tcx> {
     /// The body's MIR with drops elaborated, and its promoted constants: none where the analysis does not ask
     /// for them (no code is wanted and the body is not a constant's).
     mir: Option<(&'tcx Steal<Body<'tcx>>, &'tcx IndexVec<Promoted, Body<'tcx>>)>,
+    /// The body's MIR as the rest of a compilation reads it: none where it was not asked for ([`Wanted`]), and
+    /// for a body that runs when no code is wanted.
+    ready: Option<Ready<'tcx>>,
+    /// The body's optimised MIR, where that alone was asked for ([`Wanted::Optimised`]).
+    optimised: Option<&'tcx Body<'tcx>>,
+}
+
+/// A body's MIR as the rest of a compilation reads it, every form the body has: nothing reads the MIR these were
+/// made from once they are.
+struct Ready<'tcx> {
+    promoted: &'tcx IndexVec<Promoted, Body<'tcx>>,
+    /// For evaluation at compile time (`mir_for_ctfe`): of a constant, a static, and a function that may be
+    /// called at compile time.
+    for_evaluation: Option<&'tcx Body<'tcx>>,
+    /// Optimised (`optimized_mir`): of a body that runs.
+    optimized: Option<&'tcx Body<'tcx>>,
+}
+
+/// The MIR of `body` as the rest of a compilation reads it: none for a body that runs when no code is wanted,
+/// whose optimised MIR a compilation makes only where the crate's metadata carries it.
+fn ready<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId) -> Option<Ready<'tcx>> {
+    let context = tcx.hir_body_const_context(body);
+    let runs = matches!(context, None | Some(ConstContext::ConstFn));
+    let wants_code = tcx.sess.opts.output_types.should_codegen();
+    if runs && !wants_code {
+        return None;
+    }
+
+    let promoted = tcx.promoted_mir(body);
+    let for_evaluation = context.is_some().then(|| tcx.mir_for_ctfe(body));
+    let optimized = runs.then(|| tcx.optimized_mir(body));
+    Some(Ready { promoted, for_evaluation, optimized })
 }
 
 /// How far an instance has taken a body's MIR: which query holds it now.
@@ -100,13 +134,28 @@ pub(crate) enum Wanted {
     /// Everything upstream's analysis does for a body, its MIR with drops elaborated and its promoted constants
     /// among what is written.
     Everything,
-    /// What a compilation that goes on takes ([`crate::handed`]): the types, the borrow check, and the checks
-    /// done with them. The MIR is neither elaborated nor written, and the compilation that goes on builds its own.
+    /// What a compilation that goes on takes ([`crate::handed`]): the types, the borrow check, the checks done
+    /// with them, and the MIR with drops elaborated, which no other body's MIR goes into. Optimising is left to
+    /// the compilation that goes on: optimised MIR has the MIR of what it calls inlined, so a task that made it
+    /// would do the work of the bodies its own call, which other tasks do too. Where this instance has optimised
+    /// a body already (a coroutine's layout asks for it), the body's MIR is written as the rest of a compilation
+    /// reads it.
     WhatARunTakes,
+    /// The optimised MIR of each body that runs, for a compilation that goes on after its analysis: nothing is
+    /// checked, since the compilation that paused has checked everything.
+    Optimised,
 }
 
 /// Checks `body` as upstream's analysis checks each body of a crate, as far as `wanted`.
 fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId, wanted: Wanted) -> Result<Checked<'tcx>, String> {
+    if wanted == Wanted::Optimised {
+        let context = tcx.hir_body_const_context(body);
+        let runs = matches!(context, None | Some(ConstContext::ConstFn));
+        let wants_code = tcx.sess.opts.output_types.should_codegen();
+        let optimised = (runs && wants_code).then(|| tcx.optimized_mir(body));
+        return Ok(Checked { types: None, hidden_types: None, effects: None, mir: None, ready: None, optimised });
+    }
+
     // A constant among types takes its type from the lowering of the path it stands in, which is done when the
     // item that holds it is checked for well-formedness (a path in the item's signature) or type-checked (a path
     // in its body). A whole compilation has done both for every item before it checks any body.
@@ -124,7 +173,7 @@ fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId, wanted: Wanted) -> Result<Ch
         tcx.ensure_ok().check_unsafety(body);
     }
     if tcx.is_trivial_const(body) {
-        return Ok(Checked { types, hidden_types: None, effects: None, mir: None });
+        return Ok(Checked { types, hidden_types: None, effects: None, mir: None, ready: None, optimised: None });
     }
 
     let mut hidden_types = None;
@@ -139,19 +188,18 @@ fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId, wanted: Wanted) -> Result<Ch
     }
     let effects = Some((tcx.has_ffi_unwind_calls(body), tcx.check_liveness(body)));
 
-    if wanted == Wanted::WhatARunTakes {
-        return Ok(Checked { types, hidden_types, effects, mir: None });
-    }
-
     let wants_mir = tcx.sess.opts.output_types.should_codegen() || tcx.hir_body_const_context(body).is_some();
     let mir = wants_mir.then(|| (tcx.mir_drops_elaborated_and_const_checked(body), tcx.promoted_mir(body)));
+    if wanted == Wanted::WhatARunTakes {
+        return Ok(Checked { types, hidden_types, effects, mir, ready: None, optimised: None });
+    }
 
     let is_coroutine = tcx.is_coroutine(body.to_def_id());
     if is_coroutine && !tcx.is_async_drop_in_place_coroutine(body.to_def_id()) {
         let coroutine = tcx.type_of(body).instantiate_identity().skip_norm_wip();
         tcx.ensure_ok().layout_of(ty::TypingEnv::codegen(tcx, body.to_def_id()).as_query_input(coroutine));
     }
-    Ok(Checked { types, hidden_types, effects, mir })
+    Ok(Checked { types, hidden_types, effects, mir, ready: None, optimised: None })
 }
 
 /// Where the values of one body are written: a position for each value there is, so that a reader takes one
@@ -163,6 +211,30 @@ pub(crate) struct Places {
     effects: Option<u64>,
     /// The stage the MIR was written at, the MIR, and the promoted constants.
     mir: Option<(Stage, u64, u64)>,
+    /// The MIR as the rest of a compilation reads it: the promoted constants, the MIR for evaluation, and the
+    /// optimised MIR, each where the body has it.
+    ready: Option<(u64, Option<u64>, Option<u64>)>,
+    /// What upstream works out from the body's MIR before its drops are elaborated, and reads later ([`Early`]).
+    early: Option<u64>,
+    /// The optimised MIR alone, as a task of the second wave writes it.
+    optimised: Option<u64>,
+}
+
+/// What upstream works out from a body's MIR before its drops are elaborated, and reads once that MIR is gone:
+/// a compilation handed the later MIR without these would build the earlier MIR again to work them out.
+pub(crate) struct Early<'tcx> {
+    /// The constant's value, when the constant is plain enough to have one without evaluation
+    /// (`trivial_const`).
+    pub(crate) trivial: Option<(ConstValue, Ty<'tcx>)>,
+    /// What the body's result may hold, as constant checking needs it (`mir_const_qualif`), where the writer
+    /// worked it out.
+    pub(crate) qualifs: Option<ConstQualifs>,
+    /// What a coroutine keeps across its suspension points (`mir_coroutine_witnesses`), where the writer worked
+    /// it out.
+    pub(crate) witnesses: Option<Option<CoroutineLayout<'tcx>>>,
+    /// The functions the body calls, as the inliner's search for cycles reads them (`mir_inliner_callees`),
+    /// where the writer worked them out.
+    pub(crate) callees: Option<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
 }
 
 impl Stage {
@@ -178,15 +250,60 @@ impl Stage {
 impl Places {
     fn write(self, encoder: &mut Encoder<'_>) {
         let mir = self.mir.map(|(stage, mir, promoted)| (stage as u8, mir, promoted));
-        (self.types, self.hidden_types, self.effects, mir).encode(encoder);
+        (self.types, self.hidden_types, self.effects, mir, self.ready, self.early, self.optimised).encode(encoder);
     }
 
     /// The places written at `at`.
     pub(crate) fn read(from: &Relocated<'_, '_>, at: u64) -> Self {
-        type Written = (Option<u64>, Option<u64>, Option<u64>, Option<(u8, u64, u64)>);
-        let (types, hidden_types, effects, mir) = Written::decode(&mut from.at(at as usize));
+        type Ready = Option<(u64, Option<u64>, Option<u64>)>;
+        type Written = (Option<u64>, Option<u64>, Option<u64>, Option<(u8, u64, u64)>, Ready, Option<u64>, Option<u64>);
+        let (types, hidden_types, effects, mir, ready, early, optimised) = Written::decode(&mut from.at(at as usize));
         let mir = mir.map(|(stage, mir, promoted)| (Stage::of_number(stage), mir, promoted));
-        Self { types, hidden_types, effects, mir }
+        Self { types, hidden_types, effects, mir, ready, early, optimised }
+    }
+
+    /// Whether these are the places of a body's optimised MIR alone.
+    pub(crate) fn has_optimised(&self) -> bool {
+        self.optimised.is_some()
+    }
+
+    /// The body's optimised MIR, as a task of the second wave wrote it.
+    pub(crate) fn optimised<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<Body<'tcx>> {
+        self.optimised.map(|at| Body::decode(&mut from.at(at as usize)))
+    }
+
+    /// What upstream works out from the body's early MIR, when it was written.
+    pub(crate) fn early<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<Early<'tcx>> {
+        type Written<'tcx> = (
+            Option<(ConstValue, Ty<'tcx>)>,
+            Option<ConstQualifs>,
+            Option<Option<CoroutineLayout<'tcx>>>,
+            Option<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
+        );
+        let (trivial, qualifs, witnesses, callees) = Written::decode(&mut from.at(self.early? as usize));
+        Some(Early { trivial, qualifs, witnesses, callees })
+    }
+
+    /// Whether the body's MIR was written as the rest of a compilation reads it.
+    pub(crate) fn has_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    /// The body's promoted constants, as the rest of a compilation reads them.
+    pub(crate) fn ready_promoted<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<IndexVec<Promoted, Body<'tcx>>> {
+        self.ready.map(|(at, _, _)| IndexVec::decode(&mut from.at(at as usize)))
+    }
+
+    /// The body's MIR for evaluation at compile time.
+    pub(crate) fn ready_for_evaluation<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<Body<'tcx>> {
+        let (_, at, _) = self.ready?;
+        at.map(|at| Body::decode(&mut from.at(at as usize)))
+    }
+
+    /// The body's optimised MIR.
+    pub(crate) fn ready_optimized<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<Body<'tcx>> {
+        let (_, _, at) = self.ready?;
+        at.map(|at| Body::decode(&mut from.at(at as usize)))
     }
 
     /// Whether the body's types were written: it was type-checked alone, and its unsafety checked with it.
@@ -232,8 +349,41 @@ impl Places {
 
 impl<'tcx> Checked<'tcx> {
     /// Writes the values, and then where each is: the position of those [`Places`].
-    fn write(&self, tcx: TyCtxt<'tcx>, of: LocalDefId, encoder: &mut Encoder<'tcx>) -> Result<u64, String> {
-        let mut places = Places { types: None, hidden_types: None, effects: None, mir: None };
+    fn write(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        of: LocalDefId,
+        wanted: Wanted,
+        encoder: &mut Encoder<'tcx>,
+    ) -> Result<u64, String> {
+        let mut places = Places {
+            types: None,
+            hidden_types: None,
+            effects: None,
+            mir: None,
+            ready: None,
+            early: None,
+            optimised: None,
+        };
+        if let Some(mir) = self.optimised {
+            places.optimised = Some(encoder.position() as u64);
+            encoder.writes_mir(of.to_def_id(), Form::Optimized);
+            mir.encode(encoder);
+        }
+        if wanted == Wanted::WhatARunTakes {
+            // Each is read where this instance has worked it out, which is from the MIR it has since taken
+            // further: asking again for one it has not would ask for that MIR.
+            let item = ty::InstanceKind::Item(of.to_def_id());
+            let trivial = tcx.trivial_const(of);
+            // A constant plain enough to have its value without evaluation still has its MIR as it was built,
+            // which is what its qualifs are worked out from.
+            let has_qualifs = handed::worked_out(Derived::Qualifs, of) || trivial.is_some();
+            let qualifs = has_qualifs.then(|| tcx.mir_const_qualif(of));
+            let witnesses = handed::worked_out(Derived::Witnesses, of).then(|| tcx.mir_coroutine_witnesses(of));
+            let callees = handed::worked_out(Derived::Callees, of).then(|| tcx.mir_inliner_callees(item).to_vec());
+            places.early = Some(encoder.position() as u64);
+            (trivial, qualifs, witnesses, callees).encode(encoder);
+        }
         if let Some(types) = self.types {
             places.types = Some(encoder.position() as u64);
             types.encode(encoder);
@@ -246,14 +396,44 @@ impl<'tcx> Checked<'tcx> {
             places.effects = Some(encoder.position() as u64);
             (unwinds, liveness).encode(encoder);
         }
-        if let Some((elaborated, promoted)) = self.mir {
+        let context = tcx.hir_body_const_context(of);
+        let runs = matches!(context, None | Some(ConstContext::ConstFn));
+        let optimized_already = self.mir.is_some_and(|(elaborated, _)| elaborated.is_stolen()) && runs;
+        let ready_now = if optimized_already && wanted == Wanted::WhatARunTakes {
+            ready(tcx, of)
+        } else {
+            None
+        };
+        let written_ready = ready_now.is_some();
+        if let Some((elaborated, promoted)) = self.mir
+            && !written_ready
+        {
             let at = encoder.position() as u64;
             let stage = latest_mir(tcx, of, elaborated, |stage, mir| {
                 mir.encode(encoder);
                 stage
             })?;
             places.mir = Some((stage, at, encoder.position() as u64));
+            encoder.writes_mir(of.to_def_id(), Form::Promoted);
             promoted.encode(encoder);
+        }
+        if let Some(ready) = self.ready.as_ref().or(ready_now.as_ref()) {
+            let promoted = encoder.position() as u64;
+            encoder.writes_mir(of.to_def_id(), Form::Promoted);
+            ready.promoted.encode(encoder);
+            let for_evaluation = ready.for_evaluation.map(|mir| {
+                let at = encoder.position() as u64;
+                encoder.writes_mir(of.to_def_id(), Form::ForEvaluation);
+                mir.encode(encoder);
+                at
+            });
+            let optimized = ready.optimized.map(|mir| {
+                let at = encoder.position() as u64;
+                encoder.writes_mir(of.to_def_id(), Form::Optimized);
+                mir.encode(encoder);
+                at
+            });
+            places.ready = Some((promoted, for_evaluation, optimized));
         }
 
         let at = encoder.position() as u64;
@@ -432,6 +612,11 @@ pub(crate) fn write(
     if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
         return Err("the compiler holds a report of its own fault".to_owned());
     }
+    // Told to skip checks of constants (`-Zunleash-the-miri-inside-of-you`), the compiler keeps which it skipped
+    // in its session and warns of them at its end. Those of a task would be lost with its instance too.
+    if tcx.sess.opts.unstable_opts.unleash_the_miri_inside_of_you {
+        return Err("the compiler says at its end which checks of constants it skipped".to_owned());
+    }
     tcx.dcx().emit_stashed_diagnostics();
     let met_an_expected_lint = !tcx.dcx().steal_fulfilled_expectation_ids().is_empty();
     let said_something = said_something() || met_an_expected_lint;
@@ -441,12 +626,23 @@ pub(crate) fn write(
     features_used.sort_unstable_by(|first, second| first.as_str().cmp(second.as_str()));
 
     let checked_bodies: Vec<LocalDefId> = checked.iter().map(|(_, body, _)| *body).collect();
-    let constant_types = constant_types(tcx, &checked_bodies);
+    // A compilation that has passed its analysis has given every constant among types its type.
+    let type_checked: &[LocalDefId] = if wanted == Wanted::Optimised {
+        &[]
+    } else {
+        &checked_bodies
+    };
+    let constant_types = constant_types(tcx, type_checked);
 
     let mut encoder = Encoder::new(tcx);
     let mut places: Vec<(DefPathHash, u64)> = Vec::new();
     for (name, body, checked) in &checked {
-        places.push((*name, checked.write(tcx, *body, &mut encoder)?));
+        // A body the second wave has nothing for is not listed: what is listed stands for the body.
+        let nothing_optimised = wanted == Wanted::Optimised && checked.optimised.is_none();
+        if nothing_optimised {
+            continue;
+        }
+        places.push((*name, checked.write(tcx, *body, wanted, &mut encoder)?));
     }
     let root = encoder.position();
     Root { said_something, features_used, constant_types, bodies: places }.write(&mut encoder);

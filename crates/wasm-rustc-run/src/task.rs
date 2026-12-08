@@ -44,7 +44,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use wasm_rustc_contracts::{
     Blob, Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CheckedBodies, CompareCheckedTask, ComparedChecked,
-    CrateSize, ItemName, Kind, LowerUnitTask, LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
+    CrateSize, ItemName, Kind, LowerUnitTask, LoweredUnits, OptimiseGroupTask, Ref, Tag, UnitIr, Units, frame, tag_of,
+    unframe,
 };
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
@@ -52,6 +53,14 @@ use wasmtime::{Engine, Module};
 
 /// The number the analyse program gives its pause after expansion, where no body has been checked.
 const AFTER_EXPANSION: i32 = 1;
+
+/// The number the analyse program gives its pause with the crate's items checked, where no body has been checked
+/// and a task need not check the items again.
+const ITEMS_CHECKED: i32 = 4;
+
+/// The number the analyse program gives its pause after analysis, where every body is checked and none is
+/// optimised.
+pub const AFTER_ANALYSIS: i32 = 2;
 
 /// The number the analyse program gives its pause with code generation started, where the crate is split into
 /// units and none is lowered.
@@ -102,7 +111,7 @@ pub fn asked() -> Result<Tasks, Fault> {
         "bodies" => Ok(Tasks::Each(framed(&BodiesTask)?)),
         "units" => Ok(Tasks::UnitsAt(CODE_STARTED)),
         "checked" => Ok(Tasks::CheckedAt(AFTER_EXPANSION)),
-        "handed" => Ok(Tasks::HandedAt(AFTER_EXPANSION)),
+        "handed" => Ok(Tasks::HandedAt(ITEMS_CHECKED)),
         _ => Err(Fault::runner(format!("{TASK_VARIABLE}={named} names no task"))),
     }
 }
@@ -120,6 +129,7 @@ fn answer_kind(task: &[u8]) -> Option<Tag> {
         (LowerUnitTask::TAG, UnitIr::TAG),
         (CheckBodiesTask::TAG, CheckedBodies::TAG),
         (CheckGroupTask::TAG, CheckedBodies::TAG),
+        (OptimiseGroupTask::TAG, CheckedBodies::TAG),
         (CompareCheckedTask::TAG, ComparedChecked::TAG),
     ];
     answers.into_iter().find(|(task, _)| *task == kind).map(|(_, answer)| answer)
@@ -324,13 +334,18 @@ pub fn handed(
     engine: &Engine,
     module: &Module,
     kept: &Paused,
+    wave: Wave,
     groups: u64,
     limits: Limits,
     error: impl Fn() -> Box<dyn Write + Send>,
 ) -> Result<(Vec<Ran>, Vec<Written>), Fault> {
     let mut checks = Vec::new();
     for group in 0..groups {
-        checks.push((framed(&CheckGroupTask { group, groups })?, Vec::new(), error()));
+        let task = match wave {
+            Wave::Checks => framed(&CheckGroupTask { group, groups })?,
+            Wave::Optimises => framed(&OptimiseGroupTask { group, groups })?,
+        };
+        checks.push((task, Vec::new(), error()));
     }
     let with_answer = |(task, stop, mut world): Ran| {
         let answer = answer_written(&stop, &mut world);
@@ -343,6 +358,28 @@ pub fn handed(
         return Ok((ran, Vec::new()));
     }
     Ok((ran, written.into_iter().flatten().collect()))
+}
+
+/// What the tasks of a crate's bodies do for the run that goes on. The run pauses twice for them: where no body
+/// has been looked at, and after its analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wave {
+    /// At the first pause: each task checks its group's bodies, as far as their MIR with drops elaborated, which
+    /// no other body's MIR goes into.
+    Checks,
+    /// At the second: each task optimises its group's bodies. Optimised MIR has the MIR of what it calls inlined,
+    /// and by then the run holds every body's MIR, so a task builds nothing a first-wave task built.
+    Optimises,
+}
+
+impl Wave {
+    /// What the name of each answer handed to the run starts with, beside the run's input.
+    pub const fn handed_as(self) -> &'static str {
+        match self {
+            Self::Checks => HANDED_CHECKED,
+            Self::Optimises => "optimised-",
+        }
+    }
 }
 
 /// The framed bytes of the answer a task that stopped as `stop` says wrote in `world`: none when it did not

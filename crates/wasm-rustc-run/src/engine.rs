@@ -296,6 +296,8 @@ pub struct State {
     pub tasks_millis: u64,
     /// Whether the runner gave the program anything its tasks worked out.
     pub took: Took,
+    /// What the program said of its result when its run in parts ended.
+    pub said: Said,
     /// Whether a kept program, or an instance given one, has this program's memory file as its image. The program
     /// is not called while one has.
     #[cfg(target_os = "linux")]
@@ -312,6 +314,15 @@ pub enum Took {
     Nothing,
     /// Something a task wrote, which the program took in place of working it out.
     FromTasks,
+}
+
+/// What the program of a run in parts said of its result when the run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said {
+    /// Nothing: the result stands as any run's does.
+    Nothing,
+    /// That it is not the result a whole run gives: it is thrown away, and the crate is run whole.
+    NotAsWhole,
 }
 
 /// A task as it ended: a paused program was kept, and an instance given what was kept did the task and stopped.
@@ -338,6 +349,7 @@ impl State {
             tasks: Vec::new(),
             tasks_millis: 0,
             took: Took::Nothing,
+            said: Said::Nothing,
             #[cfg(target_os = "linux")]
             lends: Lends::default(),
             #[cfg(target_os = "linux")]
@@ -369,6 +381,8 @@ pub struct Finished {
     pub tasks_millis: u64,
     /// Whether the program was given anything its tasks worked out.
     pub took: Took,
+    /// What the program said of its result when its run in parts ended.
+    pub said: Said,
 }
 
 impl AsMut<Wasi> for State {
@@ -434,9 +448,9 @@ fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry:
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let (started, store) = start(engine, module, store, limits, entry)?;
-    let State { mut wasi, memory_bytes, tasks, tasks_millis, took, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, tasks, tasks_millis, took, said, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
-    Ok(Finished { stop, wasi, memory_bytes, tasks, tasks_millis, took })
+    Ok(Finished { stop, wasi, memory_bytes, tasks, tasks_millis, took, said })
 }
 
 /// How an entry's call ended, as the run's stop.

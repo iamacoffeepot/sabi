@@ -14,7 +14,7 @@ use wasm_rustc_program::{ProgramError, Run};
 use super::input::Prepared;
 use super::{Fault, Held, Texts, begin, finish, refusal};
 use crate::backend;
-use crate::compile::Outcome;
+use crate::compile::{Outcome, Status};
 use crate::handed;
 use crate::pause::{self, Pause, Reached};
 
@@ -40,6 +40,11 @@ pub enum Progress {
     Finished,
     /// To the pause it was asked for: nothing is written, and the run goes on with [`resume`].
     Paused,
+    /// To its end, with the compiler panicking on its way to the pause with the crate's items checked. The result
+    /// is written and is not the one a whole run writes, so the runner is to throw it away and run the crate
+    /// whole. A compiler that panics reports how many queries it was in, and on the way to that pause the items
+    /// are checked from the driver, outside the query a whole run checks them in.
+    NotAsWhole,
 }
 
 /// What a paused run holds beside the compilation itself.
@@ -65,6 +70,9 @@ const CRATE_SIZE: &str = "size";
 /// What the name, under `/in`, of each group of bodies tasks checked begins with: its number follows.
 const HANDED_CHECKED: &str = "checked-";
 
+/// What the name of each answer of the tasks that optimised the crate's bodies starts with.
+const HANDED_OPTIMISED: &str = "optimised-";
+
 static KEPT: Mutex<Kept> = Mutex::new(Kept::Nothing);
 
 /// Runs one compilation under the run contract up to `pause`, or to its end when it ends before it gets there.
@@ -82,8 +90,24 @@ pub fn run_until(run: &Run, scratch: &Path, pause: Pause) -> Result<Progress, Fa
     };
 
     let held = Held::take(scratch).map_err(Fault::Streams)?;
+    // A compilation that pauses may be given to tasks, which write each allocation as what made it: that is
+    // noted as it is made, from the compilation's start, since a task is given what the compilation has done.
+    crate::made::note_from_here_on();
     let reached = pause::compile_until(request, backend::lowering(), pause);
-    settle(run, scratch.to_path_buf(), held, reached)
+    let not_as_whole = panicked_toward(pause, &reached);
+    let progress = settle(run, scratch.to_path_buf(), held, reached)?;
+    if not_as_whole {
+        return Ok(Progress::NotAsWhole);
+    }
+    Ok(progress)
+}
+
+/// Whether the compiler panicked on its way to `pause`, where that is the pause with the crate's items checked:
+/// what [`Progress::NotAsWhole`] says of a run.
+fn panicked_toward(pause: Pause, reached: &Result<Reached, ProgramError>) -> bool {
+    let toward_items_checked = pause == Pause::ItemsChecked;
+    let panicked = matches!(reached, Ok(Reached::End(outcome)) if outcome.status == Status::InternalError);
+    toward_items_checked && panicked
 }
 
 /// Where a paused run goes on to.
@@ -125,15 +149,27 @@ pub fn resume(run: &Run, onward: Onward) -> Result<Progress, Fault> {
         Onward::ToTheEnd => compilation.resume().map(Reached::End),
         Onward::Until(pause) => compilation.resume_until(pause),
     };
-    settle(run, scratch, held, reached)
+    let not_as_whole = match onward {
+        Onward::ToTheEnd => false,
+        Onward::Until(pause) => panicked_toward(pause, &reached),
+    };
+    let progress = settle(run, scratch, held, reached)?;
+    if not_as_whole {
+        return Ok(Progress::NotAsWhole);
+    }
+    Ok(progress)
 }
 
 /// What the runner handed the run of the crate's bodies as tasks checked them: what each task wrote, at
 /// `/in/checked-0`, `/in/checked-1` and so on, as far as the names go.
 fn given_checked(run: &Run) -> Result<Vec<Vec<u8>>, Fault> {
     let mut checked = Vec::new();
-    while let Some(CheckedBodies(written)) = run.given(&format!("{HANDED_CHECKED}{}", checked.len()))? {
-        checked.push(written);
+    for handed_as in [HANDED_CHECKED, HANDED_OPTIMISED] {
+        let mut number = 0;
+        while let Some(CheckedBodies(written)) = run.given(&format!("{handed_as}{number}"))? {
+            checked.push(written);
+            number += 1;
+        }
     }
     Ok(checked)
 }

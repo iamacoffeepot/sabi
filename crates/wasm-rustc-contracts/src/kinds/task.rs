@@ -158,10 +158,10 @@ plain_kind!(CrateSize, "wasm_rustc.analyse.crate_size.v1");
 
 plain_struct! {
     /// The task that checks one group of the crate's bodies and writes what a compilation that goes on takes from
-    /// a check (the bodies' types and their borrow checks, and no MIR). The crate's bodies, in ascending order of
-    /// name, are split into `groups` runs of equal length, the last one shorter, and the task checks run `group`,
-    /// counted from zero: every task of one crate splits them alike, so nobody has to list them first. A group
-    /// past the crate's last body holds none. The answer is a `CheckedBodies`.
+    /// a check: the bodies' types, their borrow checks, and their MIR as far as its drops elaborated. The crate's
+    /// bodies, in the order of the source, are split into `groups` groups of about equal weight, an item's bodies
+    /// kept together, and the task checks group `group`, counted from zero: every task of one crate splits them
+    /// alike, so nobody has to list them first. A group may hold no body. The answer is a `CheckedBodies`.
     pub struct CheckGroupTask {
         /// Which group: less than `groups`.
         pub group: u64,
@@ -178,6 +178,28 @@ impl CheckGroupTask {
 }
 
 plain_kind!(CheckGroupTask, "wasm_rustc.analyse.task.check_group.v1", CheckGroupTask::check);
+
+plain_struct! {
+    /// The task that builds the optimised MIR of one group of a crate's bodies, for the compilation that goes on.
+    /// It is for a compilation paused after its analysis, where every body is checked and none is optimised. The
+    /// bodies are split as a `CheckGroupTask` splits them, and the task optimises group `group`, counted from
+    /// zero. The answer is a `CheckedBodies`.
+    pub struct OptimiseGroupTask {
+        /// Which group: less than `groups`.
+        pub group: u64,
+        /// How many groups the crate's bodies are split into: at least one.
+        pub groups: u64,
+    }
+}
+
+impl OptimiseGroupTask {
+    /// The task's own rule: the group is one of the groups.
+    fn check(&self) -> Result<(), DecodeError> {
+        require(self.group < self.groups, "the group is one of the groups")
+    }
+}
+
+plain_kind!(OptimiseGroupTask, "wasm_rustc.analyse.task.optimise_group.v1", OptimiseGroupTask::check);
 
 plain_struct! {
     /// The task that reads a `CheckedBodies` another instance wrote, checks the same bodies itself, and compares

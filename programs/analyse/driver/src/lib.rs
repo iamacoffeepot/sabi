@@ -44,6 +44,7 @@ mod ice_file;
 mod linked_crates;
 mod linker_lints;
 mod logger;
+mod made;
 pub mod metadata_loader;
 mod native_libraries;
 pub mod pause;

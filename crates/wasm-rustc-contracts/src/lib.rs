@@ -40,7 +40,7 @@ pub use kinds::options::{EnvironmentVariable, LintFlag, LintLevel, Options, Unst
 pub use kinds::source::{Diagnostics, SourceTree};
 pub use kinds::task::{
     Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CompareCheckedTask, ComparedChecked, CrateSize, ItemName,
-    LowerUnitTask, LoweredUnits, Units,
+    LowerUnitTask, LoweredUnits, OptimiseGroupTask, Units,
 };
 pub use kinds::tokens::{MACRO_FRAME_MARKER, MacroStep, TokensReply, TokensRequest, macro_frame};
 pub use kinds::unit::{

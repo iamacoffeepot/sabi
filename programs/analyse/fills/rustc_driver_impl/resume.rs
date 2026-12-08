@@ -14,16 +14,45 @@
 //! paused compilation, and it goes on as `run_compiler` does from there: it leaves the context and links
 //! ([`finish_code`]).
 
-use rustc_interface::{Linker, pause};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rustc_interface::{Linker, passes, pause};
 use rustc_middle::ty::TyCtxt;
 
-use crate::{Callbacks, continue_after_analysis, continue_after_expansion, link};
+use crate::{Callbacks, continue_after_analysis, continue_after_expansion, continue_with_analysis, link};
 
-/// A callback of `run_compiler` that a compilation can pause at.
+/// A place in `run_compiler` that a compilation can pause at: one of its two late callbacks, or between them
+/// with the crate's items checked and no body checked (hole 0502).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Callback {
     AfterExpansion,
+    ItemsChecked,
     AfterAnalysis,
+}
+
+/// Whether the compilation was asked to pause with its items checked.
+static PAUSES_WITH_ITEMS_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Asks the compilation to pause with its items checked: once it has done what its analysis does before it
+/// checks any body, and before it checks one. A compilation with an incremental session is never paused, and
+/// goes on.
+pub fn pause_with_items_checked() {
+    PAUSES_WITH_ITEMS_CHECKED.store(true, Ordering::Relaxed);
+}
+
+/// Where `continue_after_expansion` is about to analyse the crate: whether the compilation pauses there. One
+/// asked to checks its items by the function its analysis checks them with, and is kept.
+pub(crate) fn pauses_with_items_checked(tcx: TyCtxt<'_>) -> bool {
+    let asked = PAUSES_WITH_ITEMS_CHECKED.swap(false, Ordering::Relaxed);
+    let keepable = tcx.sess.opts.incremental.is_none();
+    if !asked || !keepable {
+        return false;
+    }
+
+    passes::check_items(tcx);
+    pause::note_items_checked();
+    pause::request();
+    true
 }
 
 /// Goes on with the compilation that paused at `from`, as `run_compiler` goes on when that callback says to
@@ -35,6 +64,7 @@ pub fn resume(from: Callback, callbacks: &mut (dyn Callbacks + Send)) {
     pause::resume(|compiler| {
         let linker = pause::enter_to_end(|tcx| match from {
             Callback::AfterExpansion => continue_after_expansion(compiler, tcx, callbacks),
+            Callback::ItemsChecked => continue_with_analysis(compiler, tcx, callbacks),
             Callback::AfterAnalysis => continue_after_analysis(compiler, tcx),
         });
 
@@ -52,6 +82,7 @@ pub fn resume_until_code_started(from: Callback, callbacks: &mut (dyn Callbacks 
         let linker = pause::enter_to_end(|tcx| {
             let linker = match from {
                 Callback::AfterExpansion => continue_after_expansion(compiler, tcx, callbacks),
+                Callback::ItemsChecked => continue_with_analysis(compiler, tcx, callbacks),
                 Callback::AfterAnalysis => continue_after_analysis(compiler, tcx),
             };
             if linker.is_some() {
