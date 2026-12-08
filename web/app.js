@@ -12,6 +12,7 @@ const runBtn = $('run-btn');
 const runBtnLabel = $('run-btn-label');
 const cleanBtn = $('clean-btn');
 const downloadBtn = $('download-btn');
+const themeToggleBtn = $('theme-toggle-btn');
 const newFileBtn = $('new-file-btn');
 const sidebarTitleEl = $('sidebar-title');
 const fileListEl = $('file-list');
@@ -1083,7 +1084,7 @@ worker.onmessage = async (event) => {
     updateProgressBar(msg.label, msg.loaded, msg.total, msg.cached);
   } else if (msg.type === 'ready') {
     compilerReady = true;
-    rustcBadge.textContent = `rustc ${msg.rustVersion} • browser WASM`;
+    rustcBadge.textContent = `Rust ${msg.rustVersion} • browser WASM`;
     const activeW = msg.workerCount || 1;
     const defW = msg.defaultWorkerCount || activeW;
     workersBadge.textContent = `${activeW} Web Worker${activeW === 1 ? '' : 's'}`;
@@ -1114,6 +1115,7 @@ worker.onmessage = async (event) => {
     }
   } else if (msg.type === 'compile-result') {
     compiling = false;
+    delete document.body.dataset.compiling;
     runBtn.disabled = false;
     cleanBtn.disabled = false;
     runBtnLabel.textContent = 'Run';
@@ -1199,6 +1201,7 @@ worker.onmessage = async (event) => {
 function triggerCompile(fresh = false) {
   if (!compilerReady || compiling) return;
   compiling = true;
+  document.body.dataset.compiling = 'true';
   runBtn.disabled = true;
   cleanBtn.disabled = true;
   runBtnLabel.textContent = fresh ? 'Clean…' : 'Compiling…';
@@ -1316,6 +1319,34 @@ codeInputEl.addEventListener('keydown', (e) => {
     syncEditor();
   }
 });
+
+function applyTheme(theme) {
+  if (theme === 'sumi') {
+    document.documentElement.dataset.theme = 'sumi';
+    if (themeToggleBtn) themeToggleBtn.textContent = '☀ Washi';
+  } else {
+    delete document.documentElement.dataset.theme;
+    if (themeToggleBtn) themeToggleBtn.textContent = '☾ Sumi';
+  }
+}
+
+try {
+  applyTheme(localStorage.getItem('sabi-theme') || 'washi');
+} catch {
+  applyTheme('washi');
+}
+
+if (themeToggleBtn) {
+  themeToggleBtn.addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'sumi' ? 'washi' : 'sumi';
+    applyTheme(next);
+    try {
+      localStorage.setItem('sabi-theme', next);
+    } catch {
+      // Ignore storage errors in private browsing modes.
+    }
+  });
+}
 
 // Initialize default flagship preset and check browser cache before downloading
 loadPreset('elementia', false);
