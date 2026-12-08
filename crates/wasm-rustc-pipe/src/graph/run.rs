@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fmt::Write as _;
 use std::fs;
+use std::mem;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -20,7 +21,7 @@ use wasm_rustc_store::Store;
 
 use crate::graph::{BuildGraph, CrateSpec};
 use crate::natives::Available;
-use crate::reactor::{Ends, Finished, How, Packing, Permits, PipeError, Reactor, Report};
+use crate::reactor::{Ends, Finished, How, Packing, Permits, PipeError, Reactor, Report, Together};
 use crate::request;
 use crate::rules::Programs;
 use crate::summary;
@@ -176,13 +177,104 @@ fn load_proc_macros(store: &Store, graph: &BuildGraph) -> Result<BTreeMap<String
 }
 
 struct SchedulerState {
+    /// How many of each crate's direct dependencies have no library to compile it against yet.
     remaining_deps: Vec<usize>,
     /// `(priority, Reverse(crate_index))` so the deepest critical path runs first deterministically.
     ready: BinaryHeap<(usize, Reverse<usize>)>,
+    /// Each library crate as the crates that use it are compiled against it, from when it compiled: it lists
+    /// no objects, whether or not the crate has them by now.
+    compiled: Vec<Option<Library>>,
+    /// Each library crate as it was packed, with its objects, from when it finished.
     packed: Vec<Option<Library>>,
+    /// Whether the crates that use each crate have been let start.
+    released: Vec<bool>,
     completed: usize,
     ok_count: usize,
     failed: Option<String>,
+}
+
+impl SchedulerState {
+    /// Lets the crates that use `crate_index` start, once: each is ready when the last of its dependencies has
+    /// let it.
+    fn release_dependents(&mut self, graph: &BuildGraph, crate_index: usize) {
+        let already_released = mem::replace(&mut self.released[crate_index], true);
+        if already_released {
+            return;
+        }
+        for &dependent in &graph.dependents[crate_index] {
+            self.remaining_deps[dependent] -= 1;
+            if self.remaining_deps[dependent] == 0 {
+                self.ready.push((graph.priority[dependent], Reverse(dependent)));
+            }
+        }
+    }
+}
+
+/// One crate of the graph among the others, for its reactor.
+struct AmongOthers<'a> {
+    shared: &'a Mutex<SchedulerState>,
+    wake: &'a Condvar,
+    graph: &'a BuildGraph,
+    crate_index: usize,
+    /// When the build began, for the line that says when this crate compiled.
+    began: Instant,
+}
+
+impl Together for AmongOthers<'_> {
+    fn compiled(&self, library: Library) {
+        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        state.compiled[self.crate_index] = Some(library);
+        state.release_dependents(self.graph, self.crate_index);
+        drop(state);
+        self.wake.notify_all();
+
+        let spec = &self.graph.crates[self.crate_index];
+        let at_millis = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        println!("compiled id={} name={} at_millis={at_millis}", spec.id, spec.crate_name);
+    }
+
+    fn with_objects(&self, set: LibrarySet) -> Result<LibrarySet, PipeError> {
+        let libraries = &self.graph.transitive_deps[self.crate_index];
+        let mut state = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if state.failed.is_some() {
+                return Err(PipeError::Abandoned);
+            }
+            if let Some(with_objects) = with_objects_of(&set, libraries, &state.compiled, &state.packed) {
+                return Ok(with_objects);
+            }
+            state = self.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// `set` with the objects of each crate of `libraries` that a crate was compiled against: none until every one
+/// of them is packed. A library keeps its place in the set, which is how a link names it, and everything of its
+/// entry but its code. `compiled` and `packed` are each crate of the graph as it was compiled against and as it
+/// was packed.
+fn with_objects_of(
+    set: &LibrarySet,
+    libraries: &[usize],
+    compiled: &[Option<Library>],
+    packed: &[Option<Library>],
+) -> Option<LibrarySet> {
+    let mut with_objects = set.clone();
+    for &library in libraries {
+        // A crate nothing was compiled against is none of the set's libraries.
+        let Some(without_objects) = &compiled[library] else {
+            continue;
+        };
+        let code = &packed[library].as_ref()?.code;
+        let same_library = |entry: &&mut Library| {
+            let same_metadata = entry.metadata.digest() == without_objects.metadata.digest();
+            let same_name = entry.crate_name == without_objects.crate_name;
+            same_metadata && same_name
+        };
+        if let Some(entry) = with_objects.libraries.iter_mut().find(same_library) {
+            entry.code = code.clone();
+        }
+    }
+    Some(with_objects)
 }
 
 struct CrateOutcome {
@@ -212,6 +304,9 @@ fn find_new_library(packed_set: &LibrarySet, prior: &[Library], crate_id: &str) 
 }
 
 struct RunContext<'a> {
+    began: Instant,
+    shared: &'a Mutex<SchedulerState>,
+    wake: &'a Condvar,
     store: &'a Store,
     programs: &'a Programs,
     mode: Mode,
@@ -297,9 +392,17 @@ fn compile_graph_crate(
 
     let packing = Packing { libraries: packing_libraries, crate_name: options.crate_name.clone() };
     let ends = Ends::AsRustc { packing, emit: options.emit };
+    let others = AmongOthers {
+        shared: context.shared,
+        wake: context.wake,
+        graph: context.graph,
+        crate_index,
+        began: context.began,
+    };
     let report =
         Reactor::new(context.store, context.programs.clone(), context.mode, input, ends, context.natives.clone())
             .with_permits(Arc::clone(context.permits))
+            .together_with(&others)
             .drive()
             .map_err(|error| format_pipe_error(&spec.id, error))?;
 
@@ -394,6 +497,7 @@ fn format_pipe_error(crate_id: &str, error: PipeError) -> String {
             format!("crate `{crate_id}` native fault input={input}: {detail}")
         }
         PipeError::Store(detail) => format!("crate `{crate_id}` store error: {detail}"),
+        PipeError::Abandoned => format!("crate `{crate_id}` abandoned: the build failed in another crate"),
     }
 }
 
@@ -478,7 +582,9 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
     let shared = Mutex::new(SchedulerState {
         remaining_deps,
         ready,
+        compiled: vec![None; count],
         packed: vec![None; count],
+        released: vec![false; count],
         completed: 0,
         ok_count: 0,
         failed: None,
@@ -486,6 +592,9 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
     let wake = Condvar::new();
     let workers = arguments.jobs.min(count).max(1);
     let context = RunContext {
+        began: started,
+        shared: &shared,
+        wake: &wake,
         store: &store,
         programs: &programs,
         mode: arguments.mode,
@@ -517,7 +626,7 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
                                 let mut transitive_libraries =
                                     Vec::with_capacity(graph.transitive_deps[crate_index].len());
                                 for &dep_index in &graph.transitive_deps[crate_index] {
-                                    if let Some(lib) = &guard.packed[dep_index] {
+                                    if let Some(lib) = &guard.compiled[dep_index] {
                                         transitive_libraries.push(lib.clone());
                                     }
                                 }
@@ -525,7 +634,7 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
                                 for (dep, &dep_index) in
                                     graph.crates[crate_index].deps.iter().zip(&graph.dep_indices[crate_index])
                                 {
-                                    if let Some(lib) = &guard.packed[dep_index] {
+                                    if let Some(lib) = &guard.compiled[dep_index] {
                                         direct_meta.push((dep.extern_name.clone(), lib.metadata.digest()));
                                     }
                                 }
@@ -553,15 +662,15 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
                                     spec.id, spec.crate_name, outcome.status, outcome.detail, outcome.wall_millis
                                 );
                             }
+                            // A library checked for its metadata alone has no objects to wait for, and is what
+                            // the crates that use it are compiled against as it is packed.
+                            if guard.compiled[crate_index].is_none() {
+                                guard.compiled[crate_index].clone_from(&outcome.packed_library);
+                            }
                             guard.packed[crate_index] = outcome.packed_library;
                             guard.completed += 1;
                             guard.ok_count += 1;
-                            for &dependent in &graph.dependents[crate_index] {
-                                guard.remaining_deps[dependent] -= 1;
-                                if guard.remaining_deps[dependent] == 0 {
-                                    guard.ready.push((graph.priority[dependent], Reverse(dependent)));
-                                }
-                            }
+                            guard.release_dependents(graph, crate_index);
                             wake.notify_all();
                         }
                         Err(message) => {
@@ -594,4 +703,49 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
     }
     println!("graph crates={count} ok={ok_count} failed=0 jobs={} wall_millis={wall_millis}", arguments.jobs);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_objects_of;
+    use wasm_rustc_contracts::{Library, LibraryCode, LibrarySet, Ref};
+    use wasm_rustc_digest::Digest;
+
+    /// A library of this name with these objects, each named by what stands for its bytes.
+    fn library(name: &str, objects: &[&str]) -> Library {
+        let objects = objects.iter().map(|object| Ref::new(Digest::of(object.as_bytes()))).collect();
+        Library {
+            crate_name: name.to_owned(),
+            extern_name: None,
+            metadata: Ref::new(Digest::of(name.as_bytes())),
+            code: LibraryCode::Objects { objects },
+            source: None,
+        }
+    }
+
+    #[test]
+    fn a_link_takes_each_library_with_its_objects_once_every_one_has_them() {
+        // Catches a crate linked with a library as it was compiled against it, which lists no objects (the module
+        // comes out without the library's code); a link that goes ahead while a library is still being emitted;
+        // and an entry moved, or stripped of its `--extern` name, as its objects are filled in (a link names its
+        // libraries by their place in the set).
+        let sysroot = library("core", &["an object of core"]);
+        let direct = Library { extern_name: Some("first".to_owned()), ..library("first", &[]) };
+        let set = LibrarySet { libraries: vec![sysroot.clone(), direct, library("second", &[])] };
+
+        // The graph's crates: the two libraries, and the crate that links, which nothing is compiled against.
+        let compiled = [Some(library("first", &[])), Some(library("second", &[])), None];
+        let first = library("first", &["one", "two"]);
+        let second = library("second", &["three"]);
+
+        let one_still_emitted = [Some(first.clone()), None, None];
+        assert_eq!(with_objects_of(&set, &[0, 1], &compiled, &one_still_emitted), None);
+
+        let both_packed = [Some(first.clone()), Some(second.clone()), None];
+        let Some(with_objects) = with_objects_of(&set, &[0, 1], &compiled, &both_packed) else {
+            panic!("every library is packed")
+        };
+        let direct = Library { extern_name: Some("first".to_owned()), ..first };
+        assert_eq!(with_objects.libraries, [sysroot, direct, second]);
+    }
 }
