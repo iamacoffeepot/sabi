@@ -75,7 +75,7 @@
       <div class="sidebar-footer">
         <div class="meta-title">PIPELINE</div>
         <div class="meta-row"><span>Frontend</span><code>analyse.wasm</code></div>
-        <div class="meta-row"><span>Codegen</span><code>emit.wasm (LTO+Slab)</code></div>
+        <div class="meta-row"><span>Codegen</span><code>emit.wasm (Opt+LTO)</code></div>
         <div class="meta-row"><span>Linker</span><code>link.wasm (libwild)</code></div>
         <div class="meta-row"><span>Workers</span><code id="workers-badge">Starting…</code></div>
         <div class="meta-row"><span>Cache</span><code id="cache-badge">Waiting…</code></div>
@@ -133,7 +133,7 @@
               CONSOLE
             </button>
             <button id="tab-timeline" class="pane-tab" role="tab" aria-selected="false">
-              BUILD TIMELINE
+              BUILD TIMELINE <span id="timeline-badge" class="tab-badge hidden"></span>
             </button>
             <button id="tab-inspector" class="pane-tab" role="tab" aria-selected="false">
               WASM INSPECTOR
@@ -151,23 +151,23 @@
       </div>
 
       <div class="waterfall-bar" id="waterfall-bar">
-        <div class="waterfall-item">
-          <span class="wf-label">Analyse</span>
+        <div class="waterfall-item" title="Sum of analyse.wasm CPU time across parallel Web Workers">
+          <span class="wf-label">Analyse CPU</span>
           <strong id="wf-analyse">—</strong>
         </div>
-        <div class="waterfall-item">
-          <span class="wf-label">Emit</span>
+        <div class="waterfall-item" title="Sum of emit.wasm CPU time across parallel Web Workers (and CGU count)">
+          <span class="wf-label">Emit CPU</span>
           <strong id="wf-emit">—</strong>
         </div>
-        <div class="waterfall-item">
+        <div class="waterfall-item" title="libwild link.wasm elapsed time">
           <span class="wf-label">Link</span>
           <strong id="wf-link">—</strong>
         </div>
-        <div class="waterfall-item">
+        <div class="waterfall-item" title="Elapsed wall-clock build time (with parallel worker speedup)">
           <span class="wf-label">Wall</span>
           <strong id="wf-total">—</strong>
         </div>
-        <div class="waterfall-item">
+        <div class="waterfall-item" title="Final linked WebAssembly module size">
           <span class="wf-label">Output</span>
           <strong id="wf-size">—</strong>
         </div>
@@ -183,18 +183,18 @@
         <h2><code>wasm-rustc</code> Browser Playground</h2>
       </div>
       <p class="boot-sub">
-        Real <code>rustc 1.100.1</code> + Cranelift (<code>emit.wasm</code> LTO+Slab) + Wild linker running 100% client-side with multi-crate <code>.rmeta</code> pipelining across parallel Web Workers.
+        Real <code>rustc 1.100.1</code> + Cranelift (<code>emit.wasm</code> Opt+LTO) + Wild linker running 100% client-side with multi-crate <code>.rmeta</code> pipelining across parallel Web Workers.
       </p>
 
       <div id="boot-optin" class="boot-optin hidden">
         <div class="boot-breakdown">
-          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code id="boot-compiler-size">~26 MB gz</code></div>
-          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code id="boot-sysroot-size">~34 MB gz</code></div>
+          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code id="boot-compiler-size">~27.5 MB gz</code></div>
+          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code id="boot-sysroot-size">~35 MB gz</code></div>
           <div class="boot-stat"><span>Parallel Web Worker pool</span><code id="boot-workers-info">Auto</code></div>
           <div class="boot-stat"><span>Repeat visits</span><code>0 B (Cache API)</code></div>
         </div>
         <button id="boot-load-btn" class="btn btn-run boot-load-btn">
-          ▶ Load Compiler (~60 MB, cached locally)
+          ▶ Load Compiler (~62 MB, cached locally)
         </button>
         <div class="boot-note">
           Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+).

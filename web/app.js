@@ -37,6 +37,7 @@ const timelineOutput = $('timeline-output');
 const inspectorOutput = $('inspector-output');
 const tabConsoleBtn = $('tab-console');
 const tabTimelineBtn = $('tab-timeline');
+const timelineBadge = $('timeline-badge');
 const tabInspectorBtn = $('tab-inspector');
 const bootOverlay = $('boot-overlay');
 const bootOptIn = $('boot-optin');
@@ -104,6 +105,28 @@ function formatClock(seconds) {
   const mins = Math.floor(s / 60);
   const secs = s % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatDuration(millis) {
+  if (millis >= 1000) return `${(millis / 1000).toFixed(2)} s`;
+  return `${millis} ms`;
+}
+
+function resetBuildMetrics() {
+  wfAnalyse.textContent = '—';
+  wfEmit.textContent = '—';
+  wfLink.textContent = '—';
+  wfTotal.textContent = '—';
+  wfSize.textContent = '—';
+  downloadBtn.disabled = true;
+  lastCompiledBytes = null;
+  if (timelineBadge) {
+    timelineBadge.textContent = '';
+    timelineBadge.classList.add('hidden');
+  }
+  renderTimeline(null);
+  inspectorOutput.innerHTML =
+    '<div class="inspector-empty">Compile a crate to inspect its WebAssembly sections, imports, and exports.</div>';
 }
 
 function formatBytes(bytes) {
@@ -334,7 +357,7 @@ function renderTimeline(timeline) {
     return;
   }
 
-  const fmtDur = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`);
+  const fmtDur = formatDuration;
   const totalMillis = Math.max(1, timeline.totalMillis);
   const cpuMillis = timeline.cpuMillis || 0;
   const speedup = cpuMillis > 0 ? (cpuMillis / totalMillis).toFixed(2) : '1.00';
@@ -383,15 +406,23 @@ function renderTimeline(timeline) {
   timelineOutput.innerHTML = `
     <div class="tl-summary">
       <div class="tl-stat"><span>Wall Time</span><strong>${fmtDur(totalMillis)}</strong></div>
-      <div class="tl-stat"><span>Parallelism</span><strong>${speedup}× (${fmtDur(cpuMillis)} CPU)</strong></div>
-      <div class="tl-stat"><span>.rmeta Pipelined</span><strong>${pipelinedCount} crate${pipelinedCount === 1 ? '' : 's'}</strong></div>
+      <div class="tl-stat"><span>Parallelism</span><strong>${speedup}×</strong><small class="tl-sub">${fmtDur(cpuMillis)} CPU</small></div>
+      <div class="tl-stat"><span>Pipelined</span><strong>${pipelinedCount} crate${pipelinedCount === 1 ? '' : 's'}</strong><small class="tl-sub">.rmeta overlap</small></div>
       <div class="tl-stat"><span>Cache Hits</span><strong>${timeline.cacheHits} / ${timeline.totalTasks}</strong></div>
     </div>
     <div class="tl-legend">
       <span class="tl-legend-item"><span class="tl-swatch analyse"></span>analyse.wasm</span>
-      <span class="tl-legend-item"><span class="tl-swatch emit"></span>emit.wasm (LTO+Slab)</span>
+      <span class="tl-legend-item"><span class="tl-swatch emit"></span>emit.wasm (Opt+LTO)</span>
       <span class="tl-legend-item"><span class="tl-swatch link"></span>link.wasm (libwild)</span>
       <span class="tl-legend-item"><span class="tl-swatch cached"></span>memoized (0 ms)</span>
+    </div>
+    <div class="tl-ruler">
+      <span></span>
+      <div class="tl-ruler-ticks">
+        <span>0 ms</span>
+        <span>${fmtDur(Math.round(totalMillis / 2))}</span>
+        <span>${fmtDur(totalMillis)}</span>
+      </div>
     </div>
     <div class="tl-lanes">${lanesHtml}</div>
     ${cachedHtml}
@@ -488,7 +519,7 @@ function depLabelList(deps) {
 
 function renderFileList() {
   fileListEl.innerHTML = '';
-  sidebarTitleEl.textContent = isMultiCrate ? `WORKSPACE (${workspaceCrates.length} CRATES)` : 'FILES';
+  sidebarTitleEl.textContent = isMultiCrate ? `CRATES (${workspaceCrates.length})` : 'FILES';
 
   for (const crate of workspaceCrates) {
     const names = Object.keys(crate.files).sort();
@@ -652,6 +683,7 @@ async function loadPreset(key, autoRun = false) {
     stopAnimation();
     renderCanvasTools(preset);
     clearConsole();
+    resetBuildMetrics();
     setStage('Loading 14 crates.io crates (1.7 MB gz)…');
     appendLog(`Fetching real crates.io corpus bundle (${preset.bundleUrl})…`, 'info');
     runBtn.disabled = true;
@@ -735,6 +767,7 @@ async function loadPreset(key, autoRun = false) {
   renderCanvasTools(preset);
   stopAnimation();
   clearConsole();
+  resetBuildMetrics();
   appendLog(`Loaded preset: ${preset.title} — ${preset.description}`, 'info');
   if (autoRun && compilerReady && !compiling) {
     triggerCompile(false);
@@ -1085,13 +1118,31 @@ worker.onmessage = async (event) => {
     cleanBtn.disabled = false;
     runBtnLabel.textContent = 'Run';
     const t = msg.timings;
-    wfAnalyse.textContent = t.analyseMillis > 0 ? `${t.analyseMillis} ms` : '0 ms ⚡';
-    wfEmit.textContent = t.emitMillis > 0 ? `${t.emitMillis} ms (${t.units})` : '0 ms ⚡';
-    wfLink.textContent = t.linkMillis > 0 ? `${t.linkMillis} ms` : '0 ms ⚡';
-    wfTotal.textContent = `${t.totalMillis} ms`;
+    const cpuMillis = t.analyseMillis + t.emitMillis + t.linkMillis;
+    const speedup = t.totalMillis > 0 && cpuMillis > 0 ? cpuMillis / t.totalMillis : 1;
+    const showSpeedup = speedup >= 1.1;
+
+    wfAnalyse.textContent = t.analyseMillis > 0 ? formatDuration(t.analyseMillis) : '0 ms ⚡';
+    wfEmit.textContent = t.emitMillis > 0 ? `${formatDuration(t.emitMillis)} (${t.units})` : '0 ms ⚡';
+    wfLink.textContent = t.linkMillis > 0 ? formatDuration(t.linkMillis) : '0 ms ⚡';
+    wfTotal.innerHTML = showSpeedup
+      ? `${escapeHtml(formatDuration(t.totalMillis))}<span class="wf-speedup">${speedup.toFixed(2)}×</span>`
+      : escapeHtml(formatDuration(t.totalMillis));
 
     if (msg.timeline) {
       renderTimeline(msg.timeline);
+      if (timelineBadge) {
+        if (showSpeedup) {
+          timelineBadge.textContent = `${speedup.toFixed(1)}×`;
+          timelineBadge.classList.remove('hidden');
+        } else if (msg.timeline.cacheHits > 0) {
+          timelineBadge.textContent = `⚡${msg.timeline.cacheHits}`;
+          timelineBadge.classList.remove('hidden');
+        } else {
+          timelineBadge.textContent = '';
+          timelineBadge.classList.add('hidden');
+        }
+      }
     }
 
     if (msg.diagnostics && msg.diagnostics.length > 0) {
@@ -1104,11 +1155,12 @@ worker.onmessage = async (event) => {
       wfSize.textContent = formatBytes(msg.wasmSizeBytes);
       renderInspector(lastCompiledBytes);
       const cacheTag = msg.timeline && msg.timeline.cacheHits > 0 ? ` · ${msg.timeline.cacheHits} cached` : '';
-      setStage(`Compiled in ${t.totalMillis} ms${cacheTag}`, 'ok');
+      const speedNote = showSpeedup ? ` (${speedup.toFixed(2)}× parallel)` : '';
+      setStage(`Compiled in ${formatDuration(t.totalMillis)}${cacheTag}`, 'ok');
       const crateNote = t.crates > 1 ? `${t.crates} crates · ` : '';
       appendLog(
-        `Compiled ${crateName}.wasm (${formatBytes(msg.wasmSizeBytes)}) in ${t.totalMillis} ms ` +
-          `[${crateNote}analyse ${t.analyseMillis} ms · emit ${t.emitMillis} ms (${t.units} CGU) · link ${t.linkMillis} ms${cacheTag}]`,
+        `Compiled ${crateName}.wasm (${formatBytes(msg.wasmSizeBytes)}) in ${formatDuration(t.totalMillis)}${speedNote} ` +
+          `[${crateNote}${formatDuration(t.analyseMillis)} analyse CPU · ${formatDuration(t.emitMillis)} emit CPU (${t.units} CGU) · ${formatDuration(t.linkMillis)} link${cacheTag}]`,
         'success'
       );
       await runCompiledWasm(lastCompiledBytes, false);
