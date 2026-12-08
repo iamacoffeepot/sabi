@@ -6,8 +6,8 @@
 //! children rustc gives the diagnostic, in `LinkDirectives.linker_lints`. The link program keeps no level rule of
 //! its own.
 
-use wasm_rustc_contracts::LinkerLint;
-use wasm_rustc_contracts::LintLevel;
+use sabi_contracts::LinkerLint;
+use sabi_contracts::LintLevel;
 
 use crate::diagnostics::Note;
 

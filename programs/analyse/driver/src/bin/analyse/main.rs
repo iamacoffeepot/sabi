@@ -23,10 +23,10 @@ use std::process::ExitCode;
 #[cfg(rp_fills)]
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use wasm_rustc_analyse_driver::program;
+use sabi_analyse_driver::program;
 #[cfg(rp_fills)]
-use wasm_rustc_contracts::Blob;
-use wasm_rustc_program::Run;
+use sabi_contracts::Blob;
+use sabi_program::Run;
 
 /// Where the compiler may write its intermediate files: inside the one directory a program can write to. It is
 /// made and removed again within the run, so it is never among the outputs.
@@ -90,8 +90,8 @@ static UNTIL: AtomicU32 = AtomicU32::new(TO_THE_END);
 /// generation is started, where the crate is split into units and none is lowered, and 4 with the crate's items
 /// checked and no body checked, which a compilation meets between 1 and 2.
 #[cfg(rp_fills)]
-fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
-    use wasm_rustc_analyse_driver::pause::Pause;
+fn pause_named(number: u32) -> Option<sabi_analyse_driver::pause::Pause> {
+    use sabi_analyse_driver::pause::Pause;
 
     match number {
         1 => Some(Pause::AfterExpansion),

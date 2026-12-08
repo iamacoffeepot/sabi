@@ -18,7 +18,7 @@ use rustc_session::{IncrCompSession, Session};
 #[cfg(rp_rust_before_1_100)]
 use rustc_span::Symbol;
 
-use wasm_rustc_contracts::UnitIr;
+use sabi_contracts::UnitIr;
 
 #[cfg(not(rp_rust_before_1_100))]
 use crate::program_settings;

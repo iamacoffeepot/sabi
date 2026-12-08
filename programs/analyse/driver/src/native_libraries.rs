@@ -15,7 +15,7 @@
 //!
 //! A directive whose `cfg` does not hold is in neither.
 
-use wasm_rustc_contracts::NamedNativeLibrary;
+use sabi_contracts::NamedNativeLibrary;
 use rustc_attr_parsing::eval_config_entry;
 use rustc_codegen_ssa::{CrateInfo, NativeLib};
 use rustc_middle::middle::dependency_format::Linkage;

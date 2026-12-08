@@ -6,16 +6,16 @@
 # rustc loads. The user program is compiled by each side against
 # its own macro and run in Wasmtime; standard output and exit status must be equal.
 #
-# usage: tools/macro-simd-verify.sh <programs file> <work dir>     (WASM_RUSTC_STORE names the store)
+# usage: tools/macro-simd-verify.sh <programs file> <work dir>     (SABI_STORE names the store)
 set -euo pipefail
 
 programs=$(readlink -f "$1")
 work=$2
 repo_root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 case_dir="$repo_root/corpus/macro-simd"
-pipe="$repo_root/target/release/wasm-rustc-pipe"
-store_tool="$repo_root/target/release/wasm-rustc-store"
-run_tool="$repo_root/target/release/wasm-rustc-run"
+pipe="$repo_root/target/release/sabi-pipe"
+store_tool="$repo_root/target/release/sabi-store"
+run_tool="$repo_root/target/release/sabi-run"
 wasm_target=wasm32-wasip1
 self_contained="$(rustc --print sysroot)/lib/rustlib/$wasm_target/lib/self-contained"
 
@@ -33,7 +33,7 @@ rustc --crate-name rp_simd_macro --crate-type proc-macro --edition 2021 -C opt-l
 # Pipeline: the relaxed SIMD object, the macro program that links it, then the user program against it.
 rustc --crate-name rp_simd_relaxed --crate-type lib --emit obj --edition 2021 --target "$wasm_target" -C opt-level=2 \
   -C codegen-units=1 -C target-feature=+simd128,+relaxed-simd "$case_dir/macro/relaxed.rs" -o "$work/relaxed.o"
-built=$(WASM_RUSTC_MACRO_WORK="$work/macro" "$repo_root/tools/pipeline-macro-program.sh" rp_simd_macro \
+built=$(SABI_MACRO_WORK="$work/macro" "$repo_root/tools/pipeline-macro-program.sh" rp_simd_macro \
   "$case_dir/macro/lib.rs" 2021 --programs "$programs" --link-object "$work/relaxed.o" 2>"$work/macro-program.log")
 macro_program=$(sed -n 's/^built macro-program=\(\S*\) .*/\1/p' <<<"$built")
 metadata=$(sed -n 's/^built macro-program=.* metadata=\(\S*\).*/\1/p' <<<"$built")
@@ -42,7 +42,7 @@ if [ -z "$macro_program" ] || [ -z "$metadata" ]; then
   tail -5 "$work/macro-program.log"
   exit 1
 fi
-program=$("$store_tool" put --kind wasm_rustc.module.v1 "$macro_program" | sed -n 's/.*digest=\([0-9a-f]\{64\}\).*/\1/p')
+program=$("$store_tool" put --kind sabi.module.v1 "$macro_program" | sed -n 's/.*digest=\([0-9a-f]\{64\}\).*/\1/p')
 
 "$pipe" compile --programs "$programs" --source "$work/user" --root main.rs --fresh \
   --extern rp_simd_macro --proc-macro "rp_simd_macro=$metadata,$program" \

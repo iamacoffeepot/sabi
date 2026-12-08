@@ -18,7 +18,7 @@ use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItem, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::Symbol;
-use wasm_rustc_contracts::UnitIr;
+use sabi_contracts::UnitIr;
 
 use crate::aliases;
 use crate::assembly;

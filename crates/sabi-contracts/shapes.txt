@@ -1,0 +1,38 @@
+# Artifact kind tags and layouts (never mutate a recorded kind under the same name).
+sabi.blob.v1 a83023880c5f15e7 raw
+sabi.source_tree.v1 c71ba67682f19c8b SourceTree{files:map(string,ref(sabi.blob.v1)),}
+sabi.library_set.v1 714ba806e2ba65fc LibrarySet{libraries:seq(Library{crate_name:string,extern_name:option(string),metadata:ref(sabi.crate_metadata.v1),code:LibraryCode[Objects=0{objects:seq(ref(sabi.object.v1)),},ProcMacro=1{program:ref(sabi.module.v1),},],source:option(ref(sabi.source_tree.v1)),}),}
+sabi.options.v1 531b0a0edf43c064 Options{crate_name:string,crate_types:seq(string),edition:string,target:string,cfgs:seq(string),check_cfgs:seq(string),lints:seq(LintFlag{level:LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,],name:string,}),cap_lints:option(LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,]),codegen:seq(string),unstable:seq(string),unstable_features:UnstableFeatures[Stable=0,Allow=1,],environment:seq(EnvironmentVariable{name:string,value:string,}),native_libraries:seq(string),prints:seq(string),explain:option(string),version:bool,verbose:bool,help:bool,test:bool,diagnostic_width:option(u32),json:seq(string),color:string,error_format:string,emit:seq(string),remap_path_prefix:seq(string),remap_path_scope:seq(string),}
+sabi.diagnostics.v1 0d1d6afa8ac77792 Diagnostics{items:seq(string),}
+sabi.crate_metadata.v1 22914890ac4c440e raw
+sabi.unit_ir.v1 992004d57bd20f8e UnitIr{name:string,target:string,cranelift_version:string,flags:map(string,string),symbols:seq(Symbol{name:string,linkage:Linkage[Import=0,Local=1,Preemptible=2,Hidden=3,Export=4,],kind:SymbolKind[Function=0{signature:string,import:option(WasmImport{module:string,field:string,}),},Data=1{thread_local:bool,},],}),functions:seq(Function{symbol:u32,location:option(u32),encoding:FunctionEncoding[ClifText=0,],body:seq(u8),}),data:seq(DataObject{symbol:u32,writable:bool,align_bytes:u64,section:option(string),used:bool,contents:DataContents[Zeros=0{size_bytes:u64,},Bytes=1{bytes:seq(u8),},],relocations:seq(DataRelocation{offset_bytes:u32,symbol:u32,addend:i64,}),}),source_files:seq(string),source_locations:seq(SourceLocation{file:u32,line:u32,column:u32,}),debug:option(DebugUnit{producer:string,directory:string,}),}
+sabi.object.v1 f853b9e9b91ac8d7 raw
+sabi.module.v1 f9482485d1f7ec44 raw
+sabi.tokens.request.v1 eea53c6a890af845 TokensRequest{macro_index:u32,force_show_panics:bool,buffer:seq(u8),environment:seq(EnvironmentVariable{name:string,value:string,}),}
+sabi.tokens.reply.v1 5d77469e0ad86395 TokensReply{buffer:seq(u8),}
+sabi.analyse.input.v1 a8fb1a8887197947 AnalyseInput{source:ref(sabi.source_tree.v1),root:string,options:ref(sabi.options.v1),libraries:ref(sabi.library_set.v1),}
+sabi.analyse.result.v1 35197e1962f267db AnalyseResult{diagnostics:ref(sabi.diagnostics.v1),outcome:AnalyseOutcome[Failed=0{},Compiled=1{metadata:ref(sabi.crate_metadata.v1),units:seq(ref(sabi.unit_ir.v1)),link:LinkDirectives{exported_symbols:seq(string),link_args:seq(string),native_libraries:seq(NamedNativeLibrary{name:string,kind:option(string),modifiers:seq(string),}),linker_lints:seq(LinkerLint{name:string,level:LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,],notes:seq(string),}),},crate_types:seq(string),linked_libraries:seq(u32),},Stopped=2{},],standard_output:ref(sabi.blob.v1),standard_error:ref(sabi.blob.v1),outputs:seq(OutputFile{name:string,bytes:ref(sabi.blob.v1),}),}
+sabi.emit.result.v1 4fce7eb2b1eb4bd9 EmitResult{outcome:EmitOutcome[Refused=0{refusals:seq(Refusal{symbol:option(u32),location:option(u32),message:string,}),},Emitted=1{object:ref(sabi.object.v1),},],}
+sabi.link.libraries.v1 3a74c84ca0f04442 LinkLibraries{libraries:seq(LinkLibrary{crate_name:string,objects:seq(ref(sabi.object.v1)),}),}
+sabi.link.input.v1 2f4595d662ec9b3c LinkInput{output:LinkOutput[Component=0,Command=1,],objects:seq(ref(sabi.object.v1)),libraries:ref(sabi.link.libraries.v1),directives:LinkDirectives{exported_symbols:seq(string),link_args:seq(string),native_libraries:seq(NamedNativeLibrary{name:string,kind:option(string),modifiers:seq(string),}),linker_lints:seq(LinkerLint{name:string,level:LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,],notes:seq(string),}),},options:ref(sabi.options.v1),native:seq(NativeLibrary{name:string,objects:seq(ref(sabi.object.v1)),always:bool,}),named_native:seq(NativeLibrary{name:string,objects:seq(ref(sabi.object.v1)),always:bool,}),missing_native:seq(string),}
+sabi.link.result.v1 1cf9bde86cadd06e LinkResult{diagnostics:ref(sabi.diagnostics.v1),outcome:LinkOutcome[Failed=0{},Linked=1{module:ref(sabi.module.v1),},],standard_output:ref(sabi.blob.v1),}
+sabi.library_set.v2 5846a806e2b765fc LibrarySet{libraries:seq(Library{crate_name:string,extern_name:option(string),metadata:ref(sabi.crate_metadata.v1),code:LibraryCode[Objects=0{objects:seq(ref(sabi.object.v1)),},ProcMacro=1{program:ref(sabi.module.v1),},Metadata=2{},],source:option(ref(sabi.source_tree.v1)),}),}
+sabi.analyse.input.v2 c1001b88871c7947 AnalyseInput{source:ref(sabi.source_tree.v1),root:string,options:ref(sabi.options.v1),libraries:ref(sabi.library_set.v2),}
+sabi.analyse.task.bodies.v1 033b0d70dd53f6ed nothing
+sabi.analyse.bodies.v1 46cd85be86b8f40f Bodies{bodies:seq(ItemName{crate_id:u64,path_hash:u64,}),}
+sabi.analyse.units.v1 41b7c6ace35c8a57 Units{names:seq(string),}
+sabi.analyse.task.lower_unit.v1 8bfe867e7232349d LowerUnitTask{name:string,}
+sabi.analyse.lowered_units.v1 bc700374a447f6ee LoweredUnits{units:seq(ref(sabi.unit_ir.v1)),}
+sabi.analyse.task.check_bodies.v1 4473d7a8264c6a33 CheckBodiesTask{bodies:seq(ItemName{crate_id:u64,path_hash:u64,}),}
+sabi.analyse.checked_bodies.v1 34620c7dd6650071 raw
+sabi.analyse.task.compare_checked.v1 8c0e0745c9c6f4f2 CompareCheckedTask{checked:ref(sabi.analyse.checked_bodies.v1),}
+sabi.analyse.compared_checked.v1 9799d3f76efdd156 ComparedChecked{bodies:u64,}
+sabi.analyse.crate_size.v1 a16cffdfebddf425 CrateSize{definitions:u64,}
+sabi.analyse.task.check_group.v1 f731a8432f8d54a8 CheckGroupTask{group:u64,groups:u64,}
+sabi.analyse.task.optimise_group.v1 35e903f46003db1e OptimiseGroupTask{group:u64,groups:u64,}
+# Superseded kinds: each line above stays as recorded; an artifact of an old name belongs to an earlier revision of
+# the contracts, and a run given one faults (`InputKind`).
+# library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with
+# `--emit=metadata`; analyse.input.v2 refers to it.
+superseded sabi.library_set.v1 sabi.library_set.v2
+superseded sabi.analyse.input.v1 sabi.analyse.input.v2

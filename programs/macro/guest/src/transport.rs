@@ -5,8 +5,8 @@
 
 use std::io;
 
-use wasm_rustc_macro_abi::frame;
-use wasm_rustc_macro_abi::step::{self, MacroStep, TokensRequest};
+use sabi_macro_abi::frame;
+use sabi_macro_abi::step::{self, MacroStep, TokensRequest};
 
 use crate::status;
 

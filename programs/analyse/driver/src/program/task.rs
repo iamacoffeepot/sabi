@@ -15,13 +15,13 @@ use rustc_data_structures::fx::{FxHashMap, FxIndexMap};
 use rustc_hir::OwnerId;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::{DefId, LocalDefId};
-use wasm_rustc_analyse_lower::facts::CrateFacts;
-use wasm_rustc_analyse_lower::units;
-use wasm_rustc_contracts::{
+use sabi_analyse_lower::facts::CrateFacts;
+use sabi_analyse_lower::units;
+use sabi_contracts::{
     Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CheckedBodies, CompareCheckedTask, ComparedChecked, ItemName,
     Kind, LowerUnitTask, OptimiseGroupTask, tag_of, unframe,
 };
-use wasm_rustc_program::{ProgramError, Run};
+use sabi_program::{ProgramError, Run};
 
 use super::{Fault, paused};
 use crate::checked::{self, Wanted};

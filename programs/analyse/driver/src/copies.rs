@@ -29,7 +29,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 use rustc_session::config::OptLevel;
 use rustc_span::def_id::{DefId, LocalDefId};
-use wasm_rustc_analyse_lower::program_settings::{self, BackendWords};
+use sabi_analyse_lower::program_settings::{self, BackendWords};
 
 use crate::handed::upstream;
 

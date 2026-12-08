@@ -258,7 +258,7 @@ async-await/in-trait/hir-hash	check-pass	needs-incremental-state	incremental
 async-await/issue-72442	check-fail	needs-incremental-state	incremental
 async-await/issues/issue-64964	check-pass	needs-incremental-state	incremental
 attributes/ambiguous_derive_helpers	check-fail	needs-another-target	force-host
-attributes/crate-name-empty	check-fail	flag-not-carried	wasm-rustc-pipe: --crate-name and --target are required
+attributes/crate-name-empty	check-fail	flag-not-carried	sabi-pipe: --crate-name and --target are required
 attributes/duplicated-attributes	check-pass	flag-not-carried	--test
 attributes/export/crate-type	check-fail	needs-another-target	crate_type sdylib
 attributes/export/lang-item	check-fail	needs-another-target	crate_type sdylib
@@ -436,7 +436,7 @@ coroutine/static-not-unpin#next	check-fail	flag-not-carried	--diagnostic-width
 coroutine/unresolved-ct-var	check-fail	needs-incremental-state	incremental
 coverage-attr/bad-attr-ice#feat	check-fail	needs-llvm	needs-profiler-runtime
 coverage-attr/bad-attr-ice#nofeat	check-fail	needs-llvm	needs-profiler-runtime
-crate-loading/cross-compiled-proc-macro	check-pass	flag-not-carried	wasm-rustc-pipe: --extern reproduction: the crate `reproduction` is already given as `proc_macro`
+crate-loading/cross-compiled-proc-macro	check-pass	flag-not-carried	sabi-pipe: --extern reproduction: the crate `reproduction` is already given as `proc_macro`
 crate-loading/invalid-rlib	check-fail	flag-not-carried	--extern
 crate-loading/missing-std-tier-3	check-fail	needs-llvm	needs-llvm-components m68k
 crate-loading/missing-std	check-fail	needs-llvm	needs-llvm-components x86
@@ -573,8 +573,8 @@ extern-flag/invalid-crate-name-dashed	check-fail	flag-not-carried	--extern
 extern-flag/invalid-crate-name-non-ascii	check-fail	flag-not-carried	--extern
 extern-flag/invalid-crate-name	check-fail	flag-not-carried	--extern ?#1%$
 extern-flag/no-force-extern	check-fail	needs-another-target	ignore-cross-compile
-extern-flag/noprelude-and-prelude	check-pass	flag-not-carried	wasm-rustc-pipe: --extern somedep: the crate `somedep` is already given as `noprelude:somedep`
-extern-flag/public-and-private	check-fail	flag-not-carried	wasm-rustc-pipe: --extern somedep: the crate `somedep` is already given as `priv:somedep`
+extern-flag/noprelude-and-prelude	check-pass	flag-not-carried	sabi-pipe: --extern somedep: the crate `somedep` is already given as `noprelude:somedep`
+extern-flag/public-and-private	check-fail	flag-not-carried	sabi-pipe: --extern somedep: the crate `somedep` is already given as `priv:somedep`
 extern-flag/redundant-force-extern	check-pass	needs-another-target	ignore-cross-compile
 extern/extern-only-quotes-issue-147365	check-fail	needs-a-debug-build-of-rustc	needs-rustc-debug-assertions
 feature-gates/feature-gate-abi-avr-interrupt	check-fail	needs-llvm	needs-llvm-components avr
@@ -679,7 +679,7 @@ linking/linker-features-lld-disallowed#unstable_target_positive	check-fail	needs
 linking/linker-features-lld-disallowed#unstable_target_negative	check-fail	needs-llvm	needs-llvm-components x86
 linking/linker-features-lld-disallowed#unstable_positive	check-fail	needs-llvm	needs-llvm-components x86
 linking/linker-features-unstable-cc	check-fail	needs-llvm	needs-llvm-components x86
-lint/bad-lint-cap	check-fail	flag-not-carried	wasm-rustc-pipe: `test` is not a lint level
+lint/bad-lint-cap	check-fail	flag-not-carried	sabi-pipe: `test` is not a lint level
 lint/dead-code/imported_main_dead_code_under_test	check-pass	flag-not-carried	--test
 lint/dead-code/imported_main_glob_under_test	check-pass	flag-not-carried	--test
 lint/dead-code/imported_main_path_under_test	check-pass	flag-not-carried	--test
@@ -1053,7 +1053,7 @@ unused-crate-deps/deny-cmdline-json-silent	check-pass	flag-not-carried	--json
 unused-crate-deps/deny-cmdline-json	check-fail	flag-not-carried	--json
 unused-crate-deps/ignore-pathless-extern	check-pass	flag-not-carried	--extern proc_macro
 unused-crate-deps/test-use-ok	check-pass	flag-not-carried	--test
-unused-crate-deps/unused-aliases	check-pass	flag-not-carried	wasm-rustc-pipe: --extern barbar=bar: the crate `bar` is already given as `bar`
+unused-crate-deps/unused-aliases	check-pass	flag-not-carried	sabi-pipe: --extern barbar=bar: the crate `bar` is already given as `bar`
 unused-crate-deps/warn-cmdline-json	check-pass	flag-not-carried	--json
 wf/hir-wf-canonicalized	check-fail	needs-incremental-state	incremental
 wf/hir-wf-check-erase-regions#nll	check-fail	needs-incremental-state	incremental

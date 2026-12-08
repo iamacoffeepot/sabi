@@ -15,7 +15,7 @@ pub mod unit_ir;
 pub use object::{EmitError, emit_object};
 
 use result::EmitResult;
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 /// The Cranelift version this program is built with. A unit written by any other version is refused, because the
 /// text form of the IR is only promised to read back under the version that wrote it.

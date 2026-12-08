@@ -4,7 +4,7 @@ use std::any::Any;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use wasm_rustc_contracts::{LinkerLint, NamedNativeLibrary, Ref, UnitIr};
+use sabi_contracts::{LinkerLint, NamedNativeLibrary, Ref, UnitIr};
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
@@ -14,7 +14,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OutputFilenames, OutputType};
 use rustc_session::{IncrCompSession, Session};
 
-use wasm_rustc_analyse_lower::backend::BackendSession;
+use sabi_analyse_lower::backend::BackendSession;
 
 use crate::metadata_loader::StoreLibraries;
 
@@ -191,10 +191,10 @@ pub type MakeBackend = Box<dyn FnOnce(&BackendSession, Sink) -> Box<dyn CodegenB
 
 /// The full backend: every codegen unit lowered to a `UnitIr` artifact by the lower crate.
 pub fn lowering() -> MakeBackend {
-    Box::new(|_, sink| Box::new(wasm_rustc_analyse_lower::LowerBackend::new(sink)))
+    Box::new(|_, sink| Box::new(sabi_analyse_lower::LowerBackend::new(sink)))
 }
 
-impl wasm_rustc_analyse_lower::Deliver for Sink {
+impl sabi_analyse_lower::Deliver for Sink {
     fn unit(&self, unit: UnitIr) {
         self.push_unit(unit);
     }

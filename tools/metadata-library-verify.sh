@@ -6,14 +6,14 @@
 # has no `.rlib`, `generic` because a check writes no MIR for the library's generic function). Each crate must end the
 # same way on both sides (compiled or refused) with the same diagnostics, line for line.
 #
-# usage: tools/metadata-library-verify.sh <programs file> <work dir>     (WASM_RUSTC_STORE names the store)
+# usage: tools/metadata-library-verify.sh <programs file> <work dir>     (SABI_STORE names the store)
 set -euo pipefail
 
 programs=$(readlink -f "$1")
 work=$2
 repo_root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 case_dir="$repo_root/corpus/metadata-library"
-pipe="$repo_root/target/release/wasm-rustc-pipe"
+pipe="$repo_root/target/release/sabi-pipe"
 wasm_target=wasm32-wasip1
 self_contained="$(rustc --print sysroot)/lib/rustlib/$wasm_target/lib/self-contained"
 common=(--edition 2024 --target "$wasm_target" --error-format=json)

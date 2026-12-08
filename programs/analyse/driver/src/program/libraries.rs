@@ -26,8 +26,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use wasm_rustc_contracts::{LibraryCode, LibrarySet};
-use wasm_rustc_program::Run;
+use sabi_contracts::{LibraryCode, LibrarySet};
+use sabi_program::Run;
 
 use crate::metadata_loader::StoreLibraries;
 use crate::program::Fault;

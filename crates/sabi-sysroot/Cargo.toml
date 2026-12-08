@@ -1,0 +1,18 @@
+[package]
+name = "sabi-sysroot"
+description = "Packs a sysroot directory of .rlib files into a LibrarySet artifact."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sabi-sysroot"
+path = "src/main.rs"
+
+[dependencies]
+sabi-contracts.workspace = true
+sabi-store.workspace = true
+
+[lints]
+workspace = true

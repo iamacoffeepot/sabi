@@ -1,10 +1,10 @@
 # CLAUDE.md
 
-Guidance for coding agents and contributors working in `wasm-rustc`. The code wins where this file and the code disagree.
+Guidance for coding agents and contributors working in `sabi`. The code wins where this file and the code disagree.
 
 ## Overview
 
-`wasm-rustc` packages `rustc` + Cranelift + `clif-to-wasm` + `libwild` as three pure, deterministic `wasm32-wasip1` programs (`analyse.wasm`, `emit.wasm`, `link.wasm`) with zero LLVM or native linker dependency. See `docs/architecture.md` for design details and `EXCLUSIONS.md` for stated differences from native `rustc`.
+`sabi` packages `rustc` + Cranelift + `clif-to-wasm` + `libwild` as three pure, deterministic `wasm32-wasip1` programs (`analyse.wasm`, `emit.wasm`, `link.wasm`) with zero LLVM or native linker dependency. See `docs/architecture.md` for design details and `EXCLUSIONS.md` for stated differences from native `rustc`.
 
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`). Frozen Rust releases live on `release/<rust-version>` branches and tags.
 

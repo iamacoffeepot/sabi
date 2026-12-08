@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::str;
 use std::thread;
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 const WASM_MAGIC: &[u8; 8] = b"\0asm\x01\x00\x00\x00";
 const SECTION_CUSTOM: u8 = 0;

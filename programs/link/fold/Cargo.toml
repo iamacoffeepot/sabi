@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-link-fold"
+name = "sabi-link-fold"
 description = "Folds identical functions in a linked WASM module and writes its numbers at their shortest length."
 version.workspace = true
 edition.workspace = true

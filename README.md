@@ -1,10 +1,10 @@
-# wasm-rustc
+# Sabi
 
-`rustc` compiled into three pure, deterministic WebAssembly (`wasm32-wasip1`) programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real Rust crates (including `core`, `alloc`, `std`, and procedural macros) directly inside Wasmtime or a web browser.
+**Sabi** is a pure, deterministic WebAssembly (`wasm32-wasip1`) compiler for Rust split into three self-contained programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real Rust crates (including `core`, `alloc`, `std`, and procedural macros) directly inside Wasmtime or a web browser.
 
-**Live Browser Playground (Bad Apple!! + Rust REPL):** https://iamacoffeepot.github.io/wasm-rustc/
+**Live Browser Playground:** https://iamacoffeepot.github.io/sabi/
 
-> **Disclaimer:** `wasm-rustc` is an independent, unofficial project and is not affiliated with or endorsed by the Rust Foundation.
+> **Trademark Notice:** Sabi is an independent project. It builds on upstream Rust compiler source code licensed under MIT/Apache-2.0 and is not affiliated with or endorsed by the Rust Foundation.
 
 ## Architecture
 
@@ -23,7 +23,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the contract, patch set, 
 cargo xtask check
 
 # 2. Fetch pinned upstream sources (rust 1.100.1, clif-to-wasm, wild)
-#    Or set WASM_RUSTC_UPSTREAM=/path/to/cached/upstreams
+#    Or set SABI_UPSTREAM=/path/to/cached/upstreams
 cargo xtask fetch
 
 # 3. Build all three pure WASI compiler programs into build/programs/

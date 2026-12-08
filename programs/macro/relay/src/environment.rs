@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 
-use wasm_rustc_macro_abi::step::EnvironmentVariable;
+use sabi_macro_abi::step::EnvironmentVariable;
 
 /// The environment of this process now, as the one list the contract accepts for it.
 pub(crate) fn of_this_process() -> Vec<EnvironmentVariable> {
@@ -41,7 +41,7 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    use wasm_rustc_macro_abi::step::{TokensRequest, frame};
+    use sabi_macro_abi::step::{TokensRequest, frame};
 
     use super::listed;
 

@@ -10,12 +10,12 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-wasm-rustc-digest = { path = "vendor/crates/wasm-rustc-digest" }
-wasm-rustc-contracts = { path = "vendor/crates/wasm-rustc-contracts" }
-wasm-rustc-program = { path = "vendor/crates/wasm-rustc-program" }
-wasm-rustc-link-arguments = { path = "arguments" }
-wasm-rustc-link-fold = { path = "fold" }
-wasm-rustc-link-module-check = { path = "module-check" }
+sabi-digest = { path = "vendor/crates/sabi-digest" }
+sabi-contracts = { path = "vendor/crates/sabi-contracts" }
+sabi-program = { path = "vendor/crates/sabi-program" }
+sabi-link-arguments = { path = "arguments" }
+sabi-link-fold = { path = "fold" }
+sabi-link-module-check = { path = "module-check" }
 
 [profile.release]
 debug = false

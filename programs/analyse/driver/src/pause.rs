@@ -97,9 +97,9 @@ mod paused {
 
     use rustc_driver_impl::resume::{self, Callback};
     use rustc_interface::Linker;
-    use wasm_rustc_analyse_lower::units;
-    use wasm_rustc_contracts::{Ref, UnitIr};
-    use wasm_rustc_program::ProgramError;
+    use sabi_analyse_lower::units;
+    use sabi_contracts::{Ref, UnitIr};
+    use sabi_program::ProgramError;
 
     use super::{Pause, Pauses};
     use crate::backend::MakeBackend;

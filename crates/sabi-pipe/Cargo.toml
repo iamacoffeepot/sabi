@@ -1,0 +1,15 @@
+[package]
+name = "sabi-pipe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sabi-digest.workspace = true
+sabi-contracts.workspace = true
+sabi-store.workspace = true
+sabi-run.workspace = true
+
+[lints]
+workspace = true

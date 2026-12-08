@@ -3,7 +3,7 @@
 //! A codegen backend that stops at Cranelift IR. It reuses upstream's Cranelift backend for every
 //! step from MIR down to IR, and hands that backend a `cranelift_module::Module` of its own that
 //! records functions, data objects and symbols in place of compiling them. Each codegen unit
-//! becomes one `UnitIr` artifact, as team harness's `wasm-rustc-contracts` types. No machine code is produced
+//! becomes one `UnitIr` artifact, as team harness's `sabi-contracts` types. No machine code is produced
 //! and no program is started.
 
 #![feature(rustc_private)]

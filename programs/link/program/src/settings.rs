@@ -5,8 +5,8 @@
 //! options are named by the link's input, so a module is never answered for a link that asked for another setting.
 //! What the names are is the passes' to say (`rp-link-fold`, `switches.rs`).
 
-use wasm_rustc_contracts::Options;
-use wasm_rustc_link_fold::Switches;
+use sabi_contracts::Options;
+use sabi_link_fold::Switches;
 
 /// The `-C` option whose value is a list of words for the code generator. rustc reads `llvm_args` as the same name.
 const WORDS_OPTION: &str = "llvm-args";

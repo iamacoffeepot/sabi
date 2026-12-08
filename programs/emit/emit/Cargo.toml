@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-emit"
+name = "sabi-emit"
 description = "The emit program: one UnitIr artifact in, one EmitResult out, naming a relocatable WASM object."
 version.workspace = true
 edition.workspace = true
@@ -15,7 +15,7 @@ clif-to-wasm = { workspace = true }
 cranelift-codegen = { workspace = true }
 cranelift-module = { workspace = true }
 cranelift-reader = { workspace = true }
-wasm-rustc-digest = { workspace = true }
+sabi-digest = { workspace = true }
 
 [lints]
 workspace = true

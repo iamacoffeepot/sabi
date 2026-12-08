@@ -1,11 +1,11 @@
 //! Runs the linker on in-memory inputs.
 
-use wasm_rustc_link_arguments::LINKER_WORDS;
-use wasm_rustc_link_arguments::OUTPUT_NAME;
+use sabi_link_arguments::LINKER_WORDS;
+use sabi_link_arguments::OUTPUT_NAME;
 use crate::files::ArtifactFiles;
 use std::sync::Arc;
 use std::sync::Mutex;
-use wasm_rustc_link_fold::Switches;
+use sabi_link_fold::Switches;
 
 /// What the linker said besides its output.
 pub struct Linked {
@@ -35,7 +35,7 @@ pub fn link(files: &ArtifactFiles, arguments: &[String], switches: Switches) -> 
     let mut outputs = files.take_finished_outputs();
     match (outputs.pop(), outputs.is_empty()) {
         // What the linker wrote, with identical functions folded and its numbers at their shortest.
-        (Some(module), true) => Ok(Linked { module: wasm_rustc_link_fold::folded(module, switches), warnings }),
+        (Some(module), true) => Ok(Linked { module: sabi_link_fold::folded(module, switches), warnings }),
         _ => Err(Refused { message: format!("the linker did not write exactly one `{OUTPUT_NAME}`"), warnings }),
     }
 }

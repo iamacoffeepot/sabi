@@ -19,7 +19,7 @@
 
 mod children;
 
-use wasm_rustc_contracts::{LinkerLint, LintLevel};
+use sabi_contracts::{LinkerLint, LintLevel};
 use rustc_errors::emitter::HumanReadableErrorType;
 use rustc_errors::json::JsonEmitter;
 use rustc_errors::{ColorConfig, Diag, DiagCtxt, DiagCtxtHandle, Diagnostic};

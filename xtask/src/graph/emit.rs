@@ -1,11 +1,11 @@
 //! Stages crate source trees (including generated `OUT_DIR` files) and writes a pure, Cargo-free
-//! `wasm_rustc.build_graph.v1` JSON document.
+//! `sabi.build_graph.v1` JSON document.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 use super::build_script::{BuildScriptOutput, unit_key};
 use super::cargo::{CargoGraph, HostRustc, base_package_env, crate_ident, escape_cfg_value};
@@ -13,7 +13,7 @@ use super::json::Value;
 use super::proc_macro::BuiltProcMacro;
 
 /// Virtual directory inside a crate's `SourceTree` where generated `build.rs` files live.
-const STAGED_OUT_DIR_NAME: &str = "_wasm_rustc_out";
+const STAGED_OUT_DIR_NAME: &str = "_sabi_out";
 
 pub struct EmitOptions<'a> {
     pub target: &'a str,
@@ -104,7 +104,7 @@ fn relative_root(src_dir: &Path, src_path: &Path) -> Result<String, String> {
     Ok(rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// Builds the JSON `Value` for `wasm_rustc.build_graph.v1` and stages crate source directories.
+/// Builds the JSON `Value` for `sabi.build_graph.v1` and stages crate source directories.
 #[allow(clippy::too_many_lines, reason = "straight-line JSON assembly over Cargo units")]
 pub fn build_graph_json(
     graph: &CargoGraph,
@@ -286,7 +286,7 @@ pub fn build_graph_json(
         .collect();
 
     let mut root_fields = vec![
-        ("schema".to_string(), Value::Text("wasm_rustc.build_graph.v1".to_string())),
+        ("schema".to_string(), Value::Text("sabi.build_graph.v1".to_string())),
         ("target".to_string(), Value::Text(opts.target.to_string())),
     ];
     if let Some(libs) = opts.sysroot_libraries {

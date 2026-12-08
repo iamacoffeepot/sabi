@@ -24,7 +24,7 @@ pub fn prepare(force_show_panics: bool) -> bool {
     use std::panic;
     use std::process;
 
-    use wasm_rustc_macro_abi::step::MacroStep;
+    use sabi_macro_abi::step::MacroStep;
 
     use crate::status;
     use crate::transport;

@@ -2,7 +2,7 @@
 //!
 //! The compiler runs a proc macro by calling a `proc_macro::bridge::client::Client`, a bare function pointer that
 //! natively points into the macro's dynamic library. This crate hands out functions to make such clients from
-//! (`wasm_rustc_macro_abi::mirror::clients_as`; it names no `proc_macro` crate itself, since analyse links the compiler's
+//! (`sabi_macro_abi::mirror::clients_as`; it names no `proc_macro` crate itself, since analyse links the compiler's
 //! copy and tests link the sysroot's): each one
 //! starts a macro program, forwards every bridge call the program makes to the compiler's server byte for byte,
 //! and returns the program's output buffer. The compiler's server, handle store and diagnostics are untouched.

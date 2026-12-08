@@ -3,26 +3,26 @@
 version = 4
 
 [[package]]
-name = "wasm-rustc-contracts"
+name = "sabi-contracts"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-digest",
+ "sabi-digest",
 ]
 
 [[package]]
-name = "wasm-rustc-digest"
+name = "sabi-digest"
 version = "0.1.0"
 
 [[package]]
-name = "wasm-rustc-macro-abi"
+name = "sabi-macro-abi"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
+ "sabi-contracts",
 ]
 
 [[package]]
-name = "wasm-rustc-macro-guest"
+name = "sabi-macro-guest"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-macro-abi",
+ "sabi-macro-abi",
 ]

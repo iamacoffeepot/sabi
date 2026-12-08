@@ -8,8 +8,8 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use wasm_rustc_contracts::{CheckedBodies, CrateSize, LoweredUnits, Units};
-use wasm_rustc_program::{ProgramError, Run};
+use sabi_contracts::{CheckedBodies, CrateSize, LoweredUnits, Units};
+use sabi_program::{ProgramError, Run};
 
 use super::input::Prepared;
 use super::{Fault, Held, Texts, begin, finish, refusal};

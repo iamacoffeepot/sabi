@@ -3,7 +3,7 @@
 # behind factory/rust. Each `extern crate rustc_*` line in src/lib.rs has a path dependency here; a missing one is
 # a compile error ("can't find crate").
 [package]
-name = "wasm-rustc-analyse-lower"
+name = "sabi-analyse-lower"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -13,12 +13,12 @@ workspace = "../../../factory"
 build = "../driver/rust-version.rs"
 
 [lib]
-name = "wasm_rustc_analyse_lower"
+name = "sabi_analyse_lower"
 path = "src/lib.rs"
 
 [dependencies]
 # The `UnitIr` type and its bytes, from team harness. Free of third-party crates.
-wasm-rustc-contracts = { path = "../../../crates/wasm-rustc-contracts" }
+sabi-contracts = { path = "../../../crates/sabi-contracts" }
 
 # Upstream's Cranelift backend at the pinned rust tag, with the hole patches applied.
 # `unwinding` is the backend's own feature for `-C panic=unwind`: without it the backend writes no `try_call`, skips

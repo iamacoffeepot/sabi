@@ -6,8 +6,8 @@
 //! is the nine counts of `SlotLeft::between` with commas between.
 
 use std::process::ExitCode;
-use wasm_rustc_emit::object::{After, slots_left};
-use wasm_rustc_emit::unit_ir;
+use sabi_emit::object::{After, slots_left};
+use sabi_emit::unit_ir;
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);

@@ -117,7 +117,7 @@ def timed(command, **keywords):
 
 def built_tool(name):
     """Path to a release workspace binary under target/release."""
-    mapped = name.replace("rp-", "wasm-rustc-")
+    mapped = name.replace("rp-", "sabi-")
     path = os.path.join(REPOSITORY, "target", "release", mapped)
     if not os.path.exists(path):
         raise Refused(f"missing built tool {path} (run cargo build --release)")
@@ -131,7 +131,7 @@ def lock_packages(path):
 
 def check_lock(workspace, version):
     """Every registry package of the workspace's lockfile is in the rust tree's lockfile, same version and checksum."""
-    upstream_base = os.environ.get("WASM_RUSTC_UPSTREAM") or os.path.join(REPOSITORY, "build", "upstreams")
+    upstream_base = os.environ.get("SABI_UPSTREAM") or os.path.join(REPOSITORY, "build", "upstreams")
     upstream = os.path.join(upstream_base, f"rust-{version}", "Cargo.lock")
     pinned = {(p["name"], p["version"]): p.get("checksum") for p in lock_packages(upstream)}
     registry = 0
@@ -240,12 +240,12 @@ class Tree:
         self.tally = {"crates": 0, "same": 0, "differing": 0, "not-compiled": 0, "programs": 0, "programs-same": 0}
 
     def tools(self):
-        self.pipe = built_tool("wasm-rustc-pipe")
-        self.store_tool = built_tool("wasm-rustc-store")
-        self.runner = built_tool("wasm-rustc-run")
+        self.pipe = built_tool("sabi-pipe")
+        self.store_tool = built_tool("sabi-store")
+        self.runner = built_tool("sabi-run")
         self.programs = os.path.realpath(self.arguments.programs)
-        self.store = os.path.realpath(os.environ.get("WASM_RUSTC_STORE") or os.path.join(REPOSITORY, "build", "store"))
-        os.environ["WASM_RUSTC_STORE"] = self.store
+        self.store = os.path.realpath(os.environ.get("SABI_STORE") or os.path.join(REPOSITORY, "build", "store"))
+        os.environ["SABI_STORE"] = self.store
         with open(self.programs) as lines:
             self.roles = {value: key for key, value in (line.strip().split("=", 1) for line in lines if "=" in line)}
         if self.arguments.cold:
@@ -392,9 +392,9 @@ class Tree:
         if not self.both:
             return native, None, None
         environment = dict(os.environ)
-        environment["WASM_RUSTC_MACRO_WORK"] = os.path.join(self.work, "macro", "pipeline")
+        environment["SABI_MACRO_WORK"] = os.path.join(self.work, "macro", "pipeline")
         if self.arguments.times:
-            environment["WASM_RUSTC_FRESH"] = "1"
+            environment["SABI_FRESH"] = "1"
         offset = self.run_log_offset()
         built, self.macro_millis, macro_cpu = timed([os.path.join(REPOSITORY, "tools", "pipeline-macro-program.sh"), "serde_derive",
                      unit["target"]["src_path"], unit["target"]["edition"], "--programs", self.programs,
@@ -410,7 +410,7 @@ class Tree:
         found = re.search(r"^built macro-program=(\S+) .* metadata=(\S+)", built.stdout, re.M)
         if not found:
             raise Refused(f"the serde_derive macro program: {built.stdout[-1000:]}{built.stderr[-2000:]}")
-        put = run([self.store_tool, "put", "--kind", "wasm_rustc.module.v1", found.group(1)])
+        put = run([self.store_tool, "put", "--kind", "sabi.module.v1", found.group(1)])
         program = re.search(r"digest=([0-9a-f]{64})", put.stdout).group(1)
         return native, found.group(2), program
 
@@ -507,7 +507,7 @@ class Tree:
             self.libraries = packed.group(1)
             analysed = [ran["result"] for ran in runs if ran.get("program") == "analyse"]
             shown = run([self.store_tool, "show", analysed[-1]]).stdout
-            cited = re.search(r"^cites kind=wasm_rustc\.crate_metadata\.v1 digest=([0-9a-f]{64})", shown, re.M)
+            cited = re.search(r"^cites kind=sabi\.crate_metadata\.v1 digest=([0-9a-f]{64})", shown, re.M)
             if cited:
                 self.metadata_digests[index] = cited.group(1)
         diagnostics = []
@@ -604,7 +604,7 @@ class Tree:
         directory = os.path.join(self.work, "run", f"{name}-{side}")
         shutil.rmtree(directory, ignore_errors=True)
         os.makedirs(directory)
-        command = [built_tool("wasm-rustc-run"), "exec", module]
+        command = [built_tool("sabi-run"), "exec", module]
         try:
             finished = subprocess.run(command, capture_output=True, cwd=directory, timeout=600)
             seen = (finished.returncode, finished.stdout, finished.stderr)

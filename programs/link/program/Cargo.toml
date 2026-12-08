@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-link"
+name = "sabi-link"
 description = "The link program: objects and library objects in, one WASM module out."
 version.workspace = true
 edition.workspace = true
@@ -11,11 +11,11 @@ name = "link"
 path = "src/main.rs"
 
 [dependencies]
-wasm-rustc-contracts.workspace = true
-wasm-rustc-link-arguments.workspace = true
-wasm-rustc-link-fold.workspace = true
-wasm-rustc-link-module-check.workspace = true
-wasm-rustc-program.workspace = true
+sabi-contracts.workspace = true
+sabi-link-arguments.workspace = true
+sabi-link-fold.workspace = true
+sabi-link-module-check.workspace = true
+sabi-program.workspace = true
 # The pinned Wild linker, used as a library through its `FileSystem` socket. `bin/prepare-source`
 # exports the commit `upstreams.toml` records into `vendor/wild` and applies the patches under
 # `patches/wild/` to it. Default features are off because they add zstd (a C library) for ELF

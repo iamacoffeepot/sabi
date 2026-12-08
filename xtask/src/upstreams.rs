@@ -63,9 +63,9 @@ pub fn load(root: &Path) -> Result<BTreeMap<String, Upstream>, String> {
     Ok(out)
 }
 
-/// Resolves the directory where upstream git checkouts live (`WASM_RUSTC_UPSTREAM`, defaulting to `<root>/upstream`).
+/// Resolves the directory where upstream git checkouts live (`SABI_UPSTREAM`, defaulting to `<root>/upstream`).
 pub fn upstream_root(root: &Path) -> PathBuf {
-    env::var_os("WASM_RUSTC_UPSTREAM").map_or_else(|| root.join("upstream"), PathBuf::from)
+    env::var_os("SABI_UPSTREAM").map_or_else(|| root.join("upstream"), PathBuf::from)
 }
 
 fn required_str<'a>(section: &str, table: &'a BTreeMap<String, Value>, key: &str) -> Result<&'a str, String> {

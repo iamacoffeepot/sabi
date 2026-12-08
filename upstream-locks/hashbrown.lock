@@ -32,7 +32,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm-rustc-fetch"
+name = "sabi-fetch"
 version = "0.0.0"
 dependencies = [
  "hashbrown",

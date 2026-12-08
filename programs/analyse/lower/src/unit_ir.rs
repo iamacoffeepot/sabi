@@ -1,7 +1,7 @@
 //! The `UnitIr` artifact: one codegen unit, stopped at Cranelift IR.
 //!
 //! The shape and the bytes are team harness's (`rp.unit_ir.v2` in `contracts/README.md`, the types in
-//! `wasm-rustc-contracts`). This module turns a recorded module, and the few facts about the crate that the
+//! `sabi-contracts`). This module turns a recorded module, and the few facts about the crate that the
 //! module does not hold, into that type. Nothing here writes bytes.
 
 use std::collections::hash_map::Entry;
@@ -11,7 +11,7 @@ use cranelift_codegen::ir::{self, UserExternalName, UserFuncName};
 use cranelift_module::{
     DataDescription, DataId, FuncId, Init, Module, ModuleDeclarations, ModuleRelocTarget,
 };
-use wasm_rustc_contracts::{
+use sabi_contracts::{
     DataContents, DataObject, DataRelocation, Function, FunctionEncoding, Linkage, SourceLocation, Symbol,
     SymbolKind, UnitIr,
 };
@@ -371,7 +371,7 @@ mod tests {
     use cranelift_codegen::{Context, isa};
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift_module::Linkage as ModuleLinkage;
-    use wasm_rustc_contracts::{Kind, WasmImport, frame, unframe};
+    use sabi_contracts::{Kind, WasmImport, frame, unframe};
 
     use super::*;
 

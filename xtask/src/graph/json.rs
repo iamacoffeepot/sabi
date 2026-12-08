@@ -1,6 +1,6 @@
-//! Minimal JSON parser and pretty-printer for `wasm-rustc-cargo`.
+//! Minimal JSON parser and pretty-printer for `sabi-cargo`.
 //!
-//! Kept self-contained so `wasm-rustc-cargo` stays free of external crate dependencies.
+//! Kept self-contained so `sabi-cargo` stays free of external crate dependencies.
 
 use std::fmt::{self, Write as _};
 use std::str;
@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn round_trips_pretty_json() {
         let value = Value::Object(vec![
-            ("schema".to_string(), Value::Text("wasm_rustc.build_graph.v1".to_string())),
+            ("schema".to_string(), Value::Text("sabi.build_graph.v1".to_string())),
             ("desc".to_string(), Value::Text("a\nb\"c\\d".to_string())),
             ("items".to_string(), Value::List(vec![Value::Number("1".to_string()), Value::Bool(false)])),
         ]);

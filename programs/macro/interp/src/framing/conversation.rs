@@ -3,7 +3,7 @@
 
 use super::MacroFault;
 use super::frames::Frames;
-use wasm_rustc_contracts::{MacroStep, from_plain, macro_frame};
+use sabi_contracts::{MacroStep, from_plain, macro_frame};
 use std::io::{Read, Write};
 
 /// Where a conversation stands.

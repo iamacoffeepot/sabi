@@ -9,10 +9,10 @@ Cargo builds the packages for the target once, with stock rustc, in a target dir
 crate, with the `--cfg` lines the build scripts printed and cargo's `CARGO_PKG_*` variables. Nothing that build
 makes is used. The build scripts run natively under cargo, as the owner allowed for the macro test inputs.
 
-Each crate is then compiled by team verify's `wasm-rustc-pipe compile` (analyse, then emit per unit) against the
+Each crate is then compiled by team verify's `sabi-pipe compile` (analyse, then emit per unit) against the
 libraries packed so far, starting from `--libraries`: a library crate's line is `packed library-set=<digest>`,
 and that set, which holds the libraries it was compiled against and the crate, is the next crate's libraries.
-`WASM_RUSTC_STORE` names the store; `WASM_RUSTC_PIPE` the `wasm-rustc-pipe` tool.
+`SABI_STORE` names the store; `SABI_PIPE` the `sabi-pipe` tool.
 
 What is carried from cargo's command line: the crate name, edition, crate types, `--cfg`, `--check-cfg`,
 `--cap-lints`, the target, the crates named with `--extern` (by name) and the `CARGO_PKG_*` and
@@ -22,7 +22,7 @@ under cargo's registry is one of ours and may use unstable features (`bin/settin
 reads one fails to compile, and that is a finding.
 
 Prints one line per crate, status first, and a last line:
-    crate name=<crate> status=<wasm-rustc-pipe's crate line> [library-set=<digest>]
+    crate name=<crate> status=<sabi-pipe's crate line> [library-set=<digest>]
     libraries library-set=<digest> crates=<compiled> failed=<count>
 Stops at the first crate that does not pack, since every later crate may depend on it. Exit status 0 when every
 crate packed, 1 otherwise.
@@ -79,7 +79,7 @@ def compilations(arguments, target_dir):
 
 
 def translated(arguments, variables, words):
-    """wasm-rustc-pipe's arguments for one crate: (source directory, root, wasm-rustc-pipe options, rustc flags)."""
+    """sabi-pipe's arguments for one crate: (source directory, root, sabi-pipe options, rustc flags)."""
     flags = []
     options = []
     root = None
@@ -120,7 +120,7 @@ def translated(arguments, variables, words):
 def main():
     arguments = parse_arguments()
     os.makedirs(arguments.work, exist_ok=True)
-    pipe = os.environ.get("WASM_RUSTC_PIPE") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "wasm-rustc-pipe")
+    pipe = os.environ.get("SABI_PIPE") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "sabi-pipe")
     libraries = arguments.libraries
     compiled = 0
     for variables, words in compilations(arguments, os.path.join(arguments.work, "cargo")):

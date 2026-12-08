@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-macro-abi"
+name = "sabi-macro-abi"
 description = "Layout mirrors of the proc_macro bridge C ABI, frames, and conversation steps."
 version = "0.1.0"
 edition = "2024"
@@ -8,4 +8,4 @@ publish = false
 build = "bridge-version.rs"
 
 [dependencies]
-wasm-rustc-contracts = { path = "../../../crates/wasm-rustc-contracts" }
+sabi-contracts = { path = "../../../crates/sabi-contracts" }

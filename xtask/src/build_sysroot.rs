@@ -7,7 +7,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use wasm_rustc_digest::Hasher;
+use sabi_digest::Hasher;
 
 use crate::build::rustc_stdout;
 use crate::prepare::sorted_patches;

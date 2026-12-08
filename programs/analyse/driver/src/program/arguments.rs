@@ -4,7 +4,7 @@
 //! named after, in the order the field holds. The list is then parsed by upstream's own option tables
 //! (`crate::options`), which is where a wrong value is refused, with rustc's own words.
 
-use wasm_rustc_contracts::{LintLevel, Options};
+use sabi_contracts::{LintLevel, Options};
 
 /// `-C` options that name a host path or a process. A program has neither. `save-temps` keeps the temporary
 /// directories rustc names at random among the outputs (contracts/README.md, "Output files", point 7).

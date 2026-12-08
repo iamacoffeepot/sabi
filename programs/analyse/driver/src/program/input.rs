@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use wasm_rustc_contracts::{AnalyseInput, Options};
-use wasm_rustc_program::Run;
+use sabi_contracts::{AnalyseInput, Options};
+use sabi_program::Run;
 
 use crate::program::arguments::{Refused, arguments, format_arguments, refuse_argument_file};
 use crate::program::{Fault, environment, libraries, library_source, outputs};

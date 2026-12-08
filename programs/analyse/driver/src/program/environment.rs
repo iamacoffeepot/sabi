@@ -13,7 +13,7 @@
 use std::env;
 use std::ffi::OsStr;
 
-use wasm_rustc_contracts::{Options, UnstableFeatures};
+use sabi_contracts::{Options, UnstableFeatures};
 
 use crate::program::arguments::Refused;
 
@@ -23,7 +23,7 @@ const BOOTSTRAP_VARIABLE: &str = "RUSTC_BOOTSTRAP";
 /// Host variables that stay, because code linked into the native tools reads them after this point: the native
 /// host of macro programs finds the runner and its store through them (`harness/rp-macro-host`,
 /// `programs/macro/hosted`). The runner sets none of them, so in the program this list keeps nothing.
-const NATIVE_HOST_VARIABLES: &[&str] = &["WASM_RUSTC_STORE", "WASM_RUSTC_UPSTREAM"];
+const NATIVE_HOST_VARIABLES: &[&str] = &["SABI_STORE", "SABI_UPSTREAM"];
 
 /// Makes what the compiler reads from the environment depend on the input's options and on nothing else.
 pub fn establish(options: &Options) {

@@ -6,9 +6,9 @@
 //! that logic for the `wasm-ld` flavour, in the same order, so that the linker is asked the same
 //! question native rustc of the pinned version asks `rust-lld`. See `provenance.toml` for the upstream lines.
 
-use wasm_rustc_contracts::LinkDirectives;
-use wasm_rustc_contracts::LinkOutput;
-use wasm_rustc_contracts::Options;
+use sabi_contracts::LinkDirectives;
+use sabi_contracts::LinkOutput;
+use sabi_contracts::Options;
 
 /// The name the linker writes its output under, inside the in-memory file system.
 pub const OUTPUT_NAME: &str = "module.wasm";

@@ -1,6 +1,6 @@
 //! Reads frames out of a macro program's standard output, in which the macro's own prints may be mixed.
 
-use wasm_rustc_contracts::MACRO_FRAME_MARKER;
+use sabi_contracts::MACRO_FRAME_MARKER;
 use std::io::{self, Read};
 
 const MARKER_BYTES: usize = MACRO_FRAME_MARKER.len();
@@ -77,7 +77,7 @@ impl<R: Read> Frames<R> {
 #[cfg(test)]
 mod tests {
     use super::Frames;
-    use wasm_rustc_contracts::macro_frame;
+    use sabi_contracts::macro_frame;
     use std::io::Read;
 
     /// Hands out its bytes a few at a time, as a pipe may.

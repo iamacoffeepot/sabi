@@ -1,11 +1,11 @@
 //! Reads a proc macro `Module` artifact from the active store or run contract.
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn module(program: Digest) -> Result<Vec<u8>, String> {
-    use wasm_rustc_contracts::{Module, Ref};
-    use wasm_rustc_store::Store;
+    use sabi_contracts::{Module, Ref};
+    use sabi_store::Store;
 
     let module: Module = Store::from_environment()
         .get_kind(Ref::new(program))
@@ -15,9 +15,9 @@ pub fn module(program: Digest) -> Result<Vec<u8>, String> {
 
 #[cfg(target_arch = "wasm32")]
 pub fn module(program: Digest) -> Result<Vec<u8>, String> {
-    use wasm_rustc_contracts::{Module, Ref};
+    use sabi_contracts::{Module, Ref};
 
-    let module: Module = wasm_rustc_program::Run::contract()
+    let module: Module = sabi_program::Run::contract()
         .read(Ref::new(program))
         .map_err(|error| error.to_string())?;
     Ok(module.0)

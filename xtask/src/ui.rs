@@ -1,7 +1,7 @@
 //! rustc's own `tests/ui` against the programs (`cargo xtask verify ui`, `cargo xtask record ui`).
 //!
 //! The tests are the pinned `rust` upstream's `tests/ui` (`upstreams.toml`, fetched by `cargo xtask fetch rust`),
-//! and native rustc must be the same release. `crates/wasm-rustc-ui` plans each case, runs both sides and compares;
+//! and native rustc must be the same release. `crates/sabi-ui` plans each case, runs both sides and compares;
 //! this module prepares the programs, runs a slice into `build/verify/ui/<version>/<run>/`, and then either joins
 //! the run with the committed record in `corpus/ui/results/<version>/` (verify, read-only) or writes the record
 //! (record).
@@ -172,9 +172,9 @@ pub fn verify(run: &UiRun) -> Result<(), String> {
         .arg(&ran.list)
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("wasm-rustc-ui join: {error}"))?;
+        .map_err(|error| format!("sabi-ui join: {error}"))?;
     if !output.status.success() {
-        return Err(format!("wasm-rustc-ui join exited with {}", output.status));
+        return Err(format!("sabi-ui join exited with {}", output.status));
     }
     fs::write(&joined, &output.stdout).map_err(|error| format!("{}: {error}", joined.display()))?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -185,7 +185,7 @@ pub fn verify(run: &UiRun) -> Result<(), String> {
         .rev()
         .find_map(|line| line.strip_prefix("joined regressions="))
         .and_then(|count| count.trim().parse::<usize>().ok())
-        .ok_or_else(|| "wasm-rustc-ui join printed no `joined regressions=` line".to_owned())?;
+        .ok_or_else(|| "sabi-ui join printed no `joined regressions=` line".to_owned())?;
     if regressions > 0 {
         return Err(format!(
             "{regressions} cases regressed against {} (the join is in {})",
@@ -213,7 +213,7 @@ pub fn record(run: &UiRun) -> Result<(), String> {
             .arg(&out)
             .arg("--results")
             .arg(ran.work.join(format!("{}.results", ran.name))),
-        "wasm-rustc-ui keep",
+        "sabi-ui keep",
     )?;
     let table = format!("{}.table.md", ran.name);
     fs::copy(ran.work.join(&table), out.join(&table)).map_err(|error| format!("copying {table}: {error}"))?;
@@ -232,7 +232,7 @@ fn rows_verdict(ran: &Ran) -> Result<(), String> {
 }
 
 fn ui_tool(root: &Path) -> PathBuf {
-    root.join("target/release/wasm-rustc-ui")
+    root.join("target/release/sabi-ui")
 }
 
 /// The pinned `rust` upstream's directory name, and its release, which native rustc must be.
@@ -263,8 +263,8 @@ fn prepare(root: &Path, slice: Slice, given: &Programs) -> Result<Prepared, Stri
     build_host_tools(root)?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     run_checked(
-        Command::new(cargo).current_dir(root).args(["build", "--release", "-p", "wasm-rustc-ui"]),
-        "cargo build wasm-rustc-ui",
+        Command::new(cargo).current_dir(root).args(["build", "--release", "-p", "sabi-ui"]),
+        "cargo build sabi-ui",
     )?;
 
     let (directory, version) = pinned_rust(root)?;
@@ -284,7 +284,7 @@ fn prepare(root: &Path, slice: Slice, given: &Programs) -> Result<Prepared, Stri
         Programs::Built => prepare_programs_file(root, &store, &root.join("build/verify"), slice.target())?,
         Programs::Given(path) => path.clone(),
     };
-    let runner = root.join("target/release/wasm-rustc-run");
+    let runner = root.join("target/release/sabi-run");
     // Each program is loaded alone before any case runs: the runner compiles a module on its first use, which
     // every case at once would otherwise start.
     for line in fs::read_to_string(&programs).map_err(|error| format!("{}: {error}", programs.display()))?.lines() {
@@ -295,14 +295,14 @@ fn prepare(root: &Path, slice: Slice, given: &Programs) -> Result<Prepared, Stri
             continue;
         }
         run_checked(
-            Command::new(&runner).env("WASM_RUSTC_STORE", &store).args(["load", "--program", digest]),
-            &format!("wasm-rustc-run load {name}"),
+            Command::new(&runner).env("SABI_STORE", &store).args(["load", "--program", digest]),
+            &format!("sabi-run load {name}"),
         )?;
     }
     Ok(Prepared { tests, version, store, programs, runner, ui: ui_tool(root) })
 }
 
-/// Writes the run's test files to `list`: the given list, or `wasm-rustc-ui select`'s choice.
+/// Writes the run's test files to `list`: the given list, or `sabi-ui select`'s choice.
 fn write_list(prepared: &Prepared, run: &UiRun, list: &Path) -> Result<(), String> {
     let count = match &run.selection {
         Selection::List(path) => {
@@ -317,14 +317,14 @@ fn write_list(prepared: &Prepared, run: &UiRun, list: &Path) -> Result<(), Strin
         .arg(&prepared.tests)
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("wasm-rustc-ui select: {error}"))?;
+        .map_err(|error| format!("sabi-ui select: {error}"))?;
     if !output.status.success() {
-        return Err(format!("wasm-rustc-ui select exited with {}", output.status));
+        return Err(format!("sabi-ui select exited with {}", output.status));
     }
     fs::write(list, &output.stdout).map_err(|error| format!("{}: {error}", list.display()))
 }
 
-/// The `wasm-rustc-ui run` command of a slice: native rustc's sysroot and library source, the programs and tools,
+/// The `sabi-ui run` command of a slice: native rustc's sysroot and library source, the programs and tools,
 /// the host paths its result lines name by placeholders, the macro tool when the unwinding sysroot is built, and for
 /// the run slice what every link of the target takes.
 fn run_command(root: &Path, prepared: &Prepared, run: &UiRun, work: &Path, list: &Path) -> Result<Command, String> {
@@ -353,7 +353,7 @@ fn run_command(root: &Path, prepared: &Prepared, run: &UiRun, work: &Path, list:
         .arg(&source_on_host)
         .args(["--library-source-recorded", &format!("/rustc/{commit}")])
         .arg("--pipe")
-        .arg(root.join("target/release/wasm-rustc-pipe"))
+        .arg(root.join("target/release/sabi-pipe"))
         .arg("--runner")
         .arg(&prepared.runner)
         .arg("--store")
@@ -390,7 +390,7 @@ struct Took {
 }
 
 /// Writes `<name>.table.md`: a header saying what ran, against which programs and on how busy a host, then
-/// `wasm-rustc-ui table`'s counts by cause.
+/// `sabi-ui table`'s counts by cause.
 fn write_table(
     root: &Path,
     prepared: &Prepared,
@@ -409,9 +409,9 @@ fn write_table(
         .arg(root.join("corpus/ui/causes.tsv"))
         .stderr(Stdio::inherit())
         .output()
-        .map_err(|error| format!("wasm-rustc-ui table: {error}"))?;
+        .map_err(|error| format!("sabi-ui table: {error}"))?;
     if !table.status.success() {
-        return Err(format!("wasm-rustc-ui table exited with {}", table.status));
+        return Err(format!("sabi-ui table exited with {}", table.status));
     }
     let list = work.join(format!("{name}.list"));
     let listed = fs::read_to_string(&list).map_err(|error| format!("{}: {error}", list.display()))?.lines().count();
@@ -459,7 +459,7 @@ fn run_slice(root: &Path, run: &UiRun) -> Result<Ran, String> {
     let _ = writeln!(io::stdout(), "==> tests/ui slice={name} into {}", work.display());
     let load_before = load_average();
     let started = Instant::now();
-    run_checked(command.stdout(results_file), "wasm-rustc-ui run")?;
+    run_checked(command.stdout(results_file), "sabi-ui run")?;
     let took = Took { seconds: started.elapsed().as_secs(), load_before, load_after: load_average() };
 
     let rows = Command::new(&prepared.ui)
@@ -469,7 +469,7 @@ fn run_slice(root: &Path, run: &UiRun) -> Result<Ran, String> {
         .arg("--results")
         .arg(&results)
         .output()
-        .map_err(|error| format!("wasm-rustc-ui rows: {error}"))?;
+        .map_err(|error| format!("sabi-ui rows: {error}"))?;
     let rows_path = work.join(format!("{name}.rows"));
     fs::write(&rows_path, &rows.stdout).map_err(|error| format!("{}: {error}", rows_path.display()))?;
     let rows_text = String::from_utf8_lossy(&rows.stdout);
@@ -480,7 +480,7 @@ fn run_slice(root: &Path, run: &UiRun) -> Result<Ran, String> {
     let kept = work.join("kept");
     run_checked(
         Command::new(&prepared.ui).args(["keep", "--slice", &name, "--out"]).arg(&kept).arg("--results").arg(&results),
-        "wasm-rustc-ui keep",
+        "sabi-ui keep",
     )?;
     let rows_whole = rows.status.success();
     Ok(Ran { work, name, list, kept, version: prepared.version, rows_whole })

@@ -8,7 +8,7 @@
 use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use wasm_rustc_macro_abi::mirror::{BridgeConfig, Buffer, RunClient};
+use sabi_macro_abi::mirror::{BridgeConfig, Buffer, RunClient};
 
 use crate::conversation;
 use crate::host::MacroProgram;
@@ -44,7 +44,7 @@ impl fmt::Display for SlotsFull {
 impl std::error::Error for SlotsFull {}
 
 /// The client functions for one loaded macro crate, in the order of its declaration table. Seen as `Client`s
-/// (`wasm_rustc_macro_abi::mirror::clients_as`), this is what the loader's `dlsym_proc_macros` returns in place of the
+/// (`sabi_macro_abi::mirror::clients_as`), this is what the loader's `dlsym_proc_macros` returns in place of the
 /// table it would read from a dynamic library.
 pub fn clients_for(program: Arc<dyn MacroProgram>, macro_count: u32) -> Result<&'static [RunClient], SlotsFull> {
     let mut registered = REGISTERED.write().unwrap_or_else(PoisonError::into_inner);

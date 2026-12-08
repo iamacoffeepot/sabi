@@ -10,7 +10,7 @@ use std::fmt;
 /// Why framed bytes are not a `UnitIr` artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
-    /// The first eight bytes are not the `wasm_rustc.unit_ir.v1` tag.
+    /// The first eight bytes are not the `sabi.unit_ir.v1` tag.
     WrongKind,
     Plain(PlainError),
 }
@@ -18,8 +18,8 @@ pub enum DecodeError {
 impl fmt::Display for DecodeError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DecodeError::WrongKind => write!(out, "the input does not begin with the wasm_rustc.unit_ir.v1 tag"),
-            DecodeError::Plain(error) => write!(out, "wasm_rustc.unit_ir.v1 payload: {error}"),
+            DecodeError::WrongKind => write!(out, "the input does not begin with the sabi.unit_ir.v1 tag"),
+            DecodeError::Plain(error) => write!(out, "sabi.unit_ir.v1 payload: {error}"),
         }
     }
 }
