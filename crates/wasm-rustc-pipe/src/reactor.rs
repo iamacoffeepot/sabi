@@ -8,9 +8,8 @@ use crate::summary;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::mem;
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -20,7 +19,7 @@ use wasm_rustc_contracts::{
     Module, Object, OutputFile, Ref, UnitIr,
 };
 use wasm_rustc_digest::Digest;
-use wasm_rustc_run::{FaultReason, Mode, Outcome, Request};
+use wasm_rustc_run::{Among, Cores, FaultReason, Mode, Outcome, Priority, Request};
 use wasm_rustc_store::Store;
 
 use crate::native;
@@ -28,48 +27,35 @@ use crate::natives::{self, Available};
 use crate::request::{self, CrateEnd};
 use crate::rules::{Programs, Role, Rule, Runs, rule_for};
 
-/// A bounded permit pool shared across crates when a build graph runs in parallel.
-///
-/// Every permit is held only around a single leaf program run (analyse, one emit unit, or link),
-/// never across a wait on another thread, so total concurrent runs stay bounded without deadlock.
-pub struct Permits {
-    limit: usize,
-    available: Mutex<usize>,
-    ready: Condvar,
+/// The build a crate is part of: what the runs of its programs share with those of the build's other crates.
+#[derive(Clone)]
+pub struct Build {
+    /// The build's cores. Every program run holds one while it runs, and a paused analysis runs its tasks on that
+    /// one and on the idle ones.
+    pub cores: Arc<Cores>,
+    /// How many crates of the build are under analysis at once: an analysis holds one of these too. A program
+    /// under analysis holds a whole compiler in its memory, and its tasks a part of one each.
+    pub analyses: Arc<Cores>,
+    /// How much the build waits on this crate: the greater, the sooner its runs are served.
+    pub wanted: usize,
 }
 
-pub struct PermitGuard<'a> {
-    pool: &'a Permits,
-}
-
-impl Permits {
-    /// Creates a pool allowing at most `limit` concurrent program runs (clamped to at least 1).
-    pub fn new(limit: usize) -> Self {
-        let limit = limit.max(1);
-        Self { limit, available: Mutex::new(limit), ready: Condvar::new() }
+impl Build {
+    /// A crate built alone: the cores are its own, and it has the one analysis.
+    pub fn alone() -> Self {
+        Self { cores: Cores::alone(), analyses: Cores::new(1), wanted: 0 }
     }
 
-    pub fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub fn acquire(&self) -> PermitGuard<'_> {
-        let mut available = self.available.lock().unwrap_or_else(PoisonError::into_inner);
-        while *available == 0 {
-            available = self.ready.wait(available).unwrap_or_else(PoisonError::into_inner);
-        }
-        *available -= 1;
-        drop(available);
-        PermitGuard { pool: self }
-    }
-}
-
-impl Drop for PermitGuard<'_> {
-    fn drop(&mut self) {
-        let mut available = self.pool.available.lock().unwrap_or_else(PoisonError::into_inner);
-        *available += 1;
-        drop(available);
-        self.pool.ready.notify_one();
+    /// A run of `role` for this crate among the build's runs. A link is served first: it is short and ends a
+    /// crate. Then an analysis, which the crates that use this one wait for. Then an emit, which only a link waits
+    /// for. Among runs of one kind, the crate the build waits on more is served first.
+    fn among(&self, role: Role) -> Among {
+        let rank = match role {
+            Role::Link => 2,
+            Role::Analyse => 1,
+            Role::Emit => 0,
+        };
+        Among { cores: Arc::clone(&self.cores), priority: Priority::new(rank, self.wanted) }
     }
 }
 
@@ -281,7 +267,7 @@ pub struct Reactor<'a> {
     ends: Ends,
     /// The native libraries this build may name (`natives.rs`).
     natives: Available,
-    permits: Option<Arc<Permits>>,
+    build: Build,
     /// The crates this one is built together with: none for a crate built alone, which is packed and linked
     /// with the libraries of its input as they are.
     together: Option<&'a dyn Together>,
@@ -338,7 +324,7 @@ impl<'a> Reactor<'a> {
             input,
             ends,
             natives,
-            permits: None,
+            build: Build::alone(),
             together: None,
             waiting: VecDeque::new(),
             stage: Stage::Analysing,
@@ -353,9 +339,9 @@ impl<'a> Reactor<'a> {
         }
     }
 
-    /// Bounds concurrent program runs of this reactor with a shared permit pool.
-    pub fn with_permits(mut self, permits: Arc<Permits>) -> Self {
-        self.permits = Some(permits);
+    /// Builds this crate as part of `build`: its program runs take the build's cores.
+    pub fn in_build(mut self, build: Build) -> Self {
+        self.build = build;
         self
     }
 
@@ -445,10 +431,9 @@ impl<'a> Reactor<'a> {
 
         let store = self.store;
         let mode = self.mode;
-        let permits = self.permits.as_deref();
-        let max_workers = permits
-            .map_or_else(|| thread::available_parallelism().map_or(1, NonZeroUsize::get), Permits::limit)
-            .min(units.len());
+        // A thread to a unit, and no more than there are cores: each waits for its core inside the run.
+        let among = &self.build.among(Role::Emit);
+        let max_workers = among.cores.limit().min(units.len());
         let next_index = AtomicUsize::new(0);
         let slots: Vec<EmitSlot> = (0..units.len()).map(|_| Mutex::new(None)).collect();
 
@@ -463,8 +448,7 @@ impl<'a> Reactor<'a> {
                             break;
                         }
                         let input = units[index];
-                        let _permit = permits.map(Permits::acquire);
-                        let outcome = run_module_with(store, program, rule, mode, input);
+                        let outcome = run_module_with(store, program, rule, mode, input, among);
                         if let Ok(mut guard) = slots[index].lock() {
                             *guard = Some(outcome);
                         }
@@ -489,21 +473,22 @@ impl<'a> Reactor<'a> {
     }
 
     fn run(&mut self, rule: &Rule, input: Digest) -> Result<Digest, PipeError> {
-        let _permit = self.permits.as_deref().map(Permits::acquire);
+        let among = self.build.among(rule.role);
+        let _one_of_the_analyses = match rule.role {
+            Role::Analyse => Some(self.build.analyses.take(among.priority)),
+            Role::Emit | Role::Link => None,
+        };
         let (result, how, wall_millis, memory_bytes) = match self.programs.runs(rule.role) {
-            Runs::Module(program) => self.run_module(program, rule, input)?,
+            Runs::Module(program) => run_module_with(self.store, program, rule, self.mode, input, &among)?,
             Runs::Native(command) => {
+                // A command outside the runner takes its core here, as the runner takes one for a module.
+                let _core = among.cores.take(among.priority);
                 let (result, wall_millis) = run_native(self.store, command, self.mode, rule, input)?;
                 (result, How::NativeOutsideRunner, wall_millis, 0)
             }
         };
         self.runs.push(RunRecord { role: rule.role, input, result, how, wall_millis, memory_bytes });
         Ok(result)
-    }
-
-    /// The result, how it was had, its wall time and the memory the module grew to.
-    fn run_module(&self, program: Digest, rule: &Rule, input: Digest) -> Result<(Digest, How, u64, u64), PipeError> {
-        run_module_with(self.store, program, rule, self.mode, input)
     }
 
     fn diagnostics(&self, reference: Ref<Diagnostics>) -> Result<Vec<String>, PipeError> {
@@ -716,15 +701,18 @@ impl<'a> Reactor<'a> {
     }
 }
 
+/// Runs the module `program` on `input` as one of a build's runs: the result, how it was had, its wall time and
+/// the memory the module grew to.
 fn run_module_with(
     store: &Store,
     program: Digest,
     rule: &Rule,
     mode: Mode,
     input: Digest,
+    among: &Among,
 ) -> Result<(Digest, How, u64, u64), PipeError> {
     let request = Request { program, input, result_kind: rule.gives, fuel: None, memory_limit_bytes: None };
-    match wasm_rustc_run::run(store, &request, mode) {
+    match wasm_rustc_run::run_among(store, &request, mode, among) {
         Outcome::Transition { result, wall_millis, memory_bytes } => {
             Ok((result, How::Transition, wall_millis, memory_bytes))
         }
