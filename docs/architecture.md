@@ -128,5 +128,12 @@ The check is the one every run in parts has: the result must be the artifact the
 
 A task still starts an instance of its own, which is why a small crate gets no tasks. What the run does alone bounds what a large crate gains: reading, expanding and resolving the crate, checking its items, splitting its code into units and encoding its metadata.
 
+### Crates Compiled Before Their Libraries Are Emitted
+`wasm-rustc-pipe graph` builds a graph of crates, several at once. A crate is compiled as soon as every library it uses has compiled, while their units are still being emitted: a library's metadata is whole when its analysis ends, and nothing compiled against a library reads its objects. Analyse shows the compiler an empty file under the library's name and answers its read of the metadata from the store; emit lowers one unit. Only a link reads objects, so only a link waits for the libraries of its crate to be emitted.
+
+A crate is always compiled against its libraries with no objects listed (`LibraryCode::Objects` with none), whether or not they have them by then. So its analyse input, and the key its result is remembered under, do not depend on how far its libraries had got, nor on their objects at all: a change to a library that leaves its metadata as it was leaves every crate that uses it compiled as it was. The link's input lists the objects, as it did.
+
+Native rustc cannot start a program's crate this early, since it lowers and links in the process that analyses. Here a program's crate waits only at its link. A proc macro's program is built before the graph is, so nothing in the graph waits for one.
+
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

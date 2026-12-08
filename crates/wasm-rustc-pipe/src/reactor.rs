@@ -123,6 +123,29 @@ pub enum PipeError {
     Native { input: Digest, detail: String },
     /// The store could not be read or written.
     Store(String),
+    /// The crate was waiting for another crate of its build, and the build failed there first.
+    Abandoned,
+}
+
+/// What a crate built together with others tells them, and what it asks of them.
+///
+/// A library's metadata is whole when its analysis ends, and nothing compiled against a library reads its
+/// objects (analyse shows the compiler an empty file under the library's name, and emit lowers one unit). So the
+/// crates that use a library are compiled as soon as it has compiled, while its units are still being emitted,
+/// and only a link waits for the objects.
+pub trait Together: Sync {
+    /// This crate compiled and is a library: `library` is what the others are compiled against from now on. It
+    /// lists no objects, since none is made yet, and it lists none whenever another crate is compiled against
+    /// it, so that what a crate is compiled against does not depend on how far its libraries had got.
+    fn compiled(&self, library: Library);
+
+    /// `set`, the libraries this crate was compiled against, each with the objects it came to have. Waits until
+    /// every one of them has been emitted.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::Abandoned`] when the build failed in another crate first.
+    fn with_objects(&self, set: LibrarySet) -> Result<LibrarySet, PipeError>;
 }
 
 /// One thing emit could not lower, as `EmitResult` reports it.
@@ -259,6 +282,9 @@ pub struct Reactor<'a> {
     /// The native libraries this build may name (`natives.rs`).
     natives: Available,
     permits: Option<Arc<Permits>>,
+    /// The crates this one is built together with: none for a crate built alone, which is packed and linked
+    /// with the libraries of its input as they are.
+    together: Option<&'a dyn Together>,
     waiting: VecDeque<ErasedRef>,
     stage: Stage,
     runs: Vec<RunRecord>,
@@ -313,6 +339,7 @@ impl<'a> Reactor<'a> {
             ends,
             natives,
             permits: None,
+            together: None,
             waiting: VecDeque::new(),
             stage: Stage::Analysing,
             runs: Vec::new(),
@@ -329,6 +356,13 @@ impl<'a> Reactor<'a> {
     /// Bounds concurrent program runs of this reactor with a shared permit pool.
     pub fn with_permits(mut self, permits: Arc<Permits>) -> Self {
         self.permits = Some(permits);
+        self
+    }
+
+    /// Builds this crate together with `others`: they are told when it has compiled, and its link takes the
+    /// objects of its libraries from them.
+    pub fn together_with(mut self, others: &'a dyn Together) -> Self {
+        self.together = Some(others);
         self
     }
 
@@ -509,7 +543,13 @@ impl<'a> Reactor<'a> {
                         return Ok(());
                     }
                     CrateEnd::Module(output) => End::Link(output),
-                    CrateEnd::Library => End::Library(packing),
+                    CrateEnd::Library => {
+                        if let Some(others) = self.together {
+                            let no_objects_yet = LibraryCode::Objects { objects: Vec::new() };
+                            others.compiled(self.library(&packing, metadata, no_objects_yet));
+                        }
+                        End::Library(packing)
+                    }
                     CrateEnd::Objects => End::Objects,
                 };
                 for unit in &units {
@@ -607,8 +647,13 @@ impl<'a> Reactor<'a> {
         };
 
         // A link reads only each library's name and objects, so its input cites that much of the set and no more:
-        // the crates analyse says rustc links, in rustc's order.
+        // the crates analyse says rustc links, in rustc's order. A crate built together with its libraries was
+        // compiled against them before they had objects, and waits for those here.
         let library_set = self.store.get_kind(self.input.libraries).map_err(store_error)?;
+        let library_set = match self.together {
+            Some(others) => others.with_objects(library_set)?,
+            None => library_set,
+        };
         let linked = LinkLibraries::of(&library_set, &compiled.linked_libraries)
             .map_err(|unlinkable| store_error(format!("analyse links {unlinkable}")))?;
         let libraries = self.store.put_kind(&linked).map_err(store_error)?;
@@ -638,17 +683,22 @@ impl<'a> Reactor<'a> {
         metadata: Ref<CrateMetadata>,
         code: LibraryCode,
     ) -> Result<Ref<LibrarySet>, PipeError> {
-        let library = Library {
+        let library = self.library(packing, metadata, code);
+        let mut set = self.store.get_kind(packing.libraries).map_err(store_error)?;
+        set.libraries.push(library);
+        set.libraries.sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
+        self.store.put_kind(&set).map_err(store_error)
+    }
+
+    /// This crate as a library of `packing`'s name, with `code`.
+    fn library(&self, packing: &Packing, metadata: Ref<CrateMetadata>, code: LibraryCode) -> Library {
+        Library {
             crate_name: packing.crate_name.clone(),
             extern_name: None,
             metadata,
             code,
             source: Some(self.input.source),
-        };
-        let mut set = self.store.get_kind(packing.libraries).map_err(store_error)?;
-        set.libraries.push(library);
-        set.libraries.sort_by_key(|library| (library.crate_name.clone().into_bytes(), library.metadata.digest()));
-        self.store.put_kind(&set).map_err(store_error)
+        }
     }
 
     /// Join: a link result ends the crate.

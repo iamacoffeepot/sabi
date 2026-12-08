@@ -629,6 +629,11 @@ fn main() -> ExitCode {
             eprintln!("wasm-rustc-pipe: {detail}");
             ExitCode::from(3)
         }
+        Ok(Err(PipeError::Abandoned)) => {
+            println!("FAULT program=pipeline reason=Abandoned");
+            eprintln!("wasm-rustc-pipe: a crate compiled alone waited for another");
+            ExitCode::from(3)
+        }
         Err(error) => {
             eprintln!("wasm-rustc-pipe: {error}");
             ExitCode::from(2)
