@@ -1,0 +1,6 @@
+outcome=returned
+ret=00000019c9f11c5d
+out=cf09f1c919000000d20000000000000040150000
+standard-output=
+standard-error=
+diagnostics=0

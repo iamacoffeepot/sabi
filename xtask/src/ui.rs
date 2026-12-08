@@ -58,6 +58,8 @@ pub enum Selection {
     Count(usize),
     /// Every file of the slice: the run whose record is committed.
     All,
+    /// One 1-indexed round-robin shard (`1 <= index <= total`) of `--all`.
+    Shard { index: usize, total: usize },
     /// The files named in a file, one path relative to `tests/ui` per line.
     List(PathBuf),
 }
@@ -87,7 +89,7 @@ const USUAL_JOBS: usize = 8;
 const USUAL_COUNT: usize = 500;
 
 impl UiRun {
-    /// Parses `[front-end|run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]`. `record`
+    /// Parses `[front-end|run-pass] [--count N | --all | --shard K/N | --list FILE] [--jobs N] [--programs FILE]`. `record`
     /// defaults to `--all`.
     pub fn parse(args: &[String], record: bool) -> Result<Self, String> {
         let usual_selection = if record {
@@ -108,13 +110,17 @@ impl UiRun {
                     let count = value("--count")?.parse().map_err(|_| "`--count` takes a number".to_owned())?;
                     run.selection = Selection::Count(count);
                 }
+                "--shard" => {
+                    let (index, total) = parse_shard(&value("--shard")?)?;
+                    run.selection = Selection::Shard { index, total };
+                }
                 "--list" => run.selection = Selection::List(PathBuf::from(value("--list")?)),
                 "--jobs" => run.jobs = value("--jobs")?.parse().map_err(|_| "`--jobs` takes a number".to_owned())?,
                 "--programs" => run.programs = Programs::Given(PathBuf::from(value("--programs")?)),
                 other => {
                     return Err(format!(
-                        "unknown `ui` argument `{other}` (expected front-end, run-pass, --count N, --all, --list FILE, \
-                         --jobs N, --programs FILE)"
+                        "unknown `ui` argument `{other}` (expected front-end, run-pass, --count N, --all, --shard K/N, \
+                         --list FILE, --jobs N, --programs FILE)"
                     ));
                 }
             }
@@ -128,6 +134,7 @@ impl UiRun {
         match &self.selection {
             Selection::All => format!("{slice}-all"),
             Selection::Count(count) => format!("{slice}-{count}"),
+            Selection::Shard { index, total } => format!("{slice}-shard-{index}-of-{total}"),
             Selection::List(_) => format!("{slice}-list"),
         }
     }
@@ -310,7 +317,7 @@ fn write_list(prepared: &Prepared, run: &UiRun, list: &Path) -> Result<(), Strin
             return Ok(());
         }
         Selection::Count(count) => *count,
-        Selection::All => usize::MAX,
+        Selection::All | Selection::Shard { .. } => usize::MAX,
     };
     let output = Command::new(&prepared.ui)
         .args(["select", "--slice", run.slice.word(), "--count", &count.to_string(), "--tests"])
@@ -321,7 +328,38 @@ fn write_list(prepared: &Prepared, run: &UiRun, list: &Path) -> Result<(), Strin
     if !output.status.success() {
         return Err(format!("sabi-ui select exited with {}", output.status));
     }
+    if let Selection::Shard { index, total } = run.selection {
+        let all_text =
+            String::from_utf8(output.stdout).map_err(|error| format!("sabi-ui select output not UTF-8: {error}"))?;
+        let sharded = select_shard_lines(&all_text, index, total);
+        return fs::write(list, sharded).map_err(|error| format!("{}: {error}", list.display()));
+    }
     fs::write(list, &output.stdout).map_err(|error| format!("{}: {error}", list.display()))
+}
+
+fn parse_shard(raw: &str) -> Result<(usize, usize), String> {
+    let Some((index_text, total_text)) = raw.split_once('/') else {
+        return Err(format!("`--shard` expects `K/N` (1-indexed), got `{raw}`"));
+    };
+    let index: usize = index_text.parse().map_err(|_| format!("invalid shard index in `{raw}`"))?;
+    let total: usize = total_text.parse().map_err(|_| format!("invalid shard total in `{raw}`"))?;
+    if total == 0 || index == 0 || index > total {
+        return Err(format!("`--shard` requires `1 <= K <= N`, got `{raw}`"));
+    }
+    Ok((index, total))
+}
+
+fn select_shard_lines(all_text: &str, index: usize, total: usize) -> String {
+    let mut lines: Vec<&str> = all_text.lines().filter(|line| !line.is_empty()).collect();
+    lines.sort_unstable();
+    let mut out = String::new();
+    for (position, line) in lines.into_iter().enumerate() {
+        if position % total == index - 1 {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// The `sabi-ui run` command of a slice: native rustc's sysroot and library source, the programs and tools,
@@ -423,6 +461,7 @@ fn write_table(
     let chosen = match run.selection {
         Selection::All => "every file of the slice",
         Selection::Count(_) => "chosen evenly across its top-level directories",
+        Selection::Shard { .. } => "a round-robin shard of every file of the slice",
         Selection::List(_) => "a given list",
     };
     let threads = thread::available_parallelism().map_or(0, NonZero::get);
@@ -490,4 +529,38 @@ fn run_slice(root: &Path, run: &UiRun) -> Result<Ran, String> {
 fn load_average() -> String {
     fs::read_to_string("/proc/loadavg")
         .map_or_else(|_| "unknown".to_owned(), |text| text.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Selection, Slice, UiRun, parse_shard, select_shard_lines};
+
+    #[test]
+    fn parses_and_validates_shard_spec() {
+        assert_eq!(parse_shard("1/6"), Ok((1, 6)));
+        assert_eq!(parse_shard("6/6"), Ok((6, 6)));
+        assert!(parse_shard("0/6").is_err());
+        assert!(parse_shard("7/6").is_err());
+        assert!(parse_shard("1/0").is_err());
+        assert!(parse_shard("bad").is_err());
+
+        let args = ["run-pass", "--shard", "2/8", "--jobs", "4"].map(str::to_owned);
+        let parsed = UiRun::parse(&args, false).expect("valid shard args");
+        assert_eq!(parsed.slice, Slice::RunPass);
+        assert_eq!(parsed.selection, Selection::Shard { index: 2, total: 8 });
+        assert_eq!(parsed.jobs, 4);
+        assert_eq!(parsed.name(), "run-pass-shard-2-of-8");
+    }
+
+    #[test]
+    fn round_robin_shards_partition_every_line_once() {
+        let input = "z.rs\na.rs\nm.rs\nb.rs\nc.rs\nd.rs\ne.rs\n";
+        let mut combined = Vec::new();
+        for index in 1..=3 {
+            let shard = select_shard_lines(input, index, 3);
+            combined.extend(shard.lines().map(str::to_owned));
+        }
+        combined.sort();
+        assert_eq!(combined, vec!["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "m.rs", "z.rs"]);
+    }
 }

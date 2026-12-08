@@ -1,5 +1,5 @@
 outcome=trapped
-trap=wasm `unreachable` instruction executed
+trap=wasm trap: wasm `unreachable` instruction executed
 standard-output=
 standard-error=
 diagnostics=0

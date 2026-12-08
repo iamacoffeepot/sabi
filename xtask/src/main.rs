@@ -138,7 +138,7 @@ fn write_usage() {
          cargo xtask build [sysroot | emit | link | analyse | web | web-corpus | all]\n  \
          cargo xtask verify [browser-surface | corpus | tree | speed | repro [--full] | all]\n  \
          cargo xtask verify digest-identity --old ROOT\n  \
-         cargo xtask verify ui [front-end | run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]\n  \
+         cargo xtask verify ui [front-end | run-pass] [--count N | --all | --shard K/N | --list FILE] [--jobs N] [--programs FILE]\n  \
          cargo xtask record corpus\n  \
          cargo xtask record ui [front-end | run-pass] [--jobs N]\n  \
          cargo xtask record upstream-locks\n  \

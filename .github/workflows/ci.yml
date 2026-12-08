@@ -75,10 +75,48 @@ jobs:
           tool: cargo-nextest@0.9.146
       - run: cargo xtask check test
 
+  emit-tests:
+    name: Emit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: upstream/clif-to-wasm
+          key: upstream-clif-to-wasm-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: |
+            . -> target
+            programs/emit -> programs/emit/target
+      - run: cargo xtask fetch clif-to-wasm
+      - run: cargo xtask prepare emit
+      - run: cargo test --manifest-path programs/emit/Cargo.toml --locked
+
+  link-tests:
+    name: Link tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: upstream/wild
+          key: upstream-wild-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: |
+            . -> target
+            programs/link -> programs/link/target
+      - run: cargo xtask fetch wild
+      - run: cargo xtask prepare link
+      - run: cargo test --manifest-path programs/link/Cargo.toml --locked
+
   ci-pass:
     name: CI pass
     if: always()
-    needs: [fmt, provenance, locks, deny, clippy, test]
+    needs: [fmt, provenance, locks, deny, clippy, test, emit-tests, link-tests]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
