@@ -17,8 +17,10 @@ wasm-rustc-wasi.workspace = true
 wasmtime = { version = "=48.0.11", default-features = false, features = ["cranelift", "runtime", "std", "gc", "gc-drc", "parallel-compilation", "demangle"] }
 
 [features]
-# Wasmtime's pooling allocator, for an engine that pools instances; the runner's own engine allocates on demand. It
-# adds no crate. With it the runner can tell a pooling engine, and restores a snapshot into one by reading it in.
+default = ["pooling"]
+# Wasmtime's pooling allocator, used for fresh non-snapshot runs (`emit`, `link`, whole `analyse`) so linear memory
+# stays resident across calls; snapshot and kept-pause runs still allocate on demand for zero-copy `mmap`. It adds
+# no crate.
 pooling = ["wasmtime/pooling-allocator"]
 
 [lints]
