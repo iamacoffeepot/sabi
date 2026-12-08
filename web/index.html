@@ -4,14 +4,32 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sabi — Pure Browser Parallel Rust Compiler</title>
+  <meta name="description" content="Independent pure-WebAssembly Rust compiler running 100% client-side across parallel Web Workers. Compiles real crates.io trees with zero server calls." />
+  <meta name="theme-color" content="#c8432f" />
+  <meta property="og:title" content="Sabi — Pure Browser Parallel Rust Compiler" />
+  <meta property="og:description" content="Real Rust 1.100.1 frontend + Cranelift + Wild linker compiled to pure WebAssembly, running 100% client-side in parallel Web Workers." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://iamacoffeepot.github.io/sabi/" />
+  <meta name="twitter:card" content="summary" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='%23fbf7f2' stroke='%23c8432f' stroke-width='3'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='16' font-weight='700' fill='%23c8432f' font-family='serif'%3E%E9%8C%86%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo-dot"></div>
+      <svg class="hanko-seal" viewBox="0 0 32 32" aria-hidden="true">
+        <rect class="seal-outer" x="2" y="2" width="28" height="28" rx="6" />
+        <rect class="seal-inner" x="5.2" y="5.2" width="21.6" height="21.6" rx="3.4" />
+        <text class="seal-glyph" x="16" y="21.5" text-anchor="middle">錆</text>
+      </svg>
       <span class="brand-name">sabi</span>
       <span class="pill" id="rustc-badge">Rust 1.100.1 compat • browser WASM</span>
+      <a class="repo-link" href="https://github.com/iamacoffeepot/sabi" target="_blank" rel="noopener noreferrer" title="View Sabi source code on GitHub">
+        <svg class="gh-icon" viewBox="0 0 16 16" aria-hidden="true">
+          <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
     </div>
 
     <div class="toolbar">
@@ -59,6 +77,9 @@
       </button>
       <button id="download-btn" class="btn btn-ghost" disabled title="Download compiled .wasm binary">
         ↓ .wasm
+      </button>
+      <button id="theme-toggle-btn" class="btn btn-ghost btn-theme" title="Switch between Washi (light) and Sumi (dark) themes" aria-label="Toggle color theme">
+        ☾ Sumi
       </button>
     </div>
   </header>
@@ -179,8 +200,17 @@
   <div id="boot-overlay" class="boot-overlay">
     <div class="boot-card">
       <div class="boot-header">
-        <div class="logo-dot"></div>
-        <h2><code>Sabi</code> Browser Playground</h2>
+        <svg class="hanko-seal hanko-seal-hero" viewBox="0 0 32 32" aria-hidden="true">
+          <rect class="seal-outer" x="2" y="2" width="28" height="28" rx="6" />
+          <rect class="seal-inner" x="5.2" y="5.2" width="21.6" height="21.6" rx="3.4" />
+          <text class="seal-glyph" x="16" y="21.5" text-anchor="middle">錆</text>
+        </svg>
+        <div>
+          <h2><code>Sabi</code> Browser Playground</h2>
+          <a class="boot-repo-link" href="https://github.com/iamacoffeepot/sabi" target="_blank" rel="noopener noreferrer">
+            github.com/iamacoffeepot/sabi ↗
+          </a>
+        </div>
       </div>
       <p class="boot-sub">
         Independent pure-WebAssembly Rust compiler built on upstream Rust 1.100.1 sources + Cranelift (<code>emit.wasm</code> Opt+LTO) + Wild linker, running 100% client-side across parallel Web Workers.
