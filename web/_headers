@@ -1,0 +1,5 @@
+/assets/*
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/assets/manifest.json
+  Cache-Control: public, max-age=60, must-revalidate

@@ -130,20 +130,24 @@ async function fetchCachedBytes(asset, label, onProgress) {
   const fromCache = Boolean(response);
 
   if (!response) {
-    const fetched = await fetch(url, { cache: 'no-cache' });
-    if (!fetched.ok) {
-      throw new Error(`Failed to fetch ${url}: HTTP ${fetched.status}`);
-    }
-    const total = Number(fetched.headers.get('content-length')) || asset.gzip_bytes || 0;
-    const reader = fetched.body.getReader();
+    const partUrls = Array.isArray(asset.parts) && asset.parts.length > 0 ? asset.parts : [url];
+    const total = asset.gzip_bytes || 0;
     const chunks = [];
     let received = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.length;
-      if (onProgress) onProgress(label, received, total, false);
+    for (const partUrl of partUrls) {
+      const fetched = await fetch(partUrl, { cache: 'no-cache' });
+      if (!fetched.ok) {
+        throw new Error(`Failed to fetch ${partUrl}: HTTP ${fetched.status}`);
+      }
+      const expectedTotal = total || Number(fetched.headers.get('content-length')) || 0;
+      const reader = fetched.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        if (onProgress) onProgress(label, received, expectedTotal, false);
+      }
     }
     const blob = new Blob(chunks, { type: 'application/octet-stream' });
     if (cache) {
