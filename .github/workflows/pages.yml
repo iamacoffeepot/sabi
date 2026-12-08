@@ -6,6 +6,7 @@ on:
     paths:
       - "web/**"
       - "crates/sabi-web/**"
+      - "tools/split-web-assets.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
     inputs:
@@ -46,7 +47,7 @@ jobs:
           cp target/wasm32-unknown-unknown/release/sabi_web.wasm _site/assets/codec.wasm
           cp build/web/assets/corpus-tree.json.gz _site/assets/corpus-tree.json.gz
           touch _site/.nojekyll
-          gh release download "$RELEASE_TAG" \
+                    gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
             --dir _site/assets \
             --clobber \
@@ -55,12 +56,20 @@ jobs:
             --pattern "link.wasm.gz" \
             --pattern "sysroot.bundle.gz" \
             --pattern "manifest.json"
+          python3 tools/split-web-assets.py _site
           ls -lh _site/ _site/assets/
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+
+      - name: Upload site artifact for Cloudflare Pages
+        uses: actions/upload-artifact@v4
+        with:
+          name: sabi-site
+          path: _site
+          retention-days: 1
 
   deploy:
     needs: build
@@ -72,3 +81,22 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-cloudflare:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sabi-site
+          path: _site
+      - name: Deploy to Cloudflare Pages (when credentials configured)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not configured; skipping Cloudflare Pages deploy."
+            exit 0
+          fi
+          npx --yes wrangler@latest pages deploy _site --project-name sabi --branch main --commit-dirty=true
