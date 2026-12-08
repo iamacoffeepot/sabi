@@ -19,7 +19,7 @@
 //! program paused after expansion and write what they worked out, and more tasks read that back against what
 //! they work out themselves ([`checked`]). `handed` has tasks check the bodies of a crate large enough to be worth
 //! it, once each, and hands what they wrote to the run, which takes from it what it would otherwise work out
-//! ([`handed`]).
+//! ([`handed`]); a run that also pauses with code generation started has its units lowered as `units` does.
 //!
 //! The answers of one task at one pause must be the same artifact, and the same as the one remembered under the
 //! key: a difference is the fault `Impure`. A task that faults has no answer, which is recorded
@@ -64,7 +64,7 @@ pub const AFTER_ANALYSIS: i32 = 2;
 
 /// The number the analyse program gives its pause with code generation started, where the crate is split into
 /// units and none is lowered.
-const CODE_STARTED: i32 = 3;
+pub const CODE_STARTED: i32 = 3;
 
 /// The runner's own environment variable naming the task every paused program of a run in parts is given.
 const TASK_VARIABLE: &str = "WASM_RUSTC_PAUSE_TASK";
