@@ -103,6 +103,8 @@ A compilation can have its bodies checked and optimised by tasks, and take what 
 4. **The run is handed what they wrote** (`/in/checked-0`, `/in/checked-1`, and so on) and goes on through its analysis. Where upstream would type-check a body, borrow-check it, check its unsafety, its transmutes, its calls that unwind across a foreign boundary or its liveness, or build its MIR, the run takes the answer from what it was handed. The queries are replaced through upstream's own hook (`Config::override_queries`).
 5. **The run pauses again after its analysis** (pause 2), **and a second wave optimises.** An `OptimiseGroupTask` builds the optimised MIR of its group, split as before. The run is handed that too (`/in/optimised-0`, and so on) and goes on to the crate's metadata and its code.
 
+Naming the third pause too (`WASM_RUSTC_PAUSES=4,2,3`) has tasks lower the run's units there, as `WASM_RUSTC_PAUSE_TASK=units` has them do: a third wave, in the same run. A task forked there holds what the run holds, the bodies it was handed among it, so a unit is lowered from the same optimised MIR whichever instance lowers it. A crate too small for the first two waves still has its units lowered by tasks when it has more than one.
+
 Optimising is a wave of its own because optimised MIR has the MIR of what it calls inlined. A task that optimised in the first wave would type-check, borrow-check and build the MIR of every body its own bodies call, which other tasks do too: on `regex_automata` each of sixteen tasks took over a second that way. By the second pause the run holds every body's MIR with drops elaborated, so a task optimises what its bodies call from that, and builds nothing a first-wave task built.
 
 The plain compiler is what happens to anything a task did not carry. When any task of a wave has no answer the run is handed nothing of that wave, and does the work itself. And it does the work of a group itself in any of these cases.
@@ -124,7 +126,7 @@ Three kinds of thing a compilation works out by the way, and no query of a body 
 
 The check is the one every run in parts has: the result must be the artifact the whole run gave, or the run faults with `Impure`. `WASM_RUSTC_HANDED_GROUPS=N` gives every crate N groups whatever its size, so that the crates too small to gain are checked too.
 
-A task still starts an instance of its own, which is why a small crate gets no tasks. What the run does alone bounds what a large crate gains: reading, expanding and resolving the crate, checking its items, encoding its metadata and lowering its code.
+A task still starts an instance of its own, which is why a small crate gets no tasks. What the run does alone bounds what a large crate gains: reading, expanding and resolving the crate, checking its items, splitting its code into units and encoding its metadata.
 
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.
