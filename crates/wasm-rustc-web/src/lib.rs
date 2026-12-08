@@ -12,9 +12,9 @@ use std::str;
 use std::sync::Mutex;
 
 use wasm_rustc_contracts::{
-    AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, Diagnostics, EmitOutcome, EmitResult, Kind, LibrarySet,
-    LinkInput, LinkLibraries, LinkOutcome, LinkOutput, LinkResult, Options, Ref, SourceTree, TAG_BYTES,
-    UnstableFeatures, frame, unframe,
+    AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, Diagnostics, EmitOutcome, EmitResult, Kind, Library,
+    LibraryCode, LibrarySet, LinkInput, LinkLibraries, LinkOutcome, LinkOutput, LinkResult, Options, Ref, SourceTree,
+    TAG_BYTES, UnstableFeatures, frame, unframe,
 };
 use wasm_rustc_digest::Digest;
 
@@ -190,6 +190,89 @@ fn pack_analyse_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.extend_from_slice(input_ref.digest().bytes());
     out.extend_from_slice(options_ref.digest().bytes());
+    write_artifacts(&mut out, &artifacts);
+    Ok(out)
+}
+
+/// Extends a framed `LibrarySet` (such as the sysroot) with compiled workspace library crates.
+///
+/// Libraries are sorted canonically by `(crate_name, metadata_digest)` so that passing empty
+/// `objects` for `.rmeta`-pipelined `analyse` produces the exact same library indices as passing
+/// full `objects` for `link`.
+///
+/// Input binary layout:
+/// - `base_library_set_framed: bytes` (u32 LE len + bytes)
+/// - `added_count: u32 LE`
+/// - Repeated `added_count` times:
+///   - `crate_name: str`
+///   - `extern_name: str` (empty string means `None`)
+///   - `metadata_digest: [u8; 32]`
+///   - `object_count: u32 LE` (`0` for `.rmeta`-pipelined `analyse`, `> 0` for `link`)
+///   - Repeated `object_count` times: `object_digest: [u8; 32]`
+///
+/// Output binary layout:
+/// - `library_set_digest: [u8; 32]`
+/// - `artifact_count: u32 LE` (`1`)
+/// - `digest: [u8; 32]`, `framed_len: u32 LE`, `framed_bytes`
+///
+/// # Safety
+///
+/// `ptr` must be valid for reads of `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pack_library_set(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: caller guarantees `ptr..ptr+len` is valid.
+    let input = unsafe { slice::from_raw_parts(ptr, len) };
+    match pack_library_set_inner(input) {
+        Ok(bytes) => set_result(bytes),
+        Err(message) => set_error(&message),
+    }
+}
+
+fn pack_library_set_inner(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut reader = BinReader::new(input);
+    let base_bytes = reader.read_bytes()?;
+    let mut set: LibrarySet = unframe(base_bytes).map_err(|error| format!("unframe LibrarySet: {error}"))?;
+    let added_count = reader.read_u32()? as usize;
+
+    for _ in 0..added_count {
+        let crate_name = reader.read_str()?;
+        let extern_raw = reader.read_str()?;
+        let extern_name = (!extern_raw.is_empty()).then_some(extern_raw);
+        let metadata = Ref::new(reader.read_digest()?);
+        let object_count = reader.read_u32()? as usize;
+        let mut objects = Vec::with_capacity(object_count);
+        for _ in 0..object_count {
+            objects.push(Ref::new(reader.read_digest()?));
+        }
+
+        if let Some(existing) =
+            set.libraries.iter_mut().find(|lib| lib.crate_name == crate_name && lib.metadata == metadata)
+        {
+            if existing.extern_name.is_none() {
+                existing.extern_name = extern_name;
+            }
+            if !objects.is_empty() {
+                existing.code = LibraryCode::Objects { objects };
+            }
+        } else {
+            set.libraries.push(Library {
+                crate_name,
+                extern_name,
+                metadata,
+                code: LibraryCode::Objects { objects },
+                source: None,
+            });
+        }
+    }
+
+    set.libraries.sort_by(|left, right| {
+        left.crate_name.cmp(&right.crate_name).then_with(|| left.metadata.digest().cmp(&right.metadata.digest()))
+    });
+
+    let (set_ref, set_framed) = frame_artifact(&set)?;
+    let artifacts = vec![(set_ref.digest(), set_framed)];
+    let mut out = Vec::new();
+    out.extend_from_slice(set_ref.digest().bytes());
     write_artifacts(&mut out, &artifacts);
     Ok(out)
 }
@@ -539,5 +622,68 @@ mod trailing_codegen_tests {
 
         let options = extract_options(&pack_analyse_inner(&buf).expect("pack with strip"));
         assert_eq!(options.codegen, vec!["opt-level=2".to_owned(), "strip=debuginfo".to_owned()]);
+    }
+
+    #[test]
+    fn pack_library_set_keeps_canonical_indices_between_metadata_and_link_sets() {
+        let base_framed = frame(&LibrarySet::default()).expect("frame empty LibrarySet");
+        let push_bytes = |out: &mut Vec<u8>, bytes: &[u8]| {
+            let len = u32::try_from(bytes.len()).expect("len fits u32");
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(bytes);
+        };
+        let push_str = |out: &mut Vec<u8>, text: &str| push_bytes(out, text.as_bytes());
+
+        let meta_a = [0xAAu8; 32];
+        let meta_b = [0xBBu8; 32];
+        let obj_a = [0x11u8; 32];
+        let obj_b = [0x22u8; 32];
+
+        // 1. Metadata-only pipelined set for analyse (empty objects, intentionally unsorted input).
+        let mut analyse_buf = Vec::new();
+        push_bytes(&mut analyse_buf, &base_framed);
+        analyse_buf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut analyse_buf, "sim");
+        push_str(&mut analyse_buf, "sim");
+        analyse_buf.extend_from_slice(&meta_b);
+        analyse_buf.extend_from_slice(&0u32.to_le_bytes());
+        push_str(&mut analyse_buf, "palette");
+        push_str(&mut analyse_buf, "");
+        analyse_buf.extend_from_slice(&meta_a);
+        analyse_buf.extend_from_slice(&0u32.to_le_bytes());
+
+        let packed_analyse = pack_library_set_inner(&analyse_buf).expect("pack pipelined set");
+        let len_a = u32::from_le_bytes(packed_analyse[68..72].try_into().expect("len")) as usize;
+        let set_analyse: LibrarySet = unframe(&packed_analyse[72..72 + len_a]).expect("unframe analyse set");
+
+        // 2. Full-objects set for link.
+        let mut link_buf = Vec::new();
+        push_bytes(&mut link_buf, &base_framed);
+        link_buf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut link_buf, "sim");
+        push_str(&mut link_buf, "sim");
+        link_buf.extend_from_slice(&meta_b);
+        link_buf.extend_from_slice(&1u32.to_le_bytes());
+        link_buf.extend_from_slice(&obj_b);
+        push_str(&mut link_buf, "palette");
+        push_str(&mut link_buf, "");
+        link_buf.extend_from_slice(&meta_a);
+        link_buf.extend_from_slice(&1u32.to_le_bytes());
+        link_buf.extend_from_slice(&obj_a);
+
+        let packed_link = pack_library_set_inner(&link_buf).expect("pack link set");
+        let len_l = u32::from_le_bytes(packed_link[68..72].try_into().expect("len")) as usize;
+        let set_link: LibrarySet = unframe(&packed_link[72..72 + len_l]).expect("unframe link set");
+
+        assert_eq!(set_analyse.libraries.len(), 2);
+        assert_eq!(set_link.libraries.len(), 2);
+        assert_eq!(set_analyse.libraries[0].crate_name, "palette");
+        assert_eq!(set_analyse.libraries[1].crate_name, "sim");
+        assert_eq!(set_link.libraries[0].crate_name, "palette");
+        assert_eq!(set_link.libraries[1].crate_name, "sim");
+        assert_eq!(set_analyse.libraries[0].extern_name, None);
+        assert_eq!(set_analyse.libraries[1].extern_name.as_deref(), Some("sim"));
+        assert!(matches!(set_analyse.libraries[0].code, LibraryCode::Objects { ref objects } if objects.is_empty()));
+        assert!(matches!(set_link.libraries[0].code, LibraryCode::Objects { ref objects } if objects.len() == 1));
     }
 }

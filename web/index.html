@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>wasm-rustc — Pure Browser Rust Compiler</title>
+  <title>wasm-rustc — Pure Browser Parallel Rust Compiler</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -42,6 +42,9 @@
         <span id="run-btn-label">Loading…</span>
         <kbd>⌘↵</kbd>
       </button>
+      <button id="clean-btn" class="btn btn-ghost" disabled title="Rebuild all crates from scratch (bypass content-addressed cache)">
+        ↺ Clean
+      </button>
       <button id="download-btn" class="btn btn-ghost" disabled title="Download compiled .wasm binary">
         ↓ .wasm
       </button>
@@ -49,27 +52,28 @@
   </header>
 
   <main class="workspace">
-    <!-- Left Sidebar: Files -->
+    <!-- Left Sidebar: Crates & Files -->
     <aside class="sidebar">
       <div class="pane-header">
-        <span>FILES</span>
-        <button id="new-file-btn" class="icon-btn" title="New Rust file">+ New</button>
+        <span id="sidebar-title">WORKSPACE</span>
+        <button id="new-file-btn" class="icon-btn" title="New Rust file in active crate">+ New</button>
       </div>
       <ul id="file-list" class="file-list"></ul>
 
       <div class="sidebar-footer">
         <div class="meta-title">PIPELINE</div>
         <div class="meta-row"><span>Frontend</span><code>analyse.wasm</code></div>
-        <div class="meta-row"><span>Codegen</span><code>emit.wasm</code></div>
-        <div class="meta-row"><span>Linker</span><code>link.wasm</code></div>
-        <div class="meta-row"><span>Runtime</span><code id="cache-badge">Waiting…</code></div>
+        <div class="meta-row"><span>Codegen</span><code>emit.wasm (LTO+Slab)</code></div>
+        <div class="meta-row"><span>Linker</span><code>link.wasm (libwild)</code></div>
+        <div class="meta-row"><span>Workers</span><code id="workers-badge">Starting…</code></div>
+        <div class="meta-row"><span>Cache</span><code id="cache-badge">Waiting…</code></div>
       </div>
     </aside>
 
     <!-- Center Pane: Code Editor -->
     <section class="editor-pane">
       <div class="pane-header">
-        <div class="editor-tab" id="active-file-tab">src/lib.rs</div>
+        <div class="editor-tab" id="active-file-tab">elementia/src/lib.rs</div>
         <div class="stage-pill" id="stage-pill">Ready to load</div>
       </div>
       <div class="editor-shell">
@@ -87,7 +91,7 @@
       </div>
     </section>
 
-    <!-- Right Pane: Preview Canvas + Console / WASM Inspector + Waterfall -->
+    <!-- Right Pane: Preview Canvas + Console / Timeline / WASM Inspector + Waterfall -->
     <section class="output-pane">
       <div id="canvas-section" class="canvas-section hidden">
         <div class="pane-header">
@@ -99,8 +103,9 @@
             <button id="reset-frame-btn" class="icon-btn">↺ Reset</button>
           </div>
         </div>
+        <div id="canvas-tools" class="canvas-tools hidden"></div>
         <div class="canvas-stage">
-          <canvas id="preview-canvas" width="160" height="120"></canvas>
+          <canvas id="preview-canvas" width="192" height="128"></canvas>
           <div id="scrubber-row" class="scrubber-row hidden">
             <span id="time-now" class="time-label">0:00</span>
             <input id="frame-scrubber" type="range" min="0" max="100" value="0" />
@@ -113,7 +118,10 @@
         <div class="pane-header">
           <div class="pane-tabs" role="tablist">
             <button id="tab-console" class="pane-tab active" role="tab" aria-selected="true">
-              CONSOLE &amp; DIAGNOSTICS
+              CONSOLE
+            </button>
+            <button id="tab-timeline" class="pane-tab" role="tab" aria-selected="false">
+              BUILD TIMELINE
             </button>
             <button id="tab-inspector" class="pane-tab" role="tab" aria-selected="false">
               WASM INSPECTOR
@@ -122,6 +130,9 @@
           <button id="clear-console-btn" class="icon-btn">Clear</button>
         </div>
         <div id="console-output" class="console-output"></div>
+        <div id="timeline-output" class="timeline-output hidden">
+          <div class="inspector-empty">Compile a workspace to inspect parallel Web Worker lanes, .rmeta pipelining, and cache hits.</div>
+        </div>
         <div id="inspector-output" class="inspector-output hidden">
           <div class="inspector-empty">Compile a crate to inspect its WebAssembly sections, imports, and exports.</div>
         </div>
@@ -141,7 +152,7 @@
           <strong id="wf-link">—</strong>
         </div>
         <div class="waterfall-item">
-          <span class="wf-label">Total</span>
+          <span class="wf-label">Wall</span>
           <strong id="wf-total">—</strong>
         </div>
         <div class="waterfall-item">
@@ -160,17 +171,18 @@
         <h2><code>wasm-rustc</code> Browser Playground</h2>
       </div>
       <p class="boot-sub">
-        Real <code>rustc 1.100.1</code> + Cranelift + Wild linker running 100% client-side in WebAssembly—no server required.
+        Real <code>rustc 1.100.1</code> + Cranelift (<code>emit.wasm</code> LTO+Slab) + Wild linker running 100% client-side with multi-crate <code>.rmeta</code> pipelining across parallel Web Workers.
       </p>
 
       <div id="boot-optin" class="boot-optin hidden">
         <div class="boot-breakdown">
-          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code>26.9 MB gz</code></div>
-          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code>34.9 MB gz</code></div>
+          <div class="boot-stat"><span>Compiler (analyse + emit + link)</span><code id="boot-compiler-size">~26 MB gz</code></div>
+          <div class="boot-stat"><span>Rust 1.100.1 stdlib sysroot</span><code id="boot-sysroot-size">~34 MB gz</code></div>
+          <div class="boot-stat"><span>Parallel Web Worker pool</span><code id="boot-workers-info">Auto</code></div>
           <div class="boot-stat"><span>Repeat visits</span><code>0 B (Cache API)</code></div>
         </div>
         <button id="boot-load-btn" class="btn btn-run boot-load-btn">
-          ▶ Load Compiler (~62 MB, cached locally)
+          ▶ Load Compiler (~60 MB, cached locally)
         </button>
         <div class="boot-note">
           Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+).

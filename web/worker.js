@@ -1,14 +1,19 @@
-// Web Worker hosting the full three-stage wasm-rustc compiler pipeline:
-// analyse.wasm -> emit.wasm (per CGU) -> link.wasm, 100% client-side in-browser.
+// Parallel browser build coordinator for wasm-rustc.
+// Orchestrates a Web Worker pool running analyse.wasm, emit.wasm, and link.wasm with:
+// - Multi-crate DAG scheduling & priority ordering (link > analyse > emit, critical-path first)
+// - Tier 1 .rmeta pipelining (dependents start analyse as soon as upstream analyse finishes)
+// - Parallel emit.wasm CGU fan-out across Web Workers
+// - Content-addressed memoization across incremental rebuilds
 
 import { WasiInstance, WasiExit } from './wasi.js';
 
-const CACHE_NAME = 'wasm-rustc-assets-v2';
-const LEGACY_CACHE_NAMES = ['wasm-rustc-assets-v1'];
+const CACHE_NAME = 'wasm-rustc-assets-v3';
+const LEGACY_CACHE_NAMES = ['wasm-rustc-assets-v1', 'wasm-rustc-assets-v2'];
 
 function assetCacheKey(asset) {
   return asset.digest ? `${asset.path}?d=${asset.digest}` : asset.path;
 }
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -19,9 +24,18 @@ let emitModule = null;
 let linkModule = null;
 let librarySetDigestHex = null;
 let librarySetDigestBytes = null;
-const storeMap = new Map(); // hexDigest -> Uint8Array (framed artifact bytes)
+let sysrootDigests = new Set();
 
-// Feature-detect modern WebAssembly Exception Handling (exnref / try_table).
+const storeMap = new Map(); // hexDigest -> Uint8Array (framed artifact bytes)
+const memoMap = new Map(); // `${role}:${inputDigestHex}` -> { resultDigest, resultBytes }
+
+// Worker pool state
+let poolWorkers = []; // { id, worker, busy, knownDigests: Set<string> }
+let nextJobId = 1;
+const activeJobs = new Map(); // jobId -> { resolve, reject, workerSlot }
+const readyQueue = []; // { priority, seq, role, inputDigestHex, neededDigests, resolve, reject }
+let queueSeq = 0;
+
 function supportsWasmExceptions() {
   const probe = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -35,6 +49,14 @@ function bytesToHex(bytes) {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
@@ -72,7 +94,12 @@ async function checkCacheStatus() {
   } catch {
     allCached = false;
   }
-  postMessage({ type: 'cache-status', cached: allCached });
+  postMessage({
+    type: 'cache-status',
+    cached: allCached,
+    manifest: m,
+    hardwareConcurrency: navigator.hardwareConcurrency || 4,
+  });
 }
 
 async function pruneStaleAssetCaches(currentKeys) {
@@ -193,6 +220,7 @@ function ingestPackedArtifacts(buf, offset) {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const count = dv.getUint32(offset, true);
   let cursor = offset + 4;
+  const digests = [];
   for (let i = 0; i < count; i++) {
     const digestHex = bytesToHex(buf.subarray(cursor, cursor + 32));
     cursor += 32;
@@ -201,7 +229,9 @@ function ingestPackedArtifacts(buf, offset) {
     const framed = buf.slice(cursor, cursor + len);
     cursor += len;
     storeMap.set(digestHex, framed);
+    digests.push(digestHex);
   }
+  return digests;
 }
 
 function unpackSysrootBundle(bundleBytes) {
@@ -211,10 +241,13 @@ function unpackSysrootBundle(bundleBytes) {
   }
   librarySetDigestBytes = bundleBytes.slice(4, 36);
   librarySetDigestHex = bytesToHex(librarySetDigestBytes);
-  ingestPackedArtifacts(bundleBytes, 36);
+  const digests = ingestPackedArtifacts(bundleBytes, 36);
+  sysrootDigests = new Set(digests);
 }
 
-function runProgram(wasmModule, inputBytes) {
+// Fallback single-threaded runner if nested Web Workers are unavailable.
+function runLocalProgram(role, inputBytes) {
+  const wasmModule = role === 'analyse' ? analyseModule : role === 'emit' ? emitModule : linkModule;
   const wasi = new WasiInstance({ inputBytes, storeMap });
   const instance = new WebAssembly.Instance(wasmModule, wasi.imports());
   wasi.attachMemory(instance.exports.memory);
@@ -231,11 +264,11 @@ function runProgram(wasmModule, inputBytes) {
       throw new Error(`${err.message}${stderrText ? `\n${stderrText}` : ''}`);
     }
   }
-  const wallMillis = Math.round(performance.now() - t0);
+  const wallMillis = Math.max(1, Math.round(performance.now() - t0));
   const stderrBytes = wasi.getStderr();
   if (exitCode !== 0) {
     const detail = decoder.decode(stderrBytes).trim();
-    throw new Error(`WASM program exited with status ${exitCode}${detail ? `: ${detail}` : ''}`);
+    throw new Error(`${role}.wasm exited with status ${exitCode}${detail ? `: ${detail}` : ''}`);
   }
 
   for (const [name, bytes] of wasi.getStagedEntries()) {
@@ -244,7 +277,7 @@ function runProgram(wasmModule, inputBytes) {
   const resultBytes = wasi.getResultBytes();
   if (!resultBytes) {
     const detail = decoder.decode(stderrBytes).trim();
-    throw new Error(`WASM program wrote no /out/result${detail ? `: ${detail}` : ''}`);
+    throw new Error(`${role}.wasm wrote no /out/result${detail ? `: ${detail}` : ''}`);
   }
   const resultDigest = codecHashHex(resultBytes);
   storeMap.set(resultDigest, resultBytes);
@@ -253,8 +286,180 @@ function runProgram(wasmModule, inputBytes) {
     resultDigest,
     resultBytes,
     wallMillis,
+    workerId: 0,
     stderrText: decoder.decode(stderrBytes),
   };
+}
+
+async function spawnWorkerPool(count) {
+  const sysrootEntries = [];
+  for (const digest of sysrootDigests) {
+    const bytes = storeMap.get(digest);
+    if (bytes) sysrootEntries.push([digest, bytes]);
+  }
+  const modules = { analyse: analyseModule, emit: emitModule, link: linkModule };
+  const readyPromises = [];
+  const slots = [];
+
+  for (let i = 0; i < count; i++) {
+    const worker = new Worker(new URL('./task-worker.js', import.meta.url), { type: 'module' });
+    const slot = {
+      id: i,
+      worker,
+      busy: false,
+      knownDigests: new Set(sysrootDigests),
+    };
+    slots.push(slot);
+
+    const readyPromise = new Promise((resolve, reject) => {
+      const onInitMsg = (event) => {
+        if (event.data && event.data.type === 'ready') {
+          worker.removeEventListener('message', onInitMsg);
+          worker.removeEventListener('error', onInitErr);
+          worker.addEventListener('message', (e) => handleSubWorkerMessage(slot, e.data));
+          worker.addEventListener('error', (err) => handleSubWorkerCrash(slot, err));
+          resolve();
+        }
+      };
+      const onInitErr = (err) => {
+        worker.removeEventListener('message', onInitMsg);
+        reject(new Error(err.message || 'Sub-worker init failed'));
+      };
+      worker.addEventListener('message', onInitMsg);
+      worker.addEventListener('error', onInitErr);
+    });
+    readyPromises.push(readyPromise);
+    worker.postMessage({ type: 'init', workerId: i, modules, sysrootEntries });
+  }
+
+  await Promise.all(readyPromises);
+  poolWorkers = slots;
+}
+
+function handleSubWorkerCrash(slot, err) {
+  slot.busy = false;
+  for (const [jobId, pending] of activeJobs.entries()) {
+    if (pending.workerSlot === slot) {
+      activeJobs.delete(jobId);
+      pending.reject(new Error(err.message || `Sub-worker ${slot.id} crashed`));
+    }
+  }
+  pumpReadyQueue();
+}
+
+function handleSubWorkerMessage(slot, msg) {
+  const pending = activeJobs.get(msg.jobId);
+  if (!pending) return;
+  activeJobs.delete(msg.jobId);
+  slot.busy = false;
+
+  if (msg.type === 'done') {
+    for (const [name, bytes] of msg.staged) {
+      storeMap.set(name, bytes);
+      slot.knownDigests.add(name);
+    }
+    const resultDigest = codecHashHex(msg.resultBytes);
+    storeMap.set(resultDigest, msg.resultBytes);
+    slot.knownDigests.add(resultDigest);
+    pending.resolve({
+      resultDigest,
+      resultBytes: msg.resultBytes,
+      wallMillis: msg.wallMillis,
+      workerId: slot.id,
+      stderrText: msg.stderrText,
+    });
+  } else {
+    pending.reject(new Error(msg.message || `Sub-worker ${slot.id} failed`));
+  }
+
+  pumpReadyQueue();
+}
+
+function pumpReadyQueue() {
+  if (readyQueue.length === 0 || poolWorkers.length === 0) return;
+
+  // Priority descending, then FIFO sequence ascending.
+  readyQueue.sort((a, b) => b.priority - a.priority || a.seq - b.seq);
+
+  for (const slot of poolWorkers) {
+    if (slot.busy || readyQueue.length === 0) continue;
+    const job = readyQueue.shift();
+    slot.busy = true;
+
+    const inputBytes = storeMap.get(job.inputDigestHex);
+    if (!inputBytes) {
+      slot.busy = false;
+      job.reject(new Error(`Missing artifact ${job.inputDigestHex} for ${job.role}`));
+      continue;
+    }
+
+    const extraArtifacts = [];
+    for (const digest of job.neededDigests) {
+      if (!slot.knownDigests.has(digest)) {
+        const bytes = storeMap.get(digest);
+        if (bytes) {
+          extraArtifacts.push([digest, bytes]);
+          slot.knownDigests.add(digest);
+        }
+      }
+    }
+
+    const jobId = nextJobId++;
+    activeJobs.set(jobId, {
+      resolve: job.resolve,
+      reject: job.reject,
+      workerSlot: slot,
+    });
+
+    slot.worker.postMessage({
+      type: 'run',
+      jobId,
+      role: job.role,
+      inputBytes,
+      extraArtifacts,
+    });
+  }
+}
+
+function scheduleProgram(role, inputDigestHex, neededDigests, priority, fresh) {
+  const memoKey = `${role}:${inputDigestHex}`;
+  if (!fresh && memoMap.has(memoKey)) {
+    const hit = memoMap.get(memoKey);
+    if (storeMap.has(hit.resultDigest)) {
+      return Promise.resolve({
+        resultDigest: hit.resultDigest,
+        resultBytes: hit.resultBytes,
+        wallMillis: 0,
+        workerId: -1,
+        cached: true,
+        stderrText: '',
+      });
+    }
+  }
+
+  if (poolWorkers.length === 0) {
+    return Promise.resolve().then(() => {
+      const res = runLocalProgram(role, storeMap.get(inputDigestHex));
+      memoMap.set(memoKey, { resultDigest: res.resultDigest, resultBytes: res.resultBytes });
+      return { ...res, cached: false };
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    readyQueue.push({
+      priority,
+      seq: queueSeq++,
+      role,
+      inputDigestHex,
+      neededDigests,
+      resolve: (res) => {
+        memoMap.set(memoKey, { resultDigest: res.resultDigest, resultBytes: res.resultBytes });
+        resolve({ ...res, cached: false });
+      },
+      reject,
+    });
+    pumpReadyQueue();
+  });
 }
 
 async function init() {
@@ -275,9 +480,8 @@ async function init() {
     postMessage({ type: 'progress', label, loaded, total, cached });
   };
 
-  // Always fetch the tiny codec.wasm fresh so codec ABI stays in sync with worker.js
-  // without invalidating the 62 MB cached compiler & sysroot assets.
-  const codecFetched = await fetch(`${m.assets.codec.path}?v=2`, { cache: 'no-cache' });
+  // Fetch tiny codec.wasm fresh so codec ABI stays in sync with worker.js.
+  const codecFetched = await fetch(`${m.assets.codec.path}?v=3`, { cache: 'no-cache' });
   if (!codecFetched.ok) {
     throw new Error(`Failed to fetch ${m.assets.codec.path}: HTTP ${codecFetched.status}`);
   }
@@ -317,6 +521,14 @@ async function init() {
     WebAssembly.compile(analyseRaw),
   ]);
 
+  const desiredWorkers = Math.min(Math.max(navigator.hardwareConcurrency || 4, 2), 6);
+  postMessage({ type: 'status', stage: 'pool', text: `Starting ${desiredWorkers} parallel Web Workers…` });
+  try {
+    await spawnWorkerPool(desiredWorkers);
+  } catch {
+    poolWorkers = [];
+  }
+
   const allCached = sysrootGz.fromCache && emitGz.fromCache && linkGz.fromCache && analyseGz.fromCache;
   postMessage({
     type: 'ready',
@@ -324,10 +536,11 @@ async function init() {
     rustCommit: m.rust_commit,
     sysrootArtifacts: m.sysroot_artifacts,
     fromCache: allCached,
+    workerCount: Math.max(1, poolWorkers.length),
   });
 }
 
-// Runtime prelude injected transparently when a crate defines `fn main()` without custom exports.
+// Runtime prelude injected transparently when a single-crate REPL defines `fn main()`.
 function buildPlaygroundRuntimeSource(rootFile, injectedLine) {
   return `#![allow(dead_code, unused_macros)]
 
@@ -452,7 +665,8 @@ function findPreludeInsertLine(source) {
   return i;
 }
 
-function prepareMainWrapper(files, root) {
+function prepareMainWrapper(files, root, crateType) {
+  if (crateType !== 'cdylib') return { files, injectedLine: null };
   const rootSrc = files[root];
   if (typeof rootSrc !== 'string') return { files, injectedLine: null };
   const hasMain = /(?:^|\n)\s*(?:pub\s+)?fn\s+main\s*\(/.test(rootSrc);
@@ -460,7 +674,7 @@ function prepareMainWrapper(files, root) {
   if (!hasMain || hasCustomExports) return { files, injectedLine: null };
 
   const insertIdx = findPreludeInsertLine(rootSrc);
-  const injectedLine = insertIdx + 1; // 1-based line number of the inserted directive
+  const injectedLine = insertIdx + 1;
   const lines = rootSrc.split('\n');
   lines.splice(insertIdx, 0, '#[macro_use] mod __pg_rt;');
 
@@ -477,19 +691,23 @@ function prepareMainWrapper(files, root) {
   };
 }
 
-function adjustDiagnosticLines(diagnostics, root, injectedLine) {
-  if (!injectedLine) return diagnostics;
+function adjustDiagnosticLines(diagnostics, root, injectedLine, filePrefix = '') {
   const adjustSpan = (span) => {
-    if (!span || span.file_name !== root) return span;
+    if (!span) return span;
     const next = { ...span };
-    if (next.line_start > injectedLine) next.line_start -= 1;
-    if (next.line_end > injectedLine) next.line_end -= 1;
+    if (injectedLine && next.file_name === root) {
+      if (next.line_start > injectedLine) next.line_start -= 1;
+      if (next.line_end > injectedLine) next.line_end -= 1;
+    }
+    if (filePrefix && next.file_name && !next.file_name.startsWith(filePrefix)) {
+      next.file_name = `${filePrefix}${next.file_name}`;
+    }
     return next;
   };
   return diagnostics.map((diag) => ({
     ...diag,
     spans: (diag.spans || []).map(adjustSpan),
-    children: diag.children ? adjustDiagnosticLines(diag.children, root, injectedLine) : diag.children,
+    children: diag.children ? adjustDiagnosticLines(diag.children, root, injectedLine, filePrefix) : diag.children,
   }));
 }
 
@@ -510,99 +728,399 @@ function readDiagnostics(digestHex) {
     });
 }
 
-function compileProject({ files, root, crateName, optLevel, strip }) {
-  const tStart = performance.now();
-  const { files: effectiveFiles, injectedLine } = prepareMainWrapper(files, root);
-
+function buildLibrarySetArtifact(addedLibs) {
+  if (addedLibs.length === 0) {
+    return {
+      digestHex: librarySetDigestHex,
+      digestBytes: librarySetDigestBytes,
+      createdDigests: [],
+    };
+  }
   const parts = [];
-  encodeBinStr(parts, root);
-  encodeBinStr(parts, crateName);
-  encodeBinStr(parts, 'cdylib');
-  encodeBinStr(parts, '2024');
-  encodeBinStr(parts, optLevel);
-  parts.push(librarySetDigestBytes);
-  const entries = Object.entries(effectiveFiles).sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  encodeBinU32(parts, entries.length);
-  for (const [path, text] of entries) {
-    encodeBinStr(parts, path);
-    encodeBinBytes(parts, encoder.encode(text));
+  encodeBinBytes(parts, storeMap.get(librarySetDigestHex));
+  encodeBinU32(parts, addedLibs.length);
+  for (const lib of addedLibs) {
+    encodeBinStr(parts, lib.crateName);
+    encodeBinStr(parts, lib.externName || '');
+    parts.push(hexToBytes(lib.metadataDigestHex));
+    const objs = lib.objectDigests || [];
+    encodeBinU32(parts, objs.length);
+    for (const objHex of objs) {
+      parts.push(hexToBytes(objHex));
+    }
   }
-  const extraCodegen = [];
-  if (strip && strip !== 'none') {
-    extraCodegen.push(`strip=${strip}`);
+  const packed = callCodec('pack_library_set', concatUint8(parts));
+  const digestBytes = packed.slice(0, 32);
+  const digestHex = bytesToHex(digestBytes);
+  const createdDigests = ingestPackedArtifacts(packed, 32);
+  return { digestHex, digestBytes, createdDigests };
+}
+
+function computeCriticalPriorities(crates) {
+  const byId = new Map(crates.map((c) => [c.id, c]));
+  const dependents = new Map(crates.map((c) => [c.id, []]));
+  for (const c of crates) {
+    for (const depId of c.deps || []) {
+      if (dependents.has(depId)) dependents.get(depId).push(c.id);
+    }
   }
-  encodeBinU32(parts, extraCodegen.length);
-  for (const flag of extraCodegen) {
-    encodeBinStr(parts, flag);
+  const memo = new Map();
+  const depth = (id) => {
+    if (memo.has(id)) return memo.get(id);
+    let best = 1;
+    for (const dep of dependents.get(id) || []) {
+      best = Math.max(best, 1 + depth(dep));
+    }
+    memo.set(id, best);
+    return best;
+  };
+  const out = new Map();
+  for (const c of crates) {
+    out.set(c.id, depth(c.id));
   }
+  // Also compute transitive dependency closure for each crate.
+  const transitive = new Map();
+  const collect = (id, acc) => {
+    const c = byId.get(id);
+    if (!c) return;
+    for (const depId of c.deps || []) {
+      if (!acc.has(depId)) {
+        acc.add(depId);
+        collect(depId, acc);
+      }
+    }
+  };
+  for (const c of crates) {
+    const set = new Set();
+    collect(c.id, set);
+    transitive.set(c.id, Array.from(set));
+  }
+  return { priorities: out, transitive };
+}
 
-  const packed = callCodec('pack_analyse_input', concatUint8(parts));
-  const analyseInputDigestHex = bytesToHex(packed.subarray(0, 32));
-  const optionsDigestBytes = packed.slice(32, 64);
-  ingestPackedArtifacts(packed, 64);
+async function compileWorkspace({ crates, optLevel, strip, fresh }) {
+  const tStart = performance.now();
+  const { priorities, transitive } = computeCriticalPriorities(crates);
+  const byId = new Map(crates.map((c) => [c.id, c]));
+  const rootCrate = crates.find((c) => c.kind === 'cdylib') || crates[crates.length - 1];
+  const isMultiCrate = crates.length > 1;
 
-  postMessage({ type: 'compile-stage', stage: 'analyse', text: 'Running analyse.wasm (rustc 1.100.1)…' });
-  const analyseRun = runProgram(analyseModule, storeMap.get(analyseInputDigestHex));
-  const analyseJson = JSON.parse(decoder.decode(callCodec('unpack_analyse_result', analyseRun.resultBytes)));
-  const analyseDiagnostics = adjustDiagnosticLines(readDiagnostics(analyseJson.diagnostics), root, injectedLine);
+  const events = [];
+  const allDiagnostics = [];
+  const crateState = new Map();
+  let cacheHits = 0;
+  let totalTasks = 0;
+  let totalUnits = 0;
+  let analyseCpuMillis = 0;
+  let emitCpuMillis = 0;
+  let linkCpuMillis = 0;
+  let failedStage = null;
 
-  if (analyseJson.outcome !== 'compiled') {
-    postMessage({
-      type: 'compile-result',
-      ok: false,
-      stage: 'analyse',
-      diagnostics: analyseDiagnostics,
-      timings: {
-        analyseMillis: analyseRun.wallMillis,
-        emitMillis: 0,
-        linkMillis: 0,
-        totalMillis: Math.round(performance.now() - tStart),
-        units: 0,
-      },
+  for (const c of crates) {
+    let resolveMeta;
+    let rejectMeta;
+    let resolveObjs;
+    let rejectObjs;
+    const metaReady = new Promise((res, rej) => {
+      resolveMeta = res;
+      rejectMeta = rej;
     });
-    return;
+    const objectsReady = new Promise((res, rej) => {
+      resolveObjs = res;
+      rejectObjs = rej;
+    });
+    // Prevent unhandled rejection noise if an upstream crate fails.
+    metaReady.catch(() => {});
+    objectsReady.catch(() => {});
+    crateState.set(c.id, {
+      spec: c,
+      metaReady,
+      resolveMeta,
+      rejectMeta,
+      objectsReady,
+      resolveObjs,
+      rejectObjs,
+      metadataDigestHex: null,
+      analyseResultBytes: null,
+      optionsDigestBytes: null,
+      objectDigests: [],
+      pipelined: false,
+    });
   }
 
-  const unitDigests = analyseJson.units || [];
-  postMessage({
-    type: 'compile-stage',
-    stage: 'emit',
-    text: `Running emit.wasm across ${unitDigests.length} codegen unit(s)…`,
+  const reportCrateStatus = (crateId, status, detail = '') => {
+    postMessage({ type: 'crate-status', crateId, status, detail });
+  };
+
+  for (const c of crates) {
+    reportCrateStatus(c.id, (c.deps || []).length === 0 ? 'queued' : 'waiting');
+  }
+
+  // Launch every crate asynchronously; dependencies synchronize on `metaReady` (Tier 1 .rmeta pipelining!).
+  const cratePromises = crates.map(async (c) => {
+    const st = crateState.get(c.id);
+    const transDeps = transitive.get(c.id) || [];
+    const directDeps = new Set(c.deps || []);
+
+    // Wait ONLY for upstream `.rmeta` (NOT upstream emit objects!).
+    if (transDeps.length > 0) {
+      await Promise.all(transDeps.map((depId) => crateState.get(depId).metaReady));
+    }
+
+    // Check if any upstream emit is still in flight (to tag pipelining in the Gantt timeline!).
+    const pipelined = transDeps.some((depId) => crateState.get(depId).objectDigests.length === 0);
+    st.pipelined = pipelined;
+
+    const addedForAnalyse = transDeps.map((depId) => {
+      const depSt = crateState.get(depId);
+      return {
+        crateName: depSt.spec.name,
+        externName: directDeps.has(depId) ? depSt.spec.name : '',
+        metadataDigestHex: depSt.metadataDigestHex,
+        objectDigests: [], // Empty objects -> Tier 1 .rmeta pipelining!
+      };
+    });
+    const analyseLibSet = buildLibrarySetArtifact(addedForAnalyse);
+
+    const { files: effectiveFiles, injectedLine } = prepareMainWrapper(c.files, c.root, c.kind);
+    const parts = [];
+    encodeBinStr(parts, c.root);
+    encodeBinStr(parts, c.name);
+    encodeBinStr(parts, c.kind);
+    encodeBinStr(parts, '2024');
+    encodeBinStr(parts, optLevel);
+    parts.push(analyseLibSet.digestBytes);
+    const entries = Object.entries(effectiveFiles).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    encodeBinU32(parts, entries.length);
+    for (const [path, text] of entries) {
+      encodeBinStr(parts, path);
+      encodeBinBytes(parts, encoder.encode(text));
+    }
+    const extraCodegen = [];
+    if (c.kind === 'cdylib' && strip && strip !== 'none') {
+      extraCodegen.push(`strip=${strip}`);
+    }
+    if (!isMultiCrate && poolWorkers.length > 1) {
+      // Fan out single-crate CGUs across Web Workers so single-crate presets parallelize emit too.
+      extraCodegen.push(`codegen-units=${Math.min(4, poolWorkers.length)}`);
+    }
+    encodeBinU32(parts, extraCodegen.length);
+    for (const flag of extraCodegen) {
+      encodeBinStr(parts, flag);
+    }
+
+    const packed = callCodec('pack_analyse_input', concatUint8(parts));
+    const analyseInputDigestHex = bytesToHex(packed.subarray(0, 32));
+    st.optionsDigestBytes = packed.slice(32, 64);
+    const packedDigests = ingestPackedArtifacts(packed, 64);
+
+    // Collect all non-sysroot artifacts needed by analyse.wasm for this crate.
+    const neededForAnalyse = [...packedDigests, ...analyseLibSet.createdDigests];
+    for (const depId of transDeps) {
+      neededForAnalyse.push(crateState.get(depId).metadataDigestHex);
+    }
+
+    reportCrateStatus(c.id, 'analysing');
+    postMessage({
+      type: 'compile-stage',
+      stage: 'analyse',
+      text: isMultiCrate
+        ? `Analysing ${c.name}${pipelined ? ' (.rmeta pipelined)' : ''}…`
+        : 'Running analyse.wasm (rustc 1.100.1)…',
+    });
+
+    const analyseStart = Math.round(performance.now() - tStart);
+    const analysePriority = 200 + (priorities.get(c.id) || 1);
+    totalTasks += 1;
+    const analyseRun = await scheduleProgram('analyse', analyseInputDigestHex, neededForAnalyse, analysePriority, fresh);
+    const analyseEnd = Math.round(performance.now() - tStart);
+    if (analyseRun.cached) cacheHits += 1;
+    analyseCpuMillis += analyseRun.wallMillis;
+
+    events.push({
+      crateId: c.id,
+      crateName: c.name,
+      role: 'analyse',
+      label: `${c.name} analyse`,
+      workerId: analyseRun.workerId,
+      startMillis: analyseStart,
+      endMillis: Math.max(analyseStart + 1, analyseEnd),
+      wallMillis: analyseRun.wallMillis,
+      cached: analyseRun.cached,
+      pipelined,
+    });
+
+    const analyseJson = JSON.parse(decoder.decode(callCodec('unpack_analyse_result', analyseRun.resultBytes)));
+    const filePrefix = isMultiCrate ? `${c.id}/` : '';
+    const diags = adjustDiagnosticLines(readDiagnostics(analyseJson.diagnostics), c.root, injectedLine, filePrefix);
+    for (const d of diags) allDiagnostics.push(d);
+
+    if (analyseJson.outcome !== 'compiled') {
+      failedStage = 'analyse';
+      reportCrateStatus(c.id, 'error');
+      const err = new Error(`analyse failed for ${c.name}`);
+      st.rejectMeta(err);
+      st.rejectObjs(err);
+      throw err;
+    }
+
+    st.metadataDigestHex = analyseJson.metadata;
+    st.analyseResultBytes = analyseRun.resultBytes;
+
+    // TIER 1 .RMETA PIPELINING: unblock all dependents IMMEDIATELY before running emit.wasm!
+    st.resolveMeta(st.metadataDigestHex);
+
+    const unitDigests = analyseJson.units || [];
+    totalUnits += unitDigests.length;
+    reportCrateStatus(c.id, analyseRun.cached ? 'cached' : 'emitting', `${unitDigests.length} CGU`);
+    postMessage({
+      type: 'compile-stage',
+      stage: 'emit',
+      text: `Emitting ${c.name} (${unitDigests.length} CGU${unitDigests.length === 1 ? '' : 's'})…`,
+    });
+
+    const emitPriority = 100 + (priorities.get(c.id) || 1);
+    const emitPromises = unitDigests.map(async (unitDigest, idx) => {
+      const emitStart = Math.round(performance.now() - tStart);
+      totalTasks += 1;
+      const emitRun = await scheduleProgram('emit', unitDigest, [unitDigest], emitPriority, fresh);
+      const emitEnd = Math.round(performance.now() - tStart);
+      if (emitRun.cached) cacheHits += 1;
+      emitCpuMillis += emitRun.wallMillis;
+
+      events.push({
+        crateId: c.id,
+        crateName: c.name,
+        role: 'emit',
+        label: unitDigests.length > 1 ? `${c.name} cgu.${idx}` : `${c.name} emit`,
+        workerId: emitRun.workerId,
+        startMillis: emitStart,
+        endMillis: Math.max(emitStart + 1, emitEnd),
+        wallMillis: emitRun.wallMillis,
+        cached: emitRun.cached,
+        pipelined: false,
+      });
+
+      const emitJson = JSON.parse(decoder.decode(callCodec('unpack_emit_result', emitRun.resultBytes)));
+      if (emitJson.outcome !== 'emitted') {
+        failedStage = 'emit';
+        throw new Error(`emit.wasm refused ${c.name} unit ${idx}: ${(emitJson.refusals || []).join('; ')}`);
+      }
+      return emitJson.object;
+    });
+
+    const objHexes = await Promise.all(emitPromises);
+    st.objectDigests = objHexes;
+    st.resolveObjs(objHexes);
+    reportCrateStatus(c.id, analyseRun.cached ? 'cached' : 'done');
   });
 
-  const objectDigestBytesList = [];
-  let emitMillisTotal = 0;
-  for (let i = 0; i < unitDigests.length; i++) {
-    const unitBytes = storeMap.get(unitDigests[i]);
-    if (!unitBytes) {
-      throw new Error(`Missing UnitIr ${unitDigests[i]} in store`);
+  try {
+    await Promise.all(cratePromises);
+  } catch (err) {
+    if (failedStage === 'analyse') {
+      postMessage({
+        type: 'compile-result',
+        ok: false,
+        stage: 'analyse',
+        diagnostics: allDiagnostics,
+        timings: {
+          analyseMillis: analyseCpuMillis,
+          emitMillis: emitCpuMillis,
+          linkMillis: 0,
+          totalMillis: Math.round(performance.now() - tStart),
+          units: totalUnits,
+          crates: crates.length,
+        },
+        timeline: {
+          totalMillis: Math.max(1, Math.round(performance.now() - tStart)),
+          cpuMillis: analyseCpuMillis + emitCpuMillis,
+          workers: Math.max(1, poolWorkers.length),
+          cacheHits,
+          totalTasks,
+          events,
+        },
+      });
+      return;
     }
-    const emitRun = runProgram(emitModule, unitBytes);
-    emitMillisTotal += emitRun.wallMillis;
-    const emitJson = JSON.parse(decoder.decode(callCodec('unpack_emit_result', emitRun.resultBytes)));
-    if (emitJson.outcome !== 'emitted') {
-      throw new Error(`emit.wasm refused unit ${i}: ${(emitJson.refusals || []).join('; ')}`);
-    }
-    objectDigestBytesList.push(hexToBytes(emitJson.object));
+    throw err;
   }
 
-  postMessage({ type: 'compile-stage', stage: 'link', text: 'Running link.wasm (libwild)…' });
+  // Link the root cdylib crate with all transitive library objects.
+  const rootSt = crateState.get(rootCrate.id);
+  const rootTransDeps = transitive.get(rootCrate.id) || [];
+  const rootDirectDeps = new Set(rootCrate.deps || []);
+
+  const addedForLink = rootTransDeps.map((depId) => {
+    const depSt = crateState.get(depId);
+    return {
+      crateName: depSt.spec.name,
+      externName: rootDirectDeps.has(depId) ? depSt.spec.name : '',
+      metadataDigestHex: depSt.metadataDigestHex,
+      objectDigests: depSt.objectDigests,
+    };
+  });
+  const linkLibSet = buildLibrarySetArtifact(addedForLink);
+
+  postMessage({ type: 'compile-stage', stage: 'link', text: `Linking ${rootCrate.name}.wasm (libwild)…` });
   const linkParts = [];
-  encodeBinBytes(linkParts, analyseRun.resultBytes);
-  linkParts.push(optionsDigestBytes);
-  encodeBinBytes(linkParts, storeMap.get(librarySetDigestHex));
-  encodeBinU32(linkParts, objectDigestBytesList.length);
-  for (const objBytes of objectDigestBytesList) {
-    linkParts.push(objBytes);
+  encodeBinBytes(linkParts, rootSt.analyseResultBytes);
+  linkParts.push(rootSt.optionsDigestBytes);
+  encodeBinBytes(linkParts, storeMap.get(linkLibSet.digestHex));
+  encodeBinU32(linkParts, rootSt.objectDigests.length);
+  for (const objHex of rootSt.objectDigests) {
+    linkParts.push(hexToBytes(objHex));
   }
   const linkPacked = callCodec('pack_link_input', concatUint8(linkParts));
   const linkInputDigestHex = bytesToHex(linkPacked.subarray(0, 32));
-  ingestPackedArtifacts(linkPacked, 32);
+  const linkPackedDigests = ingestPackedArtifacts(linkPacked, 32);
 
-  const linkRun = runProgram(linkModule, storeMap.get(linkInputDigestHex));
+  // Gather all non-sysroot objects + link directives + options needed by link.wasm.
+  const neededForLink = [
+    ...linkPackedDigests,
+    ...linkLibSet.createdDigests,
+    bytesToHex(rootSt.optionsDigestBytes),
+    ...rootSt.objectDigests,
+  ];
+  // Include link directives ref staged by analyse + all transitive objects.
+  for (const depId of rootTransDeps) {
+    const depSt = crateState.get(depId);
+    neededForLink.push(depSt.metadataDigestHex);
+    for (const objHex of depSt.objectDigests) neededForLink.push(objHex);
+  }
+  // Ensure every recently staged non-sysroot artifact (including LinkDirectives) is synced to the chosen worker.
+  for (const digest of storeMap.keys()) {
+    if (!sysrootDigests.has(digest)) {
+      neededForLink.push(digest);
+    }
+  }
+
+  const linkStart = Math.round(performance.now() - tStart);
+  totalTasks += 1;
+  const linkRun = await scheduleProgram('link', linkInputDigestHex, neededForLink, 300, fresh);
+  const linkEnd = Math.round(performance.now() - tStart);
+  if (linkRun.cached) cacheHits += 1;
+  linkCpuMillis += linkRun.wallMillis;
+
+  events.push({
+    crateId: rootCrate.id,
+    crateName: rootCrate.name,
+    role: 'link',
+    label: `${rootCrate.name} link`,
+    workerId: linkRun.workerId,
+    startMillis: linkStart,
+    endMillis: Math.max(linkStart + 1, linkEnd),
+    wallMillis: linkRun.wallMillis,
+    cached: linkRun.cached,
+    pipelined: false,
+  });
+
   const linkJson = JSON.parse(decoder.decode(callCodec('unpack_link_result', linkRun.resultBytes)));
   const linkDiagnostics = readDiagnostics(linkJson.diagnostics);
-  const allDiagnostics = [...analyseDiagnostics, ...linkDiagnostics];
+  for (const d of linkDiagnostics) allDiagnostics.push(d);
+
+  const totalMillis = Math.max(1, Math.round(performance.now() - tStart));
+  const cpuMillis = analyseCpuMillis + emitCpuMillis + linkCpuMillis;
 
   if (linkJson.outcome !== 'linked') {
     postMessage({
@@ -611,17 +1129,29 @@ function compileProject({ files, root, crateName, optLevel, strip }) {
       stage: 'link',
       diagnostics: allDiagnostics,
       timings: {
-        analyseMillis: analyseRun.wallMillis,
-        emitMillis: emitMillisTotal,
-        linkMillis: linkRun.wallMillis,
-        totalMillis: Math.round(performance.now() - tStart),
-        units: unitDigests.length,
+        analyseMillis: analyseCpuMillis,
+        emitMillis: emitCpuMillis,
+        linkMillis: linkCpuMillis,
+        totalMillis,
+        units: totalUnits,
+        crates: crates.length,
+      },
+      timeline: {
+        totalMillis,
+        cpuMillis,
+        workers: Math.max(1, poolWorkers.length),
+        cacheHits,
+        totalTasks,
+        events,
       },
     });
     return;
   }
 
   const moduleFramed = storeMap.get(linkJson.module);
+  if (!moduleFramed) {
+    throw new Error(`Missing linked Module artifact ${linkJson.module}`);
+  }
   const wasmBytes = callCodec('unpack_leaf', moduleFramed);
 
   postMessage(
@@ -632,23 +1162,24 @@ function compileProject({ files, root, crateName, optLevel, strip }) {
       wasmSizeBytes: wasmBytes.length,
       diagnostics: allDiagnostics,
       timings: {
-        analyseMillis: analyseRun.wallMillis,
-        emitMillis: emitMillisTotal,
-        linkMillis: linkRun.wallMillis,
-        totalMillis: Math.round(performance.now() - tStart),
-        units: unitDigests.length,
+        analyseMillis: analyseCpuMillis,
+        emitMillis: emitCpuMillis,
+        linkMillis: linkCpuMillis,
+        totalMillis,
+        units: totalUnits,
+        crates: crates.length,
+      },
+      timeline: {
+        totalMillis,
+        cpuMillis,
+        workers: Math.max(1, poolWorkers.length),
+        cacheHits,
+        totalTasks,
+        events,
       },
     },
     [wasmBytes.buffer]
   );
-}
-
-function hexToBytes(hex) {
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
 }
 
 self.onmessage = async (event) => {
@@ -659,7 +1190,24 @@ self.onmessage = async (event) => {
     } else if (msg.type === 'init') {
       await init();
     } else if (msg.type === 'compile') {
-      compileProject(msg);
+      const crates = msg.crates
+        ? msg.crates
+        : [
+            {
+              id: msg.crateName,
+              name: msg.crateName,
+              kind: 'cdylib',
+              root: msg.root,
+              deps: [],
+              files: msg.files,
+            },
+          ];
+      await compileWorkspace({
+        crates,
+        optLevel: msg.optLevel,
+        strip: msg.strip,
+        fresh: Boolean(msg.fresh),
+      });
     }
   } catch (err) {
     postMessage({

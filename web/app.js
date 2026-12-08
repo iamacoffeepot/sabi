@@ -1,4 +1,4 @@
-// Main UI controller for the wasm-rustc pure-browser playground.
+// Main UI controller for the wasm-rustc pure-browser parallel Rust compiler playground.
 
 import { PRESETS } from './examples.js';
 
@@ -9,8 +9,10 @@ const optSelect = $('opt-select');
 const stripSelect = $('strip-select');
 const runBtn = $('run-btn');
 const runBtnLabel = $('run-btn-label');
+const cleanBtn = $('clean-btn');
 const downloadBtn = $('download-btn');
 const newFileBtn = $('new-file-btn');
+const sidebarTitleEl = $('sidebar-title');
 const fileListEl = $('file-list');
 const activeFileTab = $('active-file-tab');
 const stagePill = $('stage-pill');
@@ -18,6 +20,7 @@ const lineNumbersEl = $('line-numbers');
 const codeHighlightEl = $('code-highlight');
 const codeInputEl = $('code-input');
 const canvasSection = $('canvas-section');
+const canvasToolsEl = $('canvas-tools');
 const previewCanvas = $('preview-canvas');
 const fpsChip = $('fps-chip');
 const frameChip = $('frame-chip');
@@ -29,17 +32,23 @@ const timeNowEl = $('time-now');
 const timeTotalEl = $('time-total');
 const clearConsoleBtn = $('clear-console-btn');
 const consoleOutput = $('console-output');
+const timelineOutput = $('timeline-output');
 const inspectorOutput = $('inspector-output');
 const tabConsoleBtn = $('tab-console');
+const tabTimelineBtn = $('tab-timeline');
 const tabInspectorBtn = $('tab-inspector');
 const bootOverlay = $('boot-overlay');
 const bootOptIn = $('boot-optin');
 const bootLoadBtn = $('boot-load-btn');
+const bootCompilerSize = $('boot-compiler-size');
+const bootSysrootSize = $('boot-sysroot-size');
+const bootWorkersInfo = $('boot-workers-info');
 const bootProgressBox = $('boot-progress-box');
 const bootStatus = $('boot-status');
 const bootBars = $('boot-bars');
 const bootError = $('boot-error');
 const rustcBadge = $('rustc-badge');
+const workersBadge = $('workers-badge');
 const cacheBadge = $('cache-badge');
 
 const wfAnalyse = $('wf-analyse');
@@ -50,16 +59,20 @@ const wfSize = $('wf-size');
 
 const decoder = new TextDecoder();
 
-// Project state
-let files = {};
-let rootFile = 'src/lib.rs';
-let crateName = 'bad_apple';
-let activeFile = 'src/lib.rs';
+// Project state: unified representation as an array of crates (1 crate for single-crate presets, N for workspaces).
+let currentPresetKey = 'elementia';
+let workspaceCrates = []; // [{ id, name, kind, root, deps, files: { path: text } }]
+let isMultiCrate = false;
+let activeCrateId = '';
+let activeFilePath = ''; // path relative to active crate
+let crateName = 'elementia';
+let crateStatuses = new Map(); // crateId -> { status, detail }
+
 let compilerReady = false;
 let compiling = false;
 let lastCompiledBytes = null;
 
-// Live canvas animation state
+// Live canvas & interactive pointer state
 let animFrameId = null;
 let animPlaying = true;
 let animFrameCount = 0;
@@ -67,6 +80,8 @@ let activeGuest = null;
 let fpsSamples = [];
 let lastTickMs = 0;
 let badAppleBytesPromise = null;
+let activeTool = 0;
+let pointerDown = false;
 
 async function getBadAppleBytes() {
   if (!badAppleBytesPromise) {
@@ -88,14 +103,14 @@ function formatClock(seconds) {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-// Boot progress bars
-const barElements = new Map();
-
 function formatBytes(bytes) {
   if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(2)} MB`;
   if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
   return `${bytes} B`;
 }
+
+// Boot progress bars
+const barElements = new Map();
 
 function updateProgressBar(label, loaded, total, cached) {
   let entry = barElements.get(label);
@@ -212,7 +227,6 @@ function inspectWasmBinary(bytes) {
         const kind = bytes[p++];
         const kindName = ['func', 'table', 'mem', 'global', 'tag'][kind] || 'item';
         importsList.push(`${mod}.${field} (${kindName})`);
-        // Skip import descriptor
         if (kind === 0) {
           [, p] = readUleb128(bytes, p);
         } else if (kind === 1) {
@@ -248,24 +262,15 @@ function inspectWasmBinary(bytes) {
       }
     }
 
-    sections.push({
-      id,
-      name,
-      bytes: payloadEnd - start,
-      payloadBytes: size,
-    });
+    sections.push({ id, name, bytes: payloadEnd - start, payloadBytes: size });
     pos = payloadEnd;
   }
 
-  return {
-    totalBytes: bytes.length,
-    sections,
-    functionCount,
-    typeCount,
-    dataSegmentCount,
-    importsList,
-    exportsList,
-  };
+  return { totalBytes: bytes.length, sections, functionCount, typeCount, dataSegmentCount, importsList, exportsList };
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function renderInspector(bytes) {
@@ -274,14 +279,13 @@ function renderInspector(bytes) {
     inspectorOutput.innerHTML = '<div class="inspector-empty">Invalid WebAssembly binary.</div>';
     return;
   }
-
   const sorted = [...info.sections].sort((a, b) => b.bytes - a.bytes);
   const barSegs = sorted
-    .filter((s) => s.bytes / info.totalBytes >= 0.004)
+    .filter((s) => s.bytes > 0)
     .map((s) => {
-      const pct = ((s.bytes / info.totalBytes) * 100).toFixed(2);
+      const pct = Math.max(0.5, (s.bytes / info.totalBytes) * 100);
       const color = WASM_SECTION_COLORS[s.name] || '#64748b';
-      return `<div class="insp-bar-seg" style="width:${pct}%;background:${color}" title="${escapeHtml(s.name)}: ${formatBytes(s.bytes)} (${pct}%)"></div>`;
+      return `<div style="width:${pct.toFixed(2)}%;background:${color}" title="${escapeHtml(s.name)}: ${formatBytes(s.bytes)}"></div>`;
     })
     .join('');
 
@@ -289,31 +293,26 @@ function renderInspector(bytes) {
     .map((s) => {
       const pct = ((s.bytes / info.totalBytes) * 100).toFixed(1);
       const color = WASM_SECTION_COLORS[s.name] || '#64748b';
-      return `
-        <div class="insp-row">
-          <div class="insp-name">
-            <span class="insp-swatch" style="background:${color}"></span>
-            <code>${escapeHtml(s.name)}</code>
-          </div>
-          <div class="insp-size">${formatBytes(s.bytes)} <span class="insp-pct">${pct}%</span></div>
-        </div>`;
+      return `<div class="insp-row">
+        <span class="insp-name"><span class="insp-swatch" style="background:${color}"></span>${escapeHtml(s.name)}</span>
+        <span><span class="insp-size">${formatBytes(s.bytes)}</span><span class="insp-pct">${pct}%</span></span>
+      </div>`;
     })
     .join('');
 
   const importPills = info.importsList.length
-    ? info.importsList.map((x) => `<span class="insp-chip">${escapeHtml(x)}</span>`).join('')
-    : '<span class="insp-muted">None</span>';
-
+    ? info.importsList.map((i) => `<span class="insp-chip">${escapeHtml(i)}</span>`).join('')
+    : '<span class="insp-muted">none</span>';
   const exportPills = info.exportsList.length
-    ? info.exportsList.map((x) => `<span class="insp-chip exp">${escapeHtml(x)}</span>`).join('')
-    : '<span class="insp-muted">None</span>';
+    ? info.exportsList.map((e) => `<span class="insp-chip exp">${escapeHtml(e)}</span>`).join('')
+    : '<span class="insp-muted">none</span>';
 
   inspectorOutput.innerHTML = `
-    <div class="insp-summary">
-      <div class="insp-kpi"><span>Total</span><strong>${formatBytes(info.totalBytes)}</strong></div>
-      <div class="insp-kpi"><span>Functions</span><strong>${info.functionCount.toLocaleString()}</strong></div>
-      <div class="insp-kpi"><span>Types</span><strong>${info.typeCount.toLocaleString()}</strong></div>
-      <div class="insp-kpi"><span>Sections</span><strong>${info.sections.length}</strong></div>
+    <div class="insp-grid">
+      <div class="insp-card"><span>Total Size</span><strong>${formatBytes(info.totalBytes)}</strong></div>
+      <div class="insp-card"><span>Functions</span><strong>${info.functionCount}</strong></div>
+      <div class="insp-card"><span>Types</span><strong>${info.typeCount}</strong></div>
+      <div class="insp-card"><span>Data Segs</span><strong>${info.dataSegmentCount}</strong></div>
     </div>
     <div class="insp-bar">${barSegs}</div>
     <div class="insp-section-title">SECTIONS BY SIZE</div>
@@ -325,14 +324,89 @@ function renderInspector(bytes) {
   `;
 }
 
+function renderTimeline(timeline) {
+  if (!timeline || !timeline.events || timeline.events.length === 0) {
+    timelineOutput.innerHTML =
+      '<div class="inspector-empty">Compile a workspace to inspect parallel Web Worker lanes, .rmeta pipelining, and cache hits.</div>';
+    return;
+  }
+
+  const totalMillis = Math.max(1, timeline.totalMillis);
+  const cpuMillis = timeline.cpuMillis || 0;
+  const speedup = cpuMillis > 0 ? (cpuMillis / totalMillis).toFixed(2) : '1.00';
+  const pipelinedCount = timeline.events.filter((e) => e.pipelined && !e.cached).length;
+
+  const liveEvents = timeline.events.filter((e) => !e.cached);
+  const cachedEvents = timeline.events.filter((e) => e.cached);
+
+  const laneMap = new Map();
+  for (let i = 0; i < timeline.workers; i++) {
+    laneMap.set(i, []);
+  }
+  for (const ev of liveEvents) {
+    const lane = ev.workerId >= 0 ? ev.workerId : 0;
+    if (!laneMap.has(lane)) laneMap.set(lane, []);
+    laneMap.get(lane).push(ev);
+  }
+
+  const lanesHtml = Array.from(laneMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([workerId, laneEvents]) => {
+      const bars = laneEvents
+        .map((ev) => {
+          const leftPct = Math.min(99, (ev.startMillis / totalMillis) * 100);
+          const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((ev.endMillis - ev.startMillis) / totalMillis) * 100));
+          const cls = `tl-bar ${ev.role}${ev.pipelined ? ' pipelined' : ''}`;
+          const pipeNote = ev.pipelined ? ' [.rmeta pipelined]' : '';
+          const tip = `${ev.label} (${ev.wallMillis} ms, t=${ev.startMillis}..${ev.endMillis} ms)${pipeNote}`;
+          return `<div class="${cls}" style="left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${escapeHtml(tip)}">${escapeHtml(ev.label)} (${ev.wallMillis}ms)</div>`;
+        })
+        .join('');
+      return `<div class="tl-lane">
+        <span class="tl-lane-label">Worker ${workerId + 1}</span>
+        <div class="tl-track">${bars}</div>
+      </div>`;
+    })
+    .join('');
+
+  const cachedHtml = cachedEvents.length
+    ? `<div class="insp-section-title">CONTENT-ADDRESSED CACHE HITS (${cachedEvents.length} · 0 ms)</div>
+       <div class="tl-cached-list">${cachedEvents
+         .map((ev) => `<span class="tl-cached-chip">⚡ ${escapeHtml(ev.label)}</span>`)
+         .join('')}</div>`
+    : '';
+
+  timelineOutput.innerHTML = `
+    <div class="tl-summary">
+      <div class="tl-stat"><span>Wall Time</span><strong>${totalMillis} ms</strong></div>
+      <div class="tl-stat"><span>Parallelism</span><strong>${speedup}× (${cpuMillis} ms CPU)</strong></div>
+      <div class="tl-stat"><span>.rmeta Pipelined</span><strong>${pipelinedCount} crate${pipelinedCount === 1 ? '' : 's'}</strong></div>
+      <div class="tl-stat"><span>Cache Hits</span><strong>${timeline.cacheHits} / ${timeline.totalTasks}</strong></div>
+    </div>
+    <div class="tl-legend">
+      <span class="tl-legend-item"><span class="tl-swatch analyse"></span>analyse.wasm</span>
+      <span class="tl-legend-item"><span class="tl-swatch emit"></span>emit.wasm (LTO+Slab)</span>
+      <span class="tl-legend-item"><span class="tl-swatch link"></span>link.wasm (libwild)</span>
+      <span class="tl-legend-item"><span class="tl-swatch cached"></span>memoized (0 ms)</span>
+    </div>
+    <div class="tl-lanes">${lanesHtml}</div>
+    ${cachedHtml}
+  `;
+}
+
 function setOutputTab(tab) {
   const isConsole = tab === 'console';
+  const isTimeline = tab === 'timeline';
+  const isInspector = tab === 'inspector';
   tabConsoleBtn.classList.toggle('active', isConsole);
-  tabInspectorBtn.classList.toggle('active', !isConsole);
+  tabTimelineBtn.classList.toggle('active', isTimeline);
+  tabInspectorBtn.classList.toggle('active', isInspector);
   tabConsoleBtn.setAttribute('aria-selected', String(isConsole));
-  tabInspectorBtn.setAttribute('aria-selected', String(!isConsole));
+  tabTimelineBtn.setAttribute('aria-selected', String(isTimeline));
+  tabInspectorBtn.setAttribute('aria-selected', String(isInspector));
   consoleOutput.classList.toggle('hidden', !isConsole);
-  inspectorOutput.classList.toggle('hidden', isConsole);
+  timelineOutput.classList.toggle('hidden', !isTimeline);
+  inspectorOutput.classList.toggle('hidden', !isInspector);
   clearConsoleBtn.classList.toggle('hidden', !isConsole);
 }
 
@@ -348,11 +422,8 @@ const RUST_TYPES = new Set([
   'bool', 'char', 'str', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize',
   'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64',
   'String', 'Vec', 'Option', 'Result', 'Box', 'BTreeMap', 'BTreeSet', 'HashMap', 'HashSet',
+  'Mutex', 'OnceLock',
 ]);
-
-function escapeHtml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
 
 function highlightRust(source) {
   const tokenRe =
@@ -384,9 +455,16 @@ function highlightRust(source) {
   return result + '\n';
 }
 
+function getCrate(crateId) {
+  return workspaceCrates.find((c) => c.id === crateId) || workspaceCrates[0];
+}
+
 function syncEditor() {
   const text = codeInputEl.value;
-  files[activeFile] = text;
+  const crate = getCrate(activeCrateId);
+  if (crate) {
+    crate.files[activeFilePath] = text;
+  }
   codeHighlightEl.innerHTML = highlightRust(text);
   const lines = text.split('\n').length;
   let nums = '';
@@ -402,46 +480,63 @@ function syncScroll() {
 
 function renderFileList() {
   fileListEl.innerHTML = '';
-  const names = Object.keys(files).sort();
-  for (const name of names) {
-    const li = document.createElement('li');
-    li.className = `file-item${name === activeFile ? ' active' : ''}`;
-    const label = document.createElement('span');
-    label.textContent = name;
-    li.appendChild(label);
+  sidebarTitleEl.textContent = isMultiCrate ? `WORKSPACE (${workspaceCrates.length} CRATES)` : 'FILES';
 
-    if (name !== rootFile) {
-      const del = document.createElement('button');
-      del.className = 'file-delete';
-      del.textContent = '×';
-      del.title = `Delete ${name}`;
-      del.addEventListener('click', (e) => {
-        e.stopPropagation();
-        delete files[name];
-        if (activeFile === name) {
-          selectFile(rootFile);
-        } else {
-          renderFileList();
-        }
-      });
-      li.appendChild(del);
+  for (const crate of workspaceCrates) {
+    if (isMultiCrate) {
+      const hdr = document.createElement('li');
+      hdr.className = 'crate-group-header';
+      const st = crateStatuses.get(crate.id) || { status: '' };
+      const dotCls = `crate-dot${st.status ? ` ${st.status}` : ''}`;
+      const depsText = crate.deps && crate.deps.length > 0 ? `← ${crate.deps.join(', ')}` : crate.kind;
+      hdr.innerHTML = `<span class="crate-group-name"><span class="${dotCls}"></span>${escapeHtml(crate.name)}</span><span class="crate-deps" title="${escapeHtml(depsText)}">${escapeHtml(depsText)}</span>`;
+      fileListEl.appendChild(hdr);
     }
 
-    li.addEventListener('click', () => selectFile(name));
-    fileListEl.appendChild(li);
+    const names = Object.keys(crate.files).sort();
+    for (const path of names) {
+      const li = document.createElement('li');
+      const isActive = crate.id === activeCrateId && path === activeFilePath;
+      li.className = `file-item${isMultiCrate ? ' indented' : ''}${isActive ? ' active' : ''}`;
+      const label = document.createElement('span');
+      label.textContent = path;
+      li.appendChild(label);
+
+      if (path !== crate.root) {
+        const del = document.createElement('button');
+        del.className = 'file-delete';
+        del.textContent = '×';
+        del.title = `Delete ${path}`;
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          delete crate.files[path];
+          if (activeCrateId === crate.id && activeFilePath === path) {
+            selectFile(crate.id, crate.root);
+          } else {
+            renderFileList();
+          }
+        });
+        li.appendChild(del);
+      }
+
+      li.addEventListener('click', () => selectFile(crate.id, path));
+      fileListEl.appendChild(li);
+    }
   }
 }
 
-function selectFile(name, lineNumber = null) {
-  if (!(name in files)) return;
-  activeFile = name;
-  activeFileTab.textContent = name;
-  codeInputEl.value = files[name];
+function selectFile(crateId, path, lineNumber = null) {
+  const crate = getCrate(crateId);
+  if (!crate || !(path in crate.files)) return;
+  activeCrateId = crate.id;
+  activeFilePath = path;
+  activeFileTab.textContent = isMultiCrate ? `${crate.id}/${path}` : path;
+  codeInputEl.value = crate.files[path];
   syncEditor();
   renderFileList();
 
   if (lineNumber && lineNumber > 0) {
-    const lines = files[name].split('\n');
+    const lines = crate.files[path].split('\n');
     let offset = 0;
     for (let i = 0; i < Math.min(lineNumber - 1, lines.length); i++) {
       offset += lines[i].length + 1;
@@ -451,19 +546,92 @@ function selectFile(name, lineNumber = null) {
   }
 }
 
+function jumpToDiagnosticFile(fileName, lineNumber) {
+  if (isMultiCrate && fileName.includes('/')) {
+    const slash = fileName.indexOf('/');
+    const maybeCrate = fileName.slice(0, slash);
+    const rest = fileName.slice(slash + 1);
+    const found = workspaceCrates.find((c) => c.id === maybeCrate);
+    if (found && rest in found.files) {
+      selectFile(found.id, rest, lineNumber);
+      return;
+    }
+  }
+  for (const crate of workspaceCrates) {
+    if (fileName in crate.files) {
+      selectFile(crate.id, fileName, lineNumber);
+      return;
+    }
+  }
+}
+
+function renderCanvasTools(preset) {
+  canvasToolsEl.innerHTML = '';
+  if (!preset.controls || preset.controls.length === 0) {
+    canvasToolsEl.classList.add('hidden');
+    return;
+  }
+  activeTool = preset.defaultTool ?? preset.controls[0].id;
+  canvasToolsEl.classList.remove('hidden');
+
+  for (const ctrl of preset.controls) {
+    const btn = document.createElement('button');
+    btn.className = `tool-pill${ctrl.id === activeTool ? ' active' : ''}`;
+    btn.dataset.toolId = String(ctrl.id);
+    btn.innerHTML = `<span class="tool-swatch" style="background:${ctrl.color}"></span>${escapeHtml(ctrl.label)}`;
+    btn.addEventListener('click', () => {
+      activeTool = ctrl.id;
+      for (const el of canvasToolsEl.querySelectorAll('.tool-pill')) {
+        el.classList.toggle('active', Number(el.dataset.toolId) === activeTool);
+      }
+      if (activeGuest && typeof activeGuest.on_pointer === 'function') {
+        activeGuest.on_pointer(0, 0, 0, activeTool);
+      }
+    });
+    canvasToolsEl.appendChild(btn);
+  }
+}
+
 function loadPreset(key, autoRun = false) {
   const preset = PRESETS[key];
   if (!preset) return;
-  files = { ...preset.files };
-  rootFile = preset.root;
+  currentPresetKey = key;
   crateName = preset.crateName;
+  crateStatuses = new Map();
+
+  if (preset.crates) {
+    isMultiCrate = true;
+    workspaceCrates = preset.crates.map((c) => ({
+      id: c.id,
+      name: c.name,
+      kind: c.kind,
+      root: c.root,
+      deps: [...(c.deps || [])],
+      files: { ...c.files },
+    }));
+  } else {
+    isMultiCrate = false;
+    workspaceCrates = [
+      {
+        id: preset.crateName,
+        name: preset.crateName,
+        kind: 'cdylib',
+        root: preset.root,
+        deps: [],
+        files: { ...preset.files },
+      },
+    ];
+  }
+
   optSelect.value = preset.optLevel;
-  selectFile(rootFile);
+  const entryCrate = workspaceCrates.find((c) => c.kind === 'cdylib') || workspaceCrates[0];
+  selectFile(entryCrate.id, entryCrate.root);
+  renderCanvasTools(preset);
   stopAnimation();
   clearConsole();
   appendLog(`Loaded preset: ${preset.title} — ${preset.description}`, 'info');
   if (autoRun && compilerReady && !compiling) {
-    triggerCompile();
+    triggerCompile(false);
   }
 }
 
@@ -500,7 +668,7 @@ function renderDiagnostics(diagnostics) {
       loc.className = 'diag-loc';
       loc.textContent = `${primarySpan.file_name}:${primarySpan.line_start}:${primarySpan.column_start}`;
       loc.addEventListener('click', () => {
-        selectFile(primarySpan.file_name, primarySpan.line_start);
+        jumpToDiagnosticFile(primarySpan.file_name, primarySpan.line_start);
       });
       head.appendChild(loc);
     }
@@ -529,6 +697,8 @@ function stopAnimation() {
     animFrameId = null;
   }
   activeGuest = null;
+  pointerDown = false;
+  previewCanvas.classList.remove('interactive');
   canvasSection.classList.add('hidden');
 }
 
@@ -549,8 +719,16 @@ function renderGuestFrame(frameIdx) {
 }
 
 function startCanvasLoop(instance, preserveFrame = false) {
-  const { render_frame, canvas_ptr, canvas_width, canvas_height, video_fps, video_frame_count, memory } =
-    instance.exports;
+  const {
+    render_frame,
+    canvas_ptr,
+    canvas_width,
+    canvas_height,
+    video_fps,
+    video_frame_count,
+    on_pointer,
+    memory,
+  } = instance.exports;
   const w = canvas_width ? canvas_width() : 160;
   const h = canvas_height ? canvas_height() : 120;
   const targetFps = typeof video_fps === 'function' ? video_fps() : 0;
@@ -558,6 +736,7 @@ function startCanvasLoop(instance, preserveFrame = false) {
 
   previewCanvas.width = w;
   previewCanvas.height = h;
+  previewCanvas.classList.toggle('interactive', typeof on_pointer === 'function');
   const ctx = previewCanvas.getContext('2d');
   const imageData = ctx.createImageData(w, h);
 
@@ -578,9 +757,15 @@ function startCanvasLoop(instance, preserveFrame = false) {
   lastTickMs = performance.now();
   let accumulatorMs = 0;
   playPauseBtn.textContent = '❚❚ Pause';
-  activeGuest = { render_frame, canvas_ptr, memory, ctx, imageData, w, h, totalFrames, targetFps };
+  activeGuest = { render_frame, canvas_ptr, on_pointer, memory, ctx, imageData, w, h, totalFrames, targetFps };
 
+  if (typeof on_pointer === 'function') {
+    on_pointer(0, 0, 0, activeTool);
+  }
   renderGuestFrame(animFrameCount);
+  if (totalFrames === 0) {
+    animFrameCount += 1;
+  }
 
   const frameIntervalMs = targetFps > 0 ? 1000 / targetFps : 0;
 
@@ -615,6 +800,34 @@ function startCanvasLoop(instance, preserveFrame = false) {
   };
   animFrameId = requestAnimationFrame(tick);
 }
+
+function forwardCanvasPointer(event, isDown) {
+  if (!activeGuest || typeof activeGuest.on_pointer !== 'function') return;
+  const rect = previewCanvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const x = ((event.clientX - rect.left) / rect.width) * activeGuest.w;
+  const y = ((event.clientY - rect.top) / rect.height) * activeGuest.h;
+  activeGuest.on_pointer(x, y, isDown ? 1 : 0, activeTool);
+}
+
+previewCanvas.addEventListener('pointerdown', (e) => {
+  if (!activeGuest || typeof activeGuest.on_pointer !== 'function') return;
+  pointerDown = true;
+  previewCanvas.setPointerCapture(e.pointerId);
+  forwardCanvasPointer(e, true);
+});
+previewCanvas.addEventListener('pointermove', (e) => {
+  if (!pointerDown) return;
+  forwardCanvasPointer(e, true);
+});
+previewCanvas.addEventListener('pointerup', (e) => {
+  if (!pointerDown) return;
+  pointerDown = false;
+  forwardCanvasPointer(e, false);
+});
+previewCanvas.addEventListener('pointercancel', () => {
+  pointerDown = false;
+});
 
 async function runCompiledWasm(wasmBytes, preserveFrame = false) {
   const prevFrame = animFrameCount;
@@ -682,11 +895,7 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
     }
     flushAll();
 
-    if (
-      typeof instance.exports.render_frame === 'function' &&
-      typeof instance.exports.canvas_ptr === 'function' &&
-      guestMemory
-    ) {
+    if (typeof instance.exports.render_frame === 'function' && typeof instance.exports.canvas_ptr === 'function') {
       startCanvasLoop(instance, preserveFrame);
     }
   } catch (err) {
@@ -695,30 +904,39 @@ async function runCompiledWasm(wasmBytes, preserveFrame = false) {
   }
 }
 
-// Worker wiring
+// Compiler worker lifecycle
 const worker = new Worker('worker.js', { type: 'module' });
 
 function startCompilerDownload() {
   bootOptIn.classList.add('hidden');
   bootProgressBox.classList.remove('hidden');
-  bootStatus.textContent = 'Downloading compiler assets…';
-  setStage('Booting compiler…');
-  cacheBadge.textContent = 'Downloading…';
+  bootStatus.textContent = 'Downloading & compiling compiler modules…';
   worker.postMessage({ type: 'init' });
 }
 
 worker.onmessage = async (event) => {
   const msg = event.data;
   if (msg.type === 'cache-status') {
+    if (msg.manifest && msg.manifest.assets) {
+      const a = msg.manifest.assets;
+      const compGz = (a.analyse?.gzip_bytes || 0) + (a.emit?.gzip_bytes || 0) + (a.link?.gzip_bytes || 0);
+      const sysGz = a.sysroot?.gzip_bytes || 0;
+      const totalGz = compGz + sysGz;
+      if (bootCompilerSize) bootCompilerSize.textContent = `${formatBytes(compGz)} gz`;
+      if (bootSysrootSize) bootSysrootSize.textContent = `${formatBytes(sysGz)} gz`;
+      if (bootWorkersInfo) {
+        const workers = Math.min(Math.max(msg.hardwareConcurrency || 4, 2), 6);
+        bootWorkersInfo.textContent = `${workers} Web Workers`;
+      }
+      if (totalGz > 0) {
+        bootLoadBtn.textContent = `▶ Load Compiler (~${Math.round(totalGz / 1e6)} MB, cached locally)`;
+      }
+    }
     if (msg.cached) {
-      // Returning visitor: assets are already in Cache API, boot immediately!
       startCompilerDownload();
     } else {
-      // First visit: let the user opt in before downloading ~62 MB.
       bootProgressBox.classList.add('hidden');
       bootOptIn.classList.remove('hidden');
-      cacheBadge.textContent = 'Not cached';
-      setStage('Click Load to start');
     }
   } else if (msg.type === 'status') {
     bootStatus.textContent = msg.text;
@@ -727,30 +945,35 @@ worker.onmessage = async (event) => {
   } else if (msg.type === 'ready') {
     compilerReady = true;
     rustcBadge.textContent = `rustc ${msg.rustVersion} • browser WASM`;
-    cacheBadge.textContent = msg.fromCache ? 'Cache API hit' : 'Cached locally';
+    workersBadge.textContent = `${msg.workerCount || 1} Web Workers`;
+    cacheBadge.textContent = msg.fromCache ? 'Warm Cache API' : 'Cached locally';
     bootOverlay.classList.add('hidden');
     runBtn.disabled = false;
+    cleanBtn.disabled = false;
     runBtnLabel.textContent = 'Run';
     setStage('Ready', 'ok');
-    appendLog(
-      `wasm-rustc ready (rustc ${msg.rustVersion}, ${msg.sysrootArtifacts} stdlib artifacts, ${
-        msg.fromCache ? 'loaded from browser cache' : 'downloaded & cached'
-      }).`,
-      'info'
-    );
-    triggerCompile();
+    triggerCompile(false);
   } else if (msg.type === 'compile-stage') {
-    setStage(msg.text);
+    if (compiling) setStage(msg.text);
+  } else if (msg.type === 'crate-status') {
+    if (compiling) {
+      crateStatuses.set(msg.crateId, { status: msg.status, detail: msg.detail || '' });
+      if (isMultiCrate) renderFileList();
+    }
   } else if (msg.type === 'compile-result') {
     compiling = false;
     runBtn.disabled = false;
+    cleanBtn.disabled = false;
     runBtnLabel.textContent = 'Run';
-
     const t = msg.timings;
-    wfAnalyse.textContent = `${t.analyseMillis} ms`;
-    wfEmit.textContent = t.units > 0 ? `${t.emitMillis} ms (${t.units})` : '—';
-    wfLink.textContent = t.linkMillis > 0 ? `${t.linkMillis} ms` : '—';
+    wfAnalyse.textContent = t.analyseMillis > 0 ? `${t.analyseMillis} ms` : '0 ms ⚡';
+    wfEmit.textContent = t.emitMillis > 0 ? `${t.emitMillis} ms (${t.units})` : '0 ms ⚡';
+    wfLink.textContent = t.linkMillis > 0 ? `${t.linkMillis} ms` : '0 ms ⚡';
     wfTotal.textContent = `${t.totalMillis} ms`;
+
+    if (msg.timeline) {
+      renderTimeline(msg.timeline);
+    }
 
     if (msg.diagnostics && msg.diagnostics.length > 0) {
       renderDiagnostics(msg.diagnostics);
@@ -761,13 +984,15 @@ worker.onmessage = async (event) => {
       downloadBtn.disabled = false;
       wfSize.textContent = formatBytes(msg.wasmSizeBytes);
       renderInspector(lastCompiledBytes);
-      setStage(`Compiled in ${t.totalMillis} ms`, 'ok');
+      const cacheTag = msg.timeline && msg.timeline.cacheHits > 0 ? ` · ${msg.timeline.cacheHits} cached` : '';
+      setStage(`Compiled in ${t.totalMillis} ms${cacheTag}`, 'ok');
+      const crateNote = t.crates > 1 ? `${t.crates} crates · ` : '';
       appendLog(
         `Compiled ${crateName}.wasm (${formatBytes(msg.wasmSizeBytes)}) in ${t.totalMillis} ms ` +
-          `[analyse ${t.analyseMillis} ms · emit ${t.emitMillis} ms (${t.units} CGU) · link ${t.linkMillis} ms]`,
+          `[${crateNote}analyse ${t.analyseMillis} ms · emit ${t.emitMillis} ms (${t.units} CGU) · link ${t.linkMillis} ms${cacheTag}]`,
         'success'
       );
-      await runCompiledWasm(lastCompiledBytes, activeGuest !== null);
+      await runCompiledWasm(lastCompiledBytes, false);
     } else {
       lastCompiledBytes = null;
       downloadBtn.disabled = true;
@@ -786,27 +1011,41 @@ worker.onmessage = async (event) => {
       bootStatus.textContent = 'Compiler initialization failed.';
     } else {
       runBtn.disabled = !compilerReady;
+      cleanBtn.disabled = !compilerReady;
       runBtnLabel.textContent = 'Run';
+      wfAnalyse.textContent = '—';
+      wfEmit.textContent = '—';
+      wfLink.textContent = '—';
+      wfTotal.textContent = '—';
+      wfSize.textContent = 'error';
+      renderTimeline(null);
       setStage('Error', 'err');
       appendLog(`Compiler worker error: ${msg.message}`, 'error');
     }
   }
 };
 
-function triggerCompile() {
+function triggerCompile(fresh = false) {
   if (!compilerReady || compiling) return;
   compiling = true;
   runBtn.disabled = true;
-  runBtnLabel.textContent = 'Compiling…';
+  cleanBtn.disabled = true;
+  runBtnLabel.textContent = fresh ? 'Clean…' : 'Compiling…';
   clearConsole();
-  setStage('Packing source tree…');
+  setStage(fresh ? 'Clean rebuild (bypassing cache)…' : 'Scheduling workspace…');
   worker.postMessage({
     type: 'compile',
-    files: { ...files },
-    root: rootFile,
-    crateName,
+    crates: workspaceCrates.map((c) => ({
+      id: c.id,
+      name: c.name,
+      kind: c.kind,
+      root: c.root,
+      deps: [...c.deps],
+      files: { ...c.files },
+    })),
     optLevel: optSelect.value,
     strip: stripSelect.value,
+    fresh,
   });
 }
 
@@ -820,15 +1059,17 @@ for (const [key, preset] of Object.entries(PRESETS)) {
 
 presetSelect.addEventListener('change', () => loadPreset(presetSelect.value, true));
 optSelect.addEventListener('change', () => {
-  if (compilerReady && !compiling) triggerCompile();
+  if (compilerReady && !compiling) triggerCompile(false);
 });
 stripSelect.addEventListener('change', () => {
-  if (compilerReady && !compiling) triggerCompile();
+  if (compilerReady && !compiling) triggerCompile(false);
 });
-runBtn.addEventListener('click', triggerCompile);
+runBtn.addEventListener('click', () => triggerCompile(false));
+cleanBtn.addEventListener('click', () => triggerCompile(true));
 bootLoadBtn.addEventListener('click', startCompilerDownload);
 clearConsoleBtn.addEventListener('click', clearConsole);
 tabConsoleBtn.addEventListener('click', () => setOutputTab('console'));
+tabTimelineBtn.addEventListener('click', () => setOutputTab('timeline'));
 tabInspectorBtn.addEventListener('click', () => setOutputTab('inspector'));
 
 downloadBtn.addEventListener('click', () => {
@@ -843,12 +1084,14 @@ downloadBtn.addEventListener('click', () => {
 });
 
 newFileBtn.addEventListener('click', () => {
-  const name = prompt('New file path (relative to crate root):', 'src/helper.rs');
+  const crate = getCrate(activeCrateId);
+  if (!crate) return;
+  const name = prompt(`New file path in crate "${crate.name}" (relative to crate root):`, 'src/helper.rs');
   if (!name) return;
   const cleaned = name.trim().replace(/^\/+/, '');
-  if (!cleaned || cleaned in files) return;
-  files[cleaned] = `//! ${cleaned}\n\npub fn helper() -> i32 {\n    42\n}\n`;
-  selectFile(cleaned);
+  if (!cleaned || cleaned in crate.files) return;
+  crate.files[cleaned] = `//! ${cleaned}\n\npub fn helper() -> i32 {\n    42\n}\n`;
+  selectFile(crate.id, cleaned);
 });
 
 playPauseBtn.addEventListener('click', () => {
@@ -860,6 +1103,9 @@ playPauseBtn.addEventListener('click', () => {
 resetFrameBtn.addEventListener('click', () => {
   animFrameCount = 0;
   renderGuestFrame(0);
+  if (activeGuest && activeGuest.totalFrames === 0) {
+    animFrameCount = 1;
+  }
 });
 
 frameScrubber.addEventListener('input', () => {
@@ -872,7 +1118,7 @@ codeInputEl.addEventListener('scroll', syncScroll);
 codeInputEl.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
     e.preventDefault();
-    triggerCompile();
+    triggerCompile(false);
     return;
   }
   if (e.key === 'Tab') {
@@ -886,6 +1132,6 @@ codeInputEl.addEventListener('keydown', (e) => {
   }
 });
 
-// Initialize default preset and check browser cache before downloading
-loadPreset('bad_apple', false);
+// Initialize default flagship preset and check browser cache before downloading
+loadPreset('elementia', false);
 worker.postMessage({ type: 'check-cache' });
