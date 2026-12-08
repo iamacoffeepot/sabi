@@ -886,12 +886,25 @@ body {
   justify-content: space-between;
   gap: 6px;
   padding: 6px 10px 4px;
-  margin-top: 6px;
+  margin-top: 4px;
   font-size: 11px;
   font-family: var(--mono);
   color: var(--muted);
   border-top: 1px solid rgba(255, 255, 255, 0.05);
   user-select: none;
+  cursor: pointer;
+}
+
+.crate-group-header:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.crate-chevron {
+  display: inline-block;
+  width: 10px;
+  font-size: 9px;
+  color: var(--muted);
+  flex-shrink: 0;
 }
 
 .crate-group-header:first-child {
@@ -1052,7 +1065,10 @@ body {
 .tl-lanes {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 
 .tl-lane {
@@ -1131,4 +1147,9 @@ body {
 
 .toolbar {
   flex-wrap: wrap;
+}
+
+#preset-select {
+  max-width: 245px;
+  text-overflow: ellipsis;
 }

@@ -32,10 +32,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build browser codec.wasm
+      - name: Build browser codec.wasm and corpus crate bundle
         run: |
           rustup toolchain install
           cargo build --release --target wasm32-unknown-unknown -p wasm-rustc-web
+          cargo xtask build web-corpus
 
       - name: Assemble static site with prebuilt release assets
         env:
@@ -45,6 +46,7 @@ jobs:
           mkdir -p _site/assets
           cp -r web/* _site/
           cp target/wasm32-unknown-unknown/release/wasm_rustc_web.wasm _site/assets/codec.wasm
+          cp build/web/assets/corpus-tree.json.gz _site/assets/corpus-tree.json.gz
           touch _site/.nojekyll
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \

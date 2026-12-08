@@ -19,6 +19,7 @@ use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
 
 use crate::build::rustc_stdout;
+use crate::build_web_corpus;
 
 const BUNDLE_MAGIC: &[u8; 4] = b"WRB1";
 
@@ -104,6 +105,9 @@ pub fn build(root: &Path) -> Result<(), String> {
     let _ = writeln!(manifest, "  }}\n}}");
     fs::write(assets_dir.join("manifest.json"), manifest)
         .map_err(|error| format!("cannot write manifest.json: {error}"))?;
+
+    // 4b. Pack the real crates.io corpus tree for the lazy-loaded browser preset.
+    build_web_corpus::build(root)?;
 
     // 5. Copy static frontend files from `web/` into `build/web/`.
     let web_src = root.join("web");
@@ -193,7 +197,7 @@ fn build_sysroot_bundle(root: &Path, assets_dir: &Path, commit: &str) -> Result<
     Ok((library_set_hex, raw_bytes, gz_bytes, closure.len()))
 }
 
-fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut child = Command::new("gzip")
         .args(["-6", "-c"])
         .stdin(Stdio::piped())

@@ -746,6 +746,318 @@ pub extern "C" fn render_frame(frame: u32) {
     ],
   },
 
+  corpus_tree: {
+    title: 'Real Crates — 15-Crate Tree',
+    badge: '15 Crates · 8-Way Parallel',
+    crateName: 'log_analyzer',
+    optLevel: '2',
+    description:
+      'Compiles 14 real crates.io crates from our differential test corpus (memchr, regex-syntax, regex-automata, regex, aho-corasick, hashbrown, foldhash, allocator-api2, equivalent, serde_core, serde, serde_json, itoa, ryu) + this app — 350 Rust files, 8.6 MB source, all 4 Rust editions — in parallel across your Web Workers!',
+    bundleUrl: 'assets/corpus-tree.json.gz',
+    appCrate: {
+      id: 'log_analyzer',
+      name: 'log_analyzer',
+      kind: 'cdylib',
+      edition: '2024',
+      root: 'src/main.rs',
+      deps: ['aho_corasick', 'hashbrown', 'memchr', 'regex', 'serde', 'serde_json'],
+      files: {
+        'src/main.rs': String.raw`//! Real-world 15-crate differential corpus workload compiled 100% in your browser!
+//!
+//! Dependencies compiled from raw crates.io source across parallel Web Workers:
+//!   memchr, aho-corasick, regex-syntax, regex-automata, regex,
+//!   allocator-api2, equivalent, foldhash, hashbrown,
+//!   itoa, ryu, serde_core, serde, serde_json
+//!
+//! Try editing LOG_LINES or the RegexSet patterns below and hit Run (Cmd/Ctrl+Enter):
+//! all 14 crates.io crates hit the content-addressed cache (0 ms) and only this app recompiles!
+
+use std::collections::BTreeMap;
+
+use aho_corasick::AhoCorasick;
+use hashbrown::{HashMap, HashSet};
+use regex::{Regex, RegexSet};
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
+
+const LOG_LINES: usize = 400;
+const SEED: u64 = 0x5eed;
+
+const MODULES: [&str; 6] = [
+    "net::tcp",
+    "net::udp",
+    "store::disk",
+    "store::cache",
+    "app::http",
+    "app::auth",
+];
+const LEVELS: [&str; 4] = ["DEBUG", "INFO", "WARN", "ERROR"];
+const VERBS: [&str; 8] = [
+    "sent",
+    "received",
+    "dropped",
+    "opened",
+    "closed",
+    "rejected",
+    "accepted",
+    "retried",
+];
+const TAGS: [&str; 5] = ["hot", "cold", "retry", "slow", "bulk"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl Serialize for Level {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    line: usize,
+    at: String,
+    level: Level,
+    module: String,
+    verb: String,
+    bytes: u64,
+    peer: Option<String>,
+    millis: f64,
+    tags: Vec<String>,
+}
+
+impl Serialize for Entry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let field_count = if self.peer.is_some() { 9 } else { 8 };
+        let mut st = serializer.serialize_struct("Entry", field_count)?;
+        st.serialize_field("line", &self.line)?;
+        st.serialize_field("at", &self.at)?;
+        st.serialize_field("level", &self.level)?;
+        st.serialize_field("module", &self.module)?;
+        st.serialize_field("verb", &self.verb)?;
+        st.serialize_field("bytes", &self.bytes)?;
+        if let Some(ref peer) = self.peer {
+            st.serialize_field("peer", peer)?;
+        }
+        st.serialize_field("millis", &self.millis)?;
+        st.serialize_field("tags", &self.tags)?;
+        st.end()
+    }
+}
+
+/// Deterministic LCG matching corpus/tree/large.
+struct Sequence(u64);
+
+impl Sequence {
+    fn next(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % bound
+    }
+}
+
+fn log_text(lines: usize, seed: u64) -> String {
+    let mut seq = Sequence(seed);
+    let mut text = String::new();
+    for line in 0..lines {
+        let level = LEVELS[seq.next(4) as usize];
+        let module = MODULES[seq.next(6) as usize];
+        let verb = VERBS[seq.next(8) as usize];
+        let bytes = seq.next(100_000);
+        let millis = seq.next(50_000) as f64 / 7.0;
+        let (hours, minutes, seconds) = (line / 3600 % 24, line / 60 % 60, line % 60);
+        let peer = match seq.next(3) {
+            0 => String::new(),
+            _ => format!(" peer=10.{}.{}.{}", seq.next(3), seq.next(256), seq.next(256)),
+        };
+        let tags: Vec<String> =
+            (0..seq.next(4)).map(|_| format!("#{}", TAGS[seq.next(5) as usize])).collect();
+        text.push_str(&format!(
+            "2026-12-05T{hours:02}:{minutes:02}:{seconds:02}Z {level:5} {module}: {verb} {bytes} bytes in {millis:.3}ms{peer} {}\n",
+            tags.join(" ")
+        ));
+        if seq.next(10) == 0 {
+            text.push_str("   continuation: ünïcödé payload λ → ∞ \u{1F600} error-free\n");
+        }
+    }
+    text
+}
+
+fn level_of(word: &str) -> Level {
+    match word {
+        "DEBUG" => Level::Debug,
+        "INFO" => Level::Info,
+        "WARN" => Level::Warn,
+        _ => Level::Error,
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+fn main() {
+    let text = log_text(LOG_LINES, SEED);
+
+    // 1. Split lines with memchr
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for end in memchr::memchr_iter(b'\n', text.as_bytes()) {
+        lines.push(&text[start..end]);
+        start = end + 1;
+    }
+
+    // 2. Parse structured log lines with named-group regex
+    let line_re = Regex::new(
+        r"^(?P<at>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s+(?P<level>DEBUG|INFO|WARN|ERROR)\s+(?P<module>[a-z]+::[a-z]+):\s+(?P<verb>[a-z]+)\s+(?P<bytes>\d+)\s+bytes\s+in\s+(?P<millis>\d+\.\d+)ms(?:\s+peer=(?P<peer>\d+\.\d+\.\d+\.\d+))?(?P<rest>.*)$",
+    )
+    .expect("valid line regex");
+    let tag_re = Regex::new(r"#([a-z]+)").expect("valid tag regex");
+
+    // 3. Multi-pattern Unicode RegexSet + Aho-Corasick verb scanner + byte regex
+    let pattern_set = RegexSet::new([
+        r"\bERROR\b",
+        r"\bpeer=10\.0\.",
+        r"#retry\b",
+        r"\p{Greek}",
+        r"(?i)error-free",
+    ])
+    .expect("valid RegexSet");
+    let verb_ac = AhoCorasick::new(VERBS).expect("valid AhoCorasick");
+    let lambda_re = regex::bytes::Regex::new("\u{03bb}").expect("valid bytes regex");
+
+    let mut entries = Vec::with_capacity(lines.len());
+    let mut unparsed = 0usize;
+    let mut set_counts = [0usize; 5];
+    let mut verb_counts = [0usize; 8];
+    let mut bytes_by_module: HashMap<String, u64> = HashMap::new();
+    let mut levels: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tags_seen: HashSet<String> = HashSet::new();
+    let mut slowest: Option<(usize, f64)> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        for m in pattern_set.matches(line) {
+            set_counts[m] += 1;
+        }
+        for m in verb_ac.find_iter(line) {
+            verb_counts[m.pattern().as_usize()] += 1;
+        }
+        if let Some(caps) = line_re.captures(line) {
+            let level = level_of(&caps["level"]);
+            let module = caps["module"].to_owned();
+            let bytes: u64 = caps["bytes"].parse().unwrap_or(0);
+            let millis: f64 = caps["millis"].parse().unwrap_or(0.0);
+            let tags: Vec<String> = tag_re
+                .captures_iter(&caps["rest"])
+                .map(|c| {
+                    let tag = c[1].to_owned();
+                    tags_seen.insert(tag.clone());
+                    tag
+                })
+                .collect();
+
+            *bytes_by_module.entry(module.clone()).or_insert(0) += bytes;
+            *levels.entry(level.as_str().to_owned()).or_insert(0) += 1;
+            if slowest.is_none_or(|(_, best)| millis > best) {
+                slowest = Some((idx + 1, millis));
+            }
+
+            entries.push(Entry {
+                line: idx + 1,
+                at: caps["at"].to_owned(),
+                level,
+                module,
+                verb: caps["verb"].to_owned(),
+                bytes,
+                peer: caps.name("peer").map(|m| m.as_str().to_owned()),
+                millis,
+                tags,
+            });
+        } else {
+            unparsed += 1;
+        }
+    }
+
+    // 4. Redact IPv4 peers with Regex::replace_all & count UTF-8 lambdas with regex::bytes
+    let ip_re = Regex::new(r"10\.\d+\.\d+\.\d+").expect("valid ip regex");
+    let redacted = ip_re.replace_all(&text, "10.x.x.x");
+    let lambdas = lambda_re.find_iter(text.as_bytes()).count();
+
+    // 5. Serialize entries with serde + serde_json and round-trip walk via serde_json::Value
+    let json_payload = serde_json::to_string(&entries).expect("serialize entries");
+    let parsed: Value = serde_json::from_str(&json_payload).expect("parse entries JSON");
+    let bytes_in_value: u64 = parsed
+        .as_array()
+        .expect("JSON array")
+        .iter()
+        .map(|item| item["bytes"].as_u64().unwrap_or(0))
+        .sum();
+
+    let (busiest_mod, busiest_bytes) = bytes_by_module
+        .iter()
+        .max_by_key(|&(_, total)| *total)
+        .map(|(m, &b)| (m.clone(), b))
+        .unwrap_or_default();
+    let (slow_line, slow_millis) = slowest.unwrap_or((0, 0.0));
+
+    let mut tag_list: Vec<_> = tags_seen.into_iter().collect();
+    tag_list.sort();
+
+    let summary = serde_json::to_string_pretty(&json!({
+        "busiest_module": busiest_mod,
+        "busiest_bytes": busiest_bytes,
+        "slowest_entry": { "line": slow_line, "millis": (slow_millis * 1000.0).round() / 1000.0 },
+        "avg_bytes_per_entry": (bytes_in_value as f64 / entries.len().max(1) as f64).round(),
+        "levels": levels,
+        "tags": tag_list,
+    }))
+    .expect("pretty summary");
+
+    println!("=== Real 15-Crate Differential Corpus Benchmark (pure browser WASM) ===");
+    println!(
+        "lines={}  parsed={}  continuations={}  greek_lambdas={}",
+        lines.len(),
+        entries.len(),
+        unparsed,
+        lambdas
+    );
+    println!("RegexSet hits      = {set_counts:?}");
+    println!("AhoCorasick verbs  = {verb_counts:?}");
+    println!(
+        "Redacted log       = {} bytes (fnv1a={:016x})",
+        redacted.len(),
+        fnv1a(redacted.as_bytes())
+    );
+    println!(
+        "serde_json payload = {} bytes (fnv1a={:016x}, verified_bytes={bytes_in_value})",
+        json_payload.len(),
+        fnv1a(json_payload.as_bytes())
+    );
+    println!("\n{summary}");
+}
+`,
+      },
+    },
+  },
+
   prism3d: {
     title: 'Prism3D — 4-Crate Reflective Raytracer',
     badge: '4 Crates · 3D Orbit',

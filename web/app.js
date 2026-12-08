@@ -7,6 +7,7 @@ const $ = (id) => document.getElementById(id);
 const presetSelect = $('preset-select');
 const optSelect = $('opt-select');
 const stripSelect = $('strip-select');
+const workersSelect = $('workers-select');
 const runBtn = $('run-btn');
 const runBtnLabel = $('run-btn-label');
 const cleanBtn = $('clean-btn');
@@ -61,7 +62,9 @@ const decoder = new TextDecoder();
 
 // Project state: unified representation as an array of crates (1 crate for single-crate presets, N for workspaces).
 let currentPresetKey = 'elementia';
-let workspaceCrates = []; // [{ id, name, kind, root, deps, files: { path: text } }]
+let workspaceCrates = []; // [{ id, name, kind, edition, root, deps, files, ... }]
+const corpusBundleCache = new Map(); // url -> parsed JSON bundle
+let loadingPresetToken = 0;
 let isMultiCrate = false;
 let activeCrateId = '';
 let activeFilePath = ''; // path relative to active crate
@@ -331,6 +334,7 @@ function renderTimeline(timeline) {
     return;
   }
 
+  const fmtDur = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms} ms`);
   const totalMillis = Math.max(1, timeline.totalMillis);
   const cpuMillis = timeline.cpuMillis || 0;
   const speedup = cpuMillis > 0 ? (cpuMillis / totalMillis).toFixed(2) : '1.00';
@@ -378,8 +382,8 @@ function renderTimeline(timeline) {
 
   timelineOutput.innerHTML = `
     <div class="tl-summary">
-      <div class="tl-stat"><span>Wall Time</span><strong>${totalMillis} ms</strong></div>
-      <div class="tl-stat"><span>Parallelism</span><strong>${speedup}× (${cpuMillis} ms CPU)</strong></div>
+      <div class="tl-stat"><span>Wall Time</span><strong>${fmtDur(totalMillis)}</strong></div>
+      <div class="tl-stat"><span>Parallelism</span><strong>${speedup}× (${fmtDur(cpuMillis)} CPU)</strong></div>
       <div class="tl-stat"><span>.rmeta Pipelined</span><strong>${pipelinedCount} crate${pipelinedCount === 1 ? '' : 's'}</strong></div>
       <div class="tl-stat"><span>Cache Hits</span><strong>${timeline.cacheHits} / ${timeline.totalTasks}</strong></div>
     </div>
@@ -478,22 +482,43 @@ function syncScroll() {
   lineNumbersEl.scrollTop = codeInputEl.scrollTop;
 }
 
+function depLabelList(deps) {
+  return (deps || []).map((d) => (typeof d === 'string' ? d : d.id));
+}
+
 function renderFileList() {
   fileListEl.innerHTML = '';
   sidebarTitleEl.textContent = isMultiCrate ? `WORKSPACE (${workspaceCrates.length} CRATES)` : 'FILES';
 
   for (const crate of workspaceCrates) {
+    const names = Object.keys(crate.files).sort();
     if (isMultiCrate) {
       const hdr = document.createElement('li');
       hdr.className = 'crate-group-header';
-      const st = crateStatuses.get(crate.id) || { status: '' };
+      const st = crateStatuses.get(crate.id) || { status: '', detail: '' };
       const dotCls = `crate-dot${st.status ? ` ${st.status}` : ''}`;
-      const depsText = crate.deps && crate.deps.length > 0 ? `← ${crate.deps.join(', ')}` : crate.kind;
-      hdr.innerHTML = `<span class="crate-group-name"><span class="${dotCls}"></span>${escapeHtml(crate.name)}</span><span class="crate-deps" title="${escapeHtml(depsText)}">${escapeHtml(depsText)}</span>`;
+      const depNames = depLabelList(crate.deps);
+      const depsTip = depNames.length > 0 ? `← ${depNames.join(', ')}` : crate.kind;
+      const rightLabel = crate.version
+        ? `v${crate.version} · ${names.length}f`
+        : depNames.length > 0
+          ? `← ${depNames.join(', ')}`
+          : crate.kind;
+      const chevron = crate.collapsed ? '▸' : '▾';
+      hdr.innerHTML =
+        `<span class="crate-group-name"><span class="crate-chevron">${chevron}</span><span class="${dotCls}"></span>${escapeHtml(crate.name)}</span>` +
+        `<span class="crate-deps" title="${escapeHtml(depsTip)}">${escapeHtml(rightLabel)}</span>`;
+      hdr.addEventListener('click', () => {
+        crate.collapsed = !crate.collapsed;
+        renderFileList();
+      });
       fileListEl.appendChild(hdr);
     }
 
-    const names = Object.keys(crate.files).sort();
+    if (isMultiCrate && crate.collapsed) {
+      continue;
+    }
+
     for (const path of names) {
       const li = document.createElement('li');
       const isActive = crate.id === activeCrateId && path === activeFilePath;
@@ -502,7 +527,7 @@ function renderFileList() {
       label.textContent = path;
       li.appendChild(label);
 
-      if (path !== crate.root) {
+      if (path !== crate.root && !crate.isRegistry) {
         const del = document.createElement('button');
         del.className = 'file-delete';
         del.textContent = '×';
@@ -592,22 +617,100 @@ function renderCanvasTools(preset) {
   }
 }
 
-function loadPreset(key, autoRun = false) {
+async function fetchCorpusBundle(url) {
+  if (corpusBundleCache.has(url)) {
+    return corpusBundleCache.get(url);
+  }
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  }
+  const gzBytes = new Uint8Array(await resp.arrayBuffer());
+  let rawBytes;
+  if (typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('gzip');
+    const stream = new Blob([gzBytes]).stream().pipeThrough(ds);
+    rawBytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  } else {
+    throw new Error('DecompressionStream(gzip) is required to unpack the corpus crate bundle.');
+  }
+  const parsed = JSON.parse(decoder.decode(rawBytes));
+  corpusBundleCache.set(url, parsed);
+  return parsed;
+}
+
+async function loadPreset(key, autoRun = false) {
   const preset = PRESETS[key];
   if (!preset) return;
+  const token = ++loadingPresetToken;
   currentPresetKey = key;
   crateName = preset.crateName;
   crateStatuses = new Map();
 
-  if (preset.crates) {
+  if (preset.bundleUrl && preset.appCrate) {
+    isMultiCrate = true;
+    stopAnimation();
+    renderCanvasTools(preset);
+    clearConsole();
+    setStage('Loading 14 crates.io crates (1.7 MB gz)…');
+    appendLog(`Fetching real crates.io corpus bundle (${preset.bundleUrl})…`, 'info');
+    runBtn.disabled = true;
+    cleanBtn.disabled = true;
+    try {
+      const bundle = await fetchCorpusBundle(preset.bundleUrl);
+      if (token !== loadingPresetToken) return;
+      const appSpec = preset.appCrate;
+      const appCrate = {
+        id: appSpec.id,
+        name: appSpec.name,
+        kind: appSpec.kind,
+        edition: appSpec.edition || '2024',
+        root: appSpec.root,
+        deps: [...(appSpec.deps || [])],
+        files: { ...appSpec.files },
+        collapsed: false,
+        isRegistry: false,
+      };
+      const depCrates = bundle.crates.map((c) => ({
+        id: c.id,
+        name: c.name,
+        version: c.version,
+        kind: c.kind,
+        edition: c.edition,
+        root: c.root,
+        deps: [...(c.deps || [])],
+        cfgs: [...(c.cfgs || [])],
+        check_cfgs: [...(c.check_cfgs || [])],
+        env: (c.env || []).map(([k, v]) => [k, v]),
+        codegen_metadata: c.codegen_metadata || '',
+        cap_lints_allow: Boolean(c.cap_lints_allow),
+        files: { ...c.files },
+        collapsed: true,
+        isRegistry: true,
+      }));
+      workspaceCrates = [appCrate, ...depCrates];
+    } catch (err) {
+      if (token !== loadingPresetToken) return;
+      setStage('Bundle load failed', 'err');
+      appendLog(`Failed to load ${preset.bundleUrl}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      runBtn.disabled = !compilerReady;
+      cleanBtn.disabled = !compilerReady;
+      return;
+    }
+    runBtn.disabled = !compilerReady || compiling;
+    cleanBtn.disabled = !compilerReady || compiling;
+  } else if (preset.crates) {
     isMultiCrate = true;
     workspaceCrates = preset.crates.map((c) => ({
       id: c.id,
       name: c.name,
       kind: c.kind,
+      edition: c.edition || '2024',
       root: c.root,
       deps: [...(c.deps || [])],
       files: { ...c.files },
+      collapsed: false,
+      isRegistry: false,
     }));
   } else {
     isMultiCrate = false;
@@ -616,9 +719,12 @@ function loadPreset(key, autoRun = false) {
         id: preset.crateName,
         name: preset.crateName,
         kind: 'cdylib',
+        edition: preset.edition || '2024',
         root: preset.root,
         deps: [],
         files: { ...preset.files },
+        collapsed: false,
+        isRegistry: false,
       },
     ];
   }
@@ -925,7 +1031,7 @@ worker.onmessage = async (event) => {
       if (bootCompilerSize) bootCompilerSize.textContent = `${formatBytes(compGz)} gz`;
       if (bootSysrootSize) bootSysrootSize.textContent = `${formatBytes(sysGz)} gz`;
       if (bootWorkersInfo) {
-        const workers = Math.min(Math.max(msg.hardwareConcurrency || 4, 2), 6);
+        const workers = Math.min(Math.max(msg.hardwareConcurrency || 4, 2), 8);
         bootWorkersInfo.textContent = `${workers} Web Workers`;
       }
       if (totalGz > 0) {
@@ -945,7 +1051,12 @@ worker.onmessage = async (event) => {
   } else if (msg.type === 'ready') {
     compilerReady = true;
     rustcBadge.textContent = `rustc ${msg.rustVersion} • browser WASM`;
-    workersBadge.textContent = `${msg.workerCount || 1} Web Workers`;
+    const activeW = msg.workerCount || 1;
+    const defW = msg.defaultWorkerCount || activeW;
+    workersBadge.textContent = `${activeW} Web Worker${activeW === 1 ? '' : 's'}`;
+    if (workersSelect && workersSelect.options[0]) {
+      workersSelect.options[0].textContent = `Auto (${defW})`;
+    }
     cacheBadge.textContent = msg.fromCache ? 'Warm Cache API' : 'Cached locally';
     bootOverlay.classList.add('hidden');
     runBtn.disabled = false;
@@ -953,6 +1064,14 @@ worker.onmessage = async (event) => {
     runBtnLabel.textContent = 'Run';
     setStage('Ready', 'ok');
     triggerCompile(false);
+  } else if (msg.type === 'workers-updated') {
+    const activeW = msg.workers || 1;
+    workersBadge.textContent = `${activeW} Web Worker${activeW === 1 ? '' : 's'}`;
+    if (!compiling && compilerReady) {
+      runBtn.disabled = false;
+      cleanBtn.disabled = false;
+      setStage(`Pool: ${activeW} Web Worker${activeW === 1 ? '' : 's'}`, 'ok');
+    }
   } else if (msg.type === 'compile-stage') {
     if (compiling) setStage(msg.text);
   } else if (msg.type === 'crate-status') {
@@ -1039,8 +1158,14 @@ function triggerCompile(fresh = false) {
       id: c.id,
       name: c.name,
       kind: c.kind,
+      edition: c.edition || '2024',
       root: c.root,
       deps: [...c.deps],
+      cfgs: c.cfgs ? [...c.cfgs] : [],
+      check_cfgs: c.check_cfgs ? [...c.check_cfgs] : [],
+      env: c.env ? c.env.map(([k, v]) => [k, v]) : [],
+      codegen_metadata: c.codegen_metadata || '',
+      cap_lints_allow: Boolean(c.cap_lints_allow),
       files: { ...c.files },
     })),
     optLevel: optSelect.value,
@@ -1063,6 +1188,14 @@ optSelect.addEventListener('change', () => {
 });
 stripSelect.addEventListener('change', () => {
   if (compilerReady && !compiling) triggerCompile(false);
+});
+workersSelect.addEventListener('change', () => {
+  if (!compilerReady || compiling) return;
+  const count = Number(workersSelect.value) || 0;
+  runBtn.disabled = true;
+  cleanBtn.disabled = true;
+  setStage(count > 0 ? `Sizing pool to ${count} worker${count === 1 ? '' : 's'}…` : 'Sizing worker pool…');
+  worker.postMessage({ type: 'set-workers', count });
 });
 runBtn.addEventListener('click', () => triggerCompile(false));
 cleanBtn.addEventListener('click', () => triggerCompile(true));
