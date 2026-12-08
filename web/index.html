@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>wasm-rustc — Pure Browser Parallel Rust Compiler</title>
+  <title>Sabi — Pure Browser Parallel Rust Compiler</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <div class="logo-dot"></div>
-      <span class="brand-name">wasm-rustc</span>
-      <span class="pill" id="rustc-badge">rustc 1.100.1 • browser WASM</span>
+      <span class="brand-name">sabi</span>
+      <span class="pill" id="rustc-badge">Rust 1.100.1 compat • browser WASM</span>
     </div>
 
     <div class="toolbar">
@@ -180,10 +180,10 @@
     <div class="boot-card">
       <div class="boot-header">
         <div class="logo-dot"></div>
-        <h2><code>wasm-rustc</code> Browser Playground</h2>
+        <h2><code>Sabi</code> Browser Playground</h2>
       </div>
       <p class="boot-sub">
-        Real <code>rustc 1.100.1</code> + Cranelift (<code>emit.wasm</code> Opt+LTO) + Wild linker running 100% client-side with multi-crate <code>.rmeta</code> pipelining across parallel Web Workers.
+        Independent pure-WebAssembly Rust compiler built on upstream Rust 1.100.1 sources + Cranelift (<code>emit.wasm</code> Opt+LTO) + Wild linker, running 100% client-side across parallel Web Workers.
       </p>
 
       <div id="boot-optin" class="boot-optin hidden">
@@ -197,7 +197,7 @@
           ▶ Load Compiler (~62 MB, cached locally)
         </button>
         <div class="boot-note">
-          Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+).
+          Requires WebAssembly Exception Handling (Chrome/Edge 137+, Firefox 131+, Safari 18.4+). Independent project; not affiliated with the Rust Foundation.
         </div>
       </div>
 

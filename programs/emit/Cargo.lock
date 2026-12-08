@@ -317,6 +317,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "357703d41365b4b27c590e3ed91eabb1b663f07c4c084095e60cbed4362dff0d"
 
 [[package]]
+name = "sabi-digest"
+version = "0.1.0"
+
+[[package]]
+name = "sabi-emit"
+version = "0.1.0"
+dependencies = [
+ "clif-to-wasm",
+ "cranelift-codegen",
+ "cranelift-module",
+ "cranelift-reader",
+ "sabi-digest",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -387,21 +402,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
 dependencies = [
  "leb128fmt",
-]
-
-[[package]]
-name = "wasm-rustc-digest"
-version = "0.1.0"
-
-[[package]]
-name = "wasm-rustc-emit"
-version = "0.1.0"
-dependencies = [
- "clif-to-wasm",
- "cranelift-codegen",
- "cranelift-module",
- "cranelift-reader",
- "wasm-rustc-digest",
 ]
 
 [[package]]

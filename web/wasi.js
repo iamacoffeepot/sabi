@@ -296,7 +296,7 @@ export class WasiInstance {
         },
 
         clock_time_get(_id, _precision, timePtr) {
-          // Fixed deterministic clock matching wasm-rustc-wasi.
+          // Fixed deterministic clock matching sabi-wasi.
           self.view().setBigUint64(timePtr, 1_700_000_000_000_000_000n, true);
           return ERRNO.SUCCESS;
         },

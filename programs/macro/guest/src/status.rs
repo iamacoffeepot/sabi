@@ -16,6 +16,6 @@ pub const NO_SUCH_MACRO: i32 = 41;
 pub const BROKEN_CONVERSATION: i32 = 42;
 
 pub fn fail(status: i32, reason: fmt::Arguments<'_>) -> ! {
-    eprintln!("wasm-rustc-macro-guest: {reason}");
+    eprintln!("sabi-macro-guest: {reason}");
     process::exit(status)
 }

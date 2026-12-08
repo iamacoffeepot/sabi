@@ -51,10 +51,10 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
         MODULE_CODEGEN_FLAG.to_owned(),
         PROGRAM_TARGET_FEATURES.to_owned(),
         format!("-Ccodegen-units={MODULE_CODEGEN_UNITS}"),
-        "-Cmetadata=wasm-rustc-1".to_owned(),
+        "-Cmetadata=sabi-1".to_owned(),
         format!("--remap-path-prefix=rust/=/rustc-dev/{commit}/"),
-        format!("--remap-path-prefix={}=/wasm-rustc", root.display()),
-        format!("--remap-path-prefix={}=/wasm-rustc-build", target_dir.display()),
+        format!("--remap-path-prefix={}=/sabi", root.display()),
+        format!("--remap-path-prefix={}=/sabi-build", target_dir.display()),
         format!("--remap-path-prefix={}/lib/rustlib/src/rust=/rustc/{commit}", unwind_sysroot.display()),
     ];
 
@@ -95,7 +95,7 @@ pub fn build(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstre
             "--target",
             "wasm32-wasip1",
             "-p",
-            "wasm-rustc-analyse-driver",
+            "sabi-analyse-driver",
             "--bin",
             "analyse",
         ])

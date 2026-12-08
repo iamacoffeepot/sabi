@@ -1,6 +1,6 @@
 //! Trial (team macro-interp): a macro program run by an interpreter that is linked into analyse.
 //!
-//! `wasm-rustc-macro-relay` is written against two small traits and knows nothing of what runs a macro program.
+//! `sabi-macro-relay` is written against two small traits and knows nothing of what runs a macro program.
 //! `rp-macro-hosted` gives it team harness's hosts, which run the program outside analyse: a process natively, the
 //! runner's `rp_macro_host` imports for an analyse that is a module. This crate is a third host, which runs the
 //! program inside analyse, so that analyse as a module imports nothing beyond preview 1 and can load where a
@@ -11,7 +11,7 @@
 //! other hosts. What is new is only where the macro program's instructions are executed.
 //!
 //! - [`pipes`]: the program's standard input and output, as byte queues in this process.
-//! - [`preview1`]: `wasi_snapshot_preview1` for the interpreted program, answered by team harness's `wasm-rustc-wasi`.
+//! - [`preview1`]: `wasi_snapshot_preview1` for the interpreted program, answered by team harness's `sabi-wasi`.
 //! - [`instance`]: one instance of a program, run until it waits for input or stops.
 //! - [`session`]: the relay's two traits over an instance, with the conversation's rules from `rp-macro-host`.
 //! - [`stored`]: a macro program's bytes, from what analyse can read.

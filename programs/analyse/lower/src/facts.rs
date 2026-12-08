@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::iter;
 
-use wasm_rustc_contracts::{DebugUnit, WasmImport};
+use sabi_contracts::{DebugUnit, WasmImport};
 use rustc_codegen_cranelift::debuginfo;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};

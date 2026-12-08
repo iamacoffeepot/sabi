@@ -2,7 +2,7 @@
 //! prints what the pass removed as `key=value` words on one line.
 
 use std::time::Instant;
-use wasm_rustc_link_fold::Folded;
+use sabi_link_fold::Folded;
 
 fn main() -> Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -12,7 +12,7 @@ fn main() -> Result<(), String> {
     let module = std::fs::read(input).map_err(|error| format!("{input}: {error}"))?;
 
     let started = Instant::now();
-    let folded = wasm_rustc_link_fold::fold(&module);
+    let folded = sabi_link_fold::fold(&module);
     let micros = started.elapsed().as_micros();
 
     match folded {

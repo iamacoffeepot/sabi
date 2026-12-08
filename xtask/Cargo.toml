@@ -6,9 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
-wasm-rustc-contracts.workspace = true
-wasm-rustc-digest.workspace = true
-wasm-rustc-store.workspace = true
+sabi-contracts.workspace = true
+sabi-digest.workspace = true
+sabi-store.workspace = true
 
 [lints]
 workspace = true

@@ -2,7 +2,7 @@
 # patched copy of the pinned rustc source behind factory/rust, for wasm32-wasip1 (the program) and for the native
 # host (the development tools). Each `extern crate rustc_*` line in src/lib.rs has a path dependency here.
 [package]
-name = "wasm-rustc-analyse-driver"
+name = "sabi-analyse-driver"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -12,7 +12,7 @@ workspace = "../../../factory"
 build = "rust-version.rs"
 
 [lib]
-name = "wasm_rustc_analyse_driver"
+name = "sabi_analyse_driver"
 path = "src/lib.rs"
 
 # The program: the run contract's fixed directories and nothing else.
@@ -26,16 +26,16 @@ name = "analyse-native"
 path = "src/bin/analyse-native/main.rs"
 
 [dependencies]
-wasm-rustc-analyse-lower = { path = "../lower" }
+sabi-analyse-lower = { path = "../lower" }
 # Contracts v1 and the program side of the run contract, from team harness. Both are free of third-party crates.
-wasm-rustc-contracts = { path = "../../../crates/wasm-rustc-contracts" }
-wasm-rustc-program = { path = "../../../crates/wasm-rustc-program" }
+sabi-contracts = { path = "../../../crates/sabi-contracts" }
+sabi-program = { path = "../../../crates/sabi-program" }
 # `extern crate rustc_driver;` in src/lib.rs means "the library the compiler lives in". In a program that is the
 # crate that completes the compiler crates at the proc macro hole (0001): team macro's relay, which runs a macro
 # program through team harness's hosts (the runner's `rp_macro_host` imports in the module, `rp-macro-host`
 # natively). So the module instantiates only under `rp-run`. Named here by team analyse-host on the coordinator's
 # order (teams/analyse-lower/inbox/analyse-host-manifests-and-metadata.md).
-rustc_driver = { package = "wasm-rustc-macro-bridge", path = "../../macro/bridge" }
+rustc_driver = { package = "sabi-macro-bridge", path = "../../macro/bridge" }
 rustc_attr_parsing = { path = "../../../factory/rust/compiler/rustc_attr_parsing" }
 rustc_codegen_ssa = { path = "../../../factory/rust/compiler/rustc_codegen_ssa" }
 rustc_data_structures = { path = "../../../factory/rust/compiler/rustc_data_structures" }

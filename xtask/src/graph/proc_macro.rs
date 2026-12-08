@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use wasm_rustc_contracts::Module;
-use wasm_rustc_store::Store;
+use sabi_contracts::Module;
+use sabi_store::Store;
 
 use super::cargo::{CargoGraph, base_package_env, crate_ident, escape_cfg_value, run_capture};
 use super::json::quote_str;
@@ -134,8 +134,8 @@ pub fn build_proc_macros(
         }
 
         let mut cmd = Command::new(&macro_script);
-        cmd.env("WASM_RUSTC_STORE", store.root())
-            .env("WASM_RUSTC_MACRO_WORK", pm_work.join("build"))
+        cmd.env("SABI_STORE", store.root())
+            .env("SABI_MACRO_WORK", pm_work.join("build"))
             .arg(&cname)
             .arg(&unit.src_path)
             .arg(&unit.edition)

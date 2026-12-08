@@ -1,4 +1,4 @@
-//! `wasi_snapshot_preview1` for an interpreted macro program. Every call is answered by team harness's `wasm-rustc-wasi`,
+//! `wasi_snapshot_preview1` for an interpreted macro program. Every call is answered by team harness's `sabi-wasi`,
 //! the code that answers the same calls under `rp-run macro`, so the program sees the same world in both places:
 //! no directories, one argument, an empty environment, a fixed clock, fixed random bytes.
 //!
@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use wasm_rustc_wasi::{SliceMemory, Wasi, calls};
+use sabi_wasi::{SliceMemory, Wasi, calls};
 use wasmi::errors::HostError;
 use wasmi::{Caller, Error, Extern, Linker};
 
@@ -101,7 +101,7 @@ pub fn linker(engine: &wasmi::Engine) -> Result<Linker<World>, Error> {
             let (memory, world) = split(&mut caller)?;
             let errno = read.answer(memory, world);
 
-            // Only standard input is read through the queue, and `wasm-rustc-wasi` reads it once per call, so a noted
+            // Only standard input is read through the queue, and `sabi-wasi` reads it once per call, so a noted
             // empty read is this call's and nothing was taken: the same call is answered again on resumption.
             if world.input.take_starved() {
                 return Err(Error::host(Leave::Waiting(read)));

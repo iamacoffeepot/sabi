@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 use crate::build_web::gzip_bytes;
 use crate::graph::json::{self, Value};
@@ -114,7 +114,7 @@ pub fn build(root: &Path) -> Result<PathBuf, String> {
     }
 
     let bundle = Value::Object(vec![
-        ("schema".to_owned(), Value::Text("wasm_rustc.web_corpus.v1".to_owned())),
+        ("schema".to_owned(), Value::Text("sabi.web_corpus.v1".to_owned())),
         ("source".to_owned(), Value::Text("corpus/tree/large".to_owned())),
         ("target".to_owned(), Value::Text(TARGET_TRIPLE.to_owned())),
         ("crate_count".to_owned(), Value::Number(crate_entries.len().to_string())),

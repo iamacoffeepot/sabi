@@ -6,9 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use wasm_rustc_digest::Digest;
-use wasm_rustc_macro_abi::mirror::RunClient;
-use wasm_rustc_macro_relay::slots;
+use sabi_digest::Digest;
+use sabi_macro_abi::mirror::RunClient;
+use sabi_macro_relay::slots;
 
 use crate::session::InterpretedProgram;
 use crate::stored;

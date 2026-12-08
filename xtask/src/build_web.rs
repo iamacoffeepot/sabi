@@ -2,7 +2,7 @@
 //!
 //! Output directory: `build/web/`
 //! - `index.html`, `style.css`, `app.js`, `worker.js`, `wasi.js`, `examples.js`
-//! - `assets/codec.wasm` (`wasm-rustc-web` artifact codec + BLAKE3)
+//! - `assets/codec.wasm` (`sabi-web` artifact codec + BLAKE3)
 //! - `assets/{analyse,emit,link}.wasm.gz` (gzipped compiler modules)
 //! - `assets/sysroot.bundle.gz` (gzipped `wasm32-unknown-unknown` stdlib artifact bundle)
 //! - `assets/manifest.json` (digests, sizes, and active Rust version)
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use wasm_rustc_digest::Digest;
-use wasm_rustc_store::Store;
+use sabi_digest::Digest;
+use sabi_store::Store;
 
 use crate::build::rustc_stdout;
 use crate::build_web_corpus;
@@ -33,8 +33,8 @@ pub fn build(root: &Path) -> Result<(), String> {
     let release = field(&verbose, "release")?;
     let commit = field(&verbose, "commit-hash")?;
 
-    // 1. Build `crates/wasm-rustc-web` for `wasm32-unknown-unknown`.
-    let _ = writeln!(io::stdout(), "==> building browser codec (wasm-rustc-web)");
+    // 1. Build `crates/sabi-web` for `wasm32-unknown-unknown`.
+    let _ = writeln!(io::stdout(), "==> building browser codec (sabi-web)");
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     run_checked(
         Command::new(&cargo).current_dir(root).args([
@@ -43,11 +43,11 @@ pub fn build(root: &Path) -> Result<(), String> {
             "--target",
             "wasm32-unknown-unknown",
             "-p",
-            "wasm-rustc-web",
+            "sabi-web",
         ]),
-        "cargo build wasm-rustc-web",
+        "cargo build sabi-web",
     )?;
-    let codec_src = root.join("target/wasm32-unknown-unknown/release/wasm_rustc_web.wasm");
+    let codec_src = root.join("target/wasm32-unknown-unknown/release/sabi_web.wasm");
     let codec_dst = assets_dir.join("codec.wasm");
     fs::copy(&codec_src, &codec_dst)
         .map_err(|error| format!("cannot copy {} to {}: {error}", codec_src.display(), codec_dst.display()))?;
@@ -128,8 +128,8 @@ pub fn build(root: &Path) -> Result<(), String> {
 fn build_sysroot_bundle(root: &Path, assets_dir: &Path, commit: &str) -> Result<(String, u64, u64, usize), String> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     run_checked(
-        Command::new(&cargo).current_dir(root).args(["build", "--release", "-p", "wasm-rustc-sysroot"]),
-        "cargo build wasm-rustc-sysroot",
+        Command::new(&cargo).current_dir(root).args(["build", "--release", "-p", "sabi-sysroot"]),
+        "cargo build sabi-sysroot",
     )?;
 
     let sysroot_root = PathBuf::from(rustc_stdout(&["--print", "sysroot"])?);
@@ -137,20 +137,20 @@ fn build_sysroot_bundle(root: &Path, assets_dir: &Path, commit: &str) -> Result<
     let store_dir = root.join("build/web-sysroot-store");
     fs::create_dir_all(&store_dir).map_err(|error| format!("cannot create {}: {error}", store_dir.display()))?;
 
-    let packer = root.join("target/release/wasm-rustc-sysroot");
+    let packer = root.join("target/release/sabi-sysroot");
     let output = Command::new(&packer)
-        .env("WASM_RUSTC_STORE", &store_dir)
+        .env("SABI_STORE", &store_dir)
         .arg(&target_libs)
         .output()
         .map_err(|error| format!("cannot run {}: {error}", packer.display()))?;
     if !output.status.success() {
-        return Err(format!("wasm-rustc-sysroot failed: {}", String::from_utf8_lossy(&output.stderr)));
+        return Err(format!("sabi-sysroot failed: {}", String::from_utf8_lossy(&output.stderr)));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let library_set_hex = stdout
         .split_whitespace()
         .find_map(|word| word.strip_prefix("library_set="))
-        .ok_or_else(|| format!("wasm-rustc-sysroot missing library_set=: {stdout}"))?
+        .ok_or_else(|| format!("sabi-sysroot missing library_set=: {stdout}"))?
         .to_owned();
     let library_set_digest =
         Digest::from_hex(&library_set_hex).ok_or_else(|| format!("invalid digest: {library_set_hex}"))?;

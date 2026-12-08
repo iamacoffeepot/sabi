@@ -19,8 +19,8 @@ mod transport;
 use std::process;
 
 use proc_macro::bridge::client::Client;
-use wasm_rustc_macro_abi::mirror::{self, BridgeConfig, Buffer, Closure};
-use wasm_rustc_macro_abi::step::{MacroStep, TokensReply};
+use sabi_macro_abi::mirror::{self, BridgeConfig, Buffer, Closure};
+use sabi_macro_abi::step::{MacroStep, TokensReply};
 
 /// Runs one expansion and ends the program. `declarations` is the macro crate's table, in source order.
 pub fn run(declarations: &[Client]) -> ! {

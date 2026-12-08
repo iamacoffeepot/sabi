@@ -14,7 +14,7 @@ cranelift-codegen = { version = "0", default-features = false, features = ["std"
 cranelift-module = { version = "0", default-features = false, features = ["std"] }
 cranelift-reader = { version = "0" }
 clif-to-wasm = { path = "vendor/clif-to-wasm", features = ["module"] }
-wasm-rustc-digest = { path = "vendor/wasm-rustc-digest" }
+sabi-digest = { path = "vendor/sabi-digest" }
 
 [profile.dev]
 opt-level = 1

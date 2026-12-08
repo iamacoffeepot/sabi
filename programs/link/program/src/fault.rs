@@ -1,6 +1,6 @@
 //! Why a run produced no result.
 
-use wasm_rustc_program::ProgramError;
+use sabi_program::ProgramError;
 use std::fmt;
 
 /// A fault of the attempt, as against a link the linker refused, which is a result.

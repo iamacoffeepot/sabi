@@ -28,8 +28,8 @@ use rustc_codegen_ssa::back::metadata::DefaultMetadataLoader;
 use rustc_data_structures::owned_slice::{OwnedSlice, slice_owned};
 use rustc_metadata::creader::{MetadataLoader, MetadataLoaderDyn};
 use rustc_target::spec::Target;
-use wasm_rustc_contracts::{CrateMetadata, DecodeError, Digest, Kind, LibrarySet, Ref, TAG_BYTES, tag_of, unframe};
-use wasm_rustc_program::{ProgramError, Run};
+use sabi_contracts::{CrateMetadata, DecodeError, Digest, Kind, LibrarySet, Ref, TAG_BYTES, tag_of, unframe};
+use sabi_program::{ProgramError, Run};
 
 /// The panic payload of a store read that failed inside the compiler.
 pub struct StoreFault(pub ProgramError);

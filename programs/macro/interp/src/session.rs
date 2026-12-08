@@ -10,10 +10,10 @@ use std::io::{self, Read, Write};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use wasm_rustc_macro_abi::step::{MacroStep, TokensRequest, frame};
+use sabi_macro_abi::step::{MacroStep, TokensRequest, frame};
 use crate::framing::{Conversation, MacroFault};
-use wasm_rustc_macro_relay::host::{Fault, MacroProgram, Session};
-use wasm_rustc_wasi::{Files, Wasi};
+use sabi_macro_relay::host::{Fault, MacroProgram, Session};
+use sabi_wasi::{Files, Wasi};
 use wasmi::{Linker, Module};
 
 use crate::instance::{self, EXPANSION_FUEL, Ran, Running, Stopped};
@@ -156,7 +156,7 @@ impl InterpretedSession {
 /// The variable that names the file a native analyse appends each expansion's spent fuel to, one
 /// `fuel-spent units=<n>` line when the program stops. A development setting, like `RP_MACRO_MEASURED`.
 #[cfg(not(target_arch = "wasm32"))]
-pub const FUEL_REPORT_VARIABLE: &str = "WASM_RUSTC_MACRO_FUEL_MEASURED";
+pub const FUEL_REPORT_VARIABLE: &str = "SABI_MACRO_FUEL_MEASURED";
 
 #[cfg(not(target_arch = "wasm32"))]
 fn report_fuel(units: u64) {

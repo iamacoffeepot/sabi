@@ -30,7 +30,7 @@
 //! An `environment` line is `<name>=<value>`; the lines may come in any order and are sorted by name, as the
 //! artifact holds them. A `flag` line sets one of the fields that are true or false: `version`, `verbose`, `help`, `test`. Empty lines and lines that begin with `#` are skipped.
 
-use wasm_rustc_contracts::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
+use sabi_contracts::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
 
 pub fn parse(text: &str) -> Result<Options, String> {
     let mut options = Options {

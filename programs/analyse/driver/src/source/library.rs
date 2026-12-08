@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use wasm_rustc_contracts::{Blob, Ref};
+use sabi_contracts::{Blob, Ref};
 
 use super::normalize;
 

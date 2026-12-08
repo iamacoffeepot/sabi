@@ -22,8 +22,8 @@ mod streams;
 use std::path::{Path, PathBuf};
 use std::{fmt, fs, io};
 
-use wasm_rustc_contracts::{AnalyseInput, LibrarySet};
-use wasm_rustc_program::{ProgramError, Run};
+use sabi_contracts::{AnalyseInput, LibrarySet};
+use sabi_program::{ProgramError, Run};
 
 pub use self::arguments::{Refused, arguments, format_arguments};
 #[cfg(rp_fills)]

@@ -1,6 +1,6 @@
 //! Native development front for the analyse program.
 //!
-//! The program itself is `wasm_rustc_analyse_driver::program::run`: it reads `in/input` and `store/` and writes `out/`. This
+//! The program itself is `sabi_analyse_driver::program::run`: it reads `in/input` and `store/` and writes `out/`. This
 //! binary runs that natively against a prepared directory, because the native loop is fast, and has the small
 //! tools around it: packing a source directory into such a run directory, and unpacking a result into loose files.
 //!
@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fs};
 
-use wasm_rustc_analyse_driver::program;
-use wasm_rustc_program::Run;
+use sabi_analyse_driver::program;
+use sabi_program::Run;
 
 const USAGE: &str = "usage:
   analyse-native pack --tree <dir> [--include <prefix>] --root <tree path> --options <file> [--store <dir> --library-set <digest>] [--libraries <name>=<run dir>,...] --run <dir>

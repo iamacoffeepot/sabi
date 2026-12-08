@@ -24,7 +24,7 @@ mod settings;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match run::run(&wasm_rustc_program::Run::contract()) {
+    match run::run(&sabi_program::Run::contract()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(fault) => {
             eprintln!("link: fault: {fault}");

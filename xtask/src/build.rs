@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 use crate::build_analyse;
 use crate::build_sysroot;
@@ -84,11 +84,7 @@ fn build_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     let target_dir = emit_dir.join("target");
     let rustflags = format!("{} {PROGRAM_TARGET_FEATURES}", deterministic_rustflags(root, &emit_dir, &target_dir)?);
 
-    run_wasm_cargo(
-        &emit_dir,
-        &rustflags,
-        &["build", "--release", "--target", "wasm32-wasip1", "-p", "wasm-rustc-emit"],
-    )?;
+    run_wasm_cargo(&emit_dir, &rustflags, &["build", "--release", "--target", "wasm32-wasip1", "-p", "sabi-emit"])?;
 
     let built = target_dir.join("wasm32-wasip1/release/emit.wasm");
     stage_program(root, "emit", &built)
@@ -100,11 +96,7 @@ fn build_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String, Upstr
     let target_dir = link_dir.join("target");
     let rustflags = format!("{} {PROGRAM_TARGET_FEATURES}", deterministic_rustflags(root, &link_dir, &target_dir)?);
 
-    run_wasm_cargo(
-        &link_dir,
-        &rustflags,
-        &["build", "--release", "--target", "wasm32-wasip1", "-p", "wasm-rustc-link"],
-    )?;
+    run_wasm_cargo(&link_dir, &rustflags, &["build", "--release", "--target", "wasm32-wasip1", "-p", "sabi-link"])?;
 
     let built = target_dir.join("wasm32-wasip1/release/link.wasm");
     stage_program(root, "link", &built)
@@ -148,8 +140,8 @@ pub fn deterministic_rustflags(root: &Path, workspace: &Path, target_dir: &Path)
         .ok_or_else(|| "rustc -vV output missing `commit-hash:` line".to_owned())?;
 
     let mut flags = vec![
-        format!("--remap-path-prefix={}=/wasm-rustc", root.display()),
-        format!("--remap-path-prefix={}=/wasm-rustc-build", target_dir.display()),
+        format!("--remap-path-prefix={}=/sabi", root.display()),
+        format!("--remap-path-prefix={}=/sabi-build", target_dir.display()),
         format!("--remap-path-prefix={sysroot}/lib/rustlib/src/rust=/rustc/{commit}"),
     ];
     for dir in registry_source_dirs(workspace, &[])? {

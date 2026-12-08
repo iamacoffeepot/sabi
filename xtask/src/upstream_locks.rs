@@ -1,6 +1,6 @@
 //! The recorded dependency closure of every pinned crates.io crate (`upstream-locks/<name>.lock`).
 //!
-//! A pinned crate's `.crate` archive is fetched through a throwaway cargo project, `wasm-rustc-fetch`, whose only
+//! A pinned crate's `.crate` archive is fetched through a throwaway cargo project, `sabi-fetch`, whose only
 //! dependency is that crate at its exact version. Its `Cargo.lock` is recorded here, as cargo writes it: the pinned
 //! crate and every package it depends on, each at an exact version with its checksum. The fetch copies the recorded
 //! lock into the project and runs `cargo fetch --locked`, so cargo has nothing to add and downloads nothing that is
@@ -41,7 +41,7 @@ fn write_manifest(dir: &Path, entry: &CrateUpstream) -> Result<(), String> {
     fs::write(
         dir.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"wasm-rustc-fetch\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+            "[package]\nname = \"sabi-fetch\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
              [workspace]\n\n[dependencies]\n{} = \"={}\"\n",
             entry.package, entry.version
         ),

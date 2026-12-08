@@ -3421,7 +3421,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wasm-rustc-analyse-driver"
+name = "sabi-analyse-driver"
 version = "0.0.0"
 dependencies = [
  "rustc_attr_parsing",
@@ -3442,14 +3442,14 @@ dependencies = [
  "rustc_target",
  "rustc_type_ir",
  "simd-adler32",
- "wasm-rustc-analyse-lower",
- "wasm-rustc-contracts",
- "wasm-rustc-macro-bridge",
- "wasm-rustc-program",
+ "sabi-analyse-lower",
+ "sabi-contracts",
+ "sabi-macro-bridge",
+ "sabi-program",
 ]
 
 [[package]]
-name = "wasm-rustc-analyse-lower"
+name = "sabi-analyse-lower"
 version = "0.0.0"
 dependencies = [
  "cranelift-codegen",
@@ -3464,77 +3464,77 @@ dependencies = [
  "rustc_middle",
  "rustc_session",
  "rustc_span",
- "wasm-rustc-contracts",
+ "sabi-contracts",
 ]
 
 [[package]]
-name = "wasm-rustc-contracts"
+name = "sabi-contracts"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-digest",
+ "sabi-digest",
 ]
 
 [[package]]
-name = "wasm-rustc-digest"
+name = "sabi-digest"
 version = "0.1.0"
 
 [[package]]
-name = "wasm-rustc-macro-abi"
+name = "sabi-macro-abi"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
+ "sabi-contracts",
 ]
 
 [[package]]
-name = "wasm-rustc-macro-bridge"
+name = "sabi-macro-bridge"
 version = "0.0.0"
 dependencies = [
  "rustc_proc_macro",
  "rustc_span",
- "wasm-rustc-macro-abi",
- "wasm-rustc-macro-interp",
+ "sabi-macro-abi",
+ "sabi-macro-interp",
 ]
 
 [[package]]
-name = "wasm-rustc-macro-interp"
+name = "sabi-macro-interp"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
- "wasm-rustc-macro-abi",
- "wasm-rustc-macro-relay",
- "wasm-rustc-program",
- "wasm-rustc-store",
- "wasm-rustc-wasi",
+ "sabi-contracts",
+ "sabi-digest",
+ "sabi-macro-abi",
+ "sabi-macro-relay",
+ "sabi-program",
+ "sabi-store",
+ "sabi-wasi",
  "wasmi",
  "wasmparser 0.228.0",
 ]
 
 [[package]]
-name = "wasm-rustc-macro-relay"
+name = "sabi-macro-relay"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-macro-abi",
+ "sabi-macro-abi",
 ]
 
 [[package]]
-name = "wasm-rustc-program"
+name = "sabi-program"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
+ "sabi-contracts",
+ "sabi-digest",
 ]
 
 [[package]]
-name = "wasm-rustc-store"
+name = "sabi-store"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
+ "sabi-contracts",
+ "sabi-digest",
 ]
 
 [[package]]
-name = "wasm-rustc-wasi"
+name = "sabi-wasi"
 version = "0.1.0"
 
 [[package]]

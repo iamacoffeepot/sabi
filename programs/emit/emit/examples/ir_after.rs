@@ -4,8 +4,8 @@
 //! steps after the one whose output is wanted. One function follows another, each under a line with its name.
 
 use std::process::ExitCode;
-use wasm_rustc_emit::object::bodies;
-use wasm_rustc_emit::unit_ir;
+use sabi_emit::object::bodies;
+use sabi_emit::unit_ir;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

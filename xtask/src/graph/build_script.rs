@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 use super::cargo::{
     CargoGraph, CargoUnit, HostRustc, PackageInfo, base_package_env, crate_ident, escape_cfg_value, run_capture,

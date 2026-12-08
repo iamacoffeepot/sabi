@@ -1,4 +1,4 @@
-//! The `UnitIr` artifact kind, `wasm_rustc.unit_ir.v1`, as `contracts/README.md` lays it out: one codegen unit stopped at
+//! The `UnitIr` artifact kind, `sabi.unit_ir.v1`, as `contracts/README.md` lays it out: one codegen unit stopped at
 //! Cranelift IR.
 //!
 //! The types mirror the page field for field. `decode` and `encode` are written from the page alone, so this crate
@@ -10,11 +10,11 @@ mod encode;
 pub use decode::{DecodeError, decode};
 pub use encode::encode;
 
-/// The eight bytes that begin an `wasm_rustc.unit_ir.v1` artifact: FNV-1a of the kind name, little-endian.
-pub const UNIT_IR_TAG: [u8; 8] = 0x254e_9291_8b58_1062_u64.to_le_bytes();
+/// The eight bytes that begin an `sabi.unit_ir.v1` artifact: FNV-1a of the kind name, little-endian.
+pub const UNIT_IR_TAG: [u8; 8] = 0x8e0f_d27b_d504_2099_u64.to_le_bytes();
 
-/// The eight bytes that begin an `wasm_rustc.object.v1` artifact.
-pub const OBJECT_TAG: [u8; 8] = 0x37a2_6a9c_b958_d7e9_u64.to_le_bytes();
+/// The eight bytes that begin an `sabi.object.v1` artifact.
+pub const OBJECT_TAG: [u8; 8] = 0xd7c8_1ab9_e9b9_53f8_u64.to_le_bytes();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitIr {

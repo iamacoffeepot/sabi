@@ -1,5 +1,5 @@
 # Pinned upstream sources for Rust 1.100.1.
-# Every upstream repository or crates.io crate patched by `wasm-rustc` is pinned here.
+# Every upstream repository or crates.io crate patched by `sabi` is pinned here.
 
 [rust]
 kind = "git"

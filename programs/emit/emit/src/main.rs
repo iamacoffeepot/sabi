@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 #[cfg(target_arch = "wasm32")]
 #[global_allocator]
-static ALLOCATOR: wasm_rustc_emit::alloc::WasmSlabAlloc = wasm_rustc_emit::alloc::WasmSlabAlloc::new();
+static ALLOCATOR: sabi_emit::alloc::WasmSlabAlloc = sabi_emit::alloc::WasmSlabAlloc::new();
 
 const INPUT_PATH: &str = "/in/input";
 const RESULT_PATH: &str = "/out/result";
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let input = std::fs::read(INPUT_PATH).map_err(|error| format!("cannot read {INPUT_PATH}: {error}"))?;
-    let output = wasm_rustc_emit::run(&input).map_err(|error| format!("input: {error}"))?;
+    let output = sabi_emit::run(&input).map_err(|error| format!("input: {error}"))?;
 
     for staged in &output.staged {
         let path = format!("{STAGED_DIRECTORY}/{}", staged.name);

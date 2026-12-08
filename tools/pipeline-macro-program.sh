@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a proc-macro crate as a standalone wasm32-wasip1 program purely through wasm-rustc-pipe.
+# Build a proc-macro crate as a standalone wasm32-wasip1 program purely through sabi-pipe.
 set -euo pipefail
 
 usage() {
@@ -14,14 +14,14 @@ edition=$3
 shift 3
 
 repo_root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
-pipe="$repo_root/target/release/wasm-rustc-pipe"
-store_tool="$repo_root/target/release/wasm-rustc-store"
-sysroot_tool="$repo_root/target/release/wasm-rustc-sysroot"
-export WASM_RUSTC_PIPE="$pipe"
+pipe="$repo_root/target/release/sabi-pipe"
+store_tool="$repo_root/target/release/sabi-store"
+sysroot_tool="$repo_root/target/release/sabi-sysroot"
+export SABI_PIPE="$pipe"
 
 programs=""
-work="${WASM_RUSTC_MACRO_WORK:-$repo_root/build/verify/macro/$crate}"
-guest_panic="${WASM_RUSTC_MACRO_PANIC:-unwind}"
+work="${SABI_MACRO_WORK:-$repo_root/build/verify/macro/$crate}"
+guest_panic="${SABI_MACRO_PANIC:-unwind}"
 library_groups=()
 entry_externs=()
 environment=()
@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$programs" ] || { echo "pipeline-macro-program.sh: --programs is required" >&2; exit 2; }
-[ -n "${WASM_RUSTC_STORE:-}" ] || { echo "pipeline-macro-program.sh: WASM_RUSTC_STORE is required" >&2; exit 2; }
+[ -n "${SABI_STORE:-}" ] || { echo "pipeline-macro-program.sh: SABI_STORE is required" >&2; exit 2; }
 
 wasm_target="wasm32-wasip1"
 host_sysroot=$(rustc --print sysroot)
@@ -90,7 +90,7 @@ crates() {
 for ((at = 0; at < ${#library_groups[@]}; at += 2)); do
   crates "libraries-$((at / 2))" "${library_groups[at]}" "${library_groups[at + 1]}" -u RUSTC_BOOTSTRAP
 done
-crates guest "$repo_root/programs/macro/guest" wasm-rustc-macro-guest RUSTC_BOOTSTRAP=1
+crates guest "$repo_root/programs/macro/guest" sabi-macro-guest RUSTC_BOOTSTRAP=1
 
 # The source tree is the root's directory (its parent when that is `src/`) unless `--source-dir` names one that
 # holds the root: a tests/ui auxiliary is compiled from the test's directory as `auxiliary/<file>.rs`, as native
@@ -121,13 +121,13 @@ grep -c '^emitted objects=' "$log" >/dev/null || stop macro-crate "$log"
 
 analysed=$(sed -n 's/^ran program=analyse .* result=\([0-9a-f]*\) .*/\1/p' "$log")
 shown=$("$store_tool" show "${analysed%%$'\n'*}")
-metadata=$(sed -n 's/^cites kind=wasm_rustc.crate_metadata.v1 digest=//p' <<<"$shown")
+metadata=$(sed -n 's/^cites kind=sabi.crate_metadata.v1 digest=//p' <<<"$shown")
 [ -n "$metadata" ] || stop macro-crate-metadata "$log"
 "$store_tool" get "$metadata" --payload >"$work/$crate.rmeta"
 
 start_objects=()
 while read -r unit result; do
-  object=$("$store_tool" show "$result" | sed -n 's/^cites kind=wasm_rustc.object.v1 digest=//p')
+  object=$("$store_tool" show "$result" | sed -n 's/^cites kind=sabi.object.v1 digest=//p')
   [ -n "$object" ] || stop macro-crate-object "$log"
   "$store_tool" get "$unit" --payload >"$work/unit"
   if head -c 256 "$work/unit" | grep -a -c -e '-cgu\.[0-9]' >/dev/null; then
@@ -160,13 +160,13 @@ unsafe extern "Rust" {
 }
 
 fn main() {
-    wasm_rustc_macro_guest::run(unsafe { DECLARATIONS })
+    sabi_macro_guest::run(unsafe { DECLARATIONS })
 }
 ENTRY
 } >"$work/entry/src/main.rs"
 
 self_contained="$host_sysroot/lib/rustlib/$wasm_target/lib/self-contained"
-entry_options=(--extern proc_macro --extern wasm_rustc_macro_guest)
+entry_options=(--extern proc_macro --extern sabi_macro_guest)
 [ "$guest_panic" != unwind ] || entry_options+=(--native-library "unwind=$self_contained/libunwind.a")
 for name in "${entry_externs[@]}"; do
   entry_options+=(--extern "$name")

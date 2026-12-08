@@ -60,7 +60,7 @@ pub fn prepare_emit(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String,
     let patches = sorted_patches(&root.join("patches/clif-to-wasm"))?;
 
     // Sync workspace digest crate inside the emit workspace so cargo never embeds host paths.
-    sync_crate(&root.join("crates/wasm-rustc-digest"), &root.join("programs/emit/vendor/wasm-rustc-digest"))?;
+    sync_crate(&root.join("crates/sabi-digest"), &root.join("programs/emit/vendor/sabi-digest"))?;
 
     if !stamp_matches(&root.join("programs/emit/vendor/clif-to-wasm.prepared"), &git_upstream.commit, &patches) {
         export_and_patch(&upstream_base.join(&git_upstream.dir), &git_upstream.commit, &vendor, &patches)?;
@@ -76,7 +76,7 @@ pub fn prepare_link(root: &Path, upstream_base: &Path, pinned: &BTreeMap<String,
     let vendor = root.join("programs/link/vendor/wild");
     let patches = sorted_patches(&root.join("patches/wild"))?;
 
-    for name in ["wasm-rustc-digest", "wasm-rustc-contracts", "wasm-rustc-program"] {
+    for name in ["sabi-digest", "sabi-contracts", "sabi-program"] {
         sync_crate(&root.join("crates").join(name), &root.join("programs/link/vendor/crates").join(name))?;
     }
 
@@ -110,7 +110,7 @@ pub fn sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 fn stamp_value(commit: &str, patches: &[PathBuf]) -> Result<String, String> {
-    let mut hasher = wasm_rustc_digest::Hasher::new();
+    let mut hasher = sabi_digest::Hasher::new();
     hasher.update(commit.as_bytes());
     for patch in patches {
         let bytes = fs::read(patch).map_err(|error| format!("cannot read {}: {error}", patch.display()))?;

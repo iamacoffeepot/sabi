@@ -36,7 +36,7 @@ use rustc_middle::ty::{self, DefinitionSiteHiddenType, Ty, TyCtxt, TypeVisitable
 use rustc_serialize::{Decodable, Decoder as _, Encodable, Encoder as _};
 use rustc_span::Symbol;
 use rustc_span::def_id::{DefId, DefPathHash, LocalDefId};
-use wasm_rustc_contracts::ItemName;
+use sabi_contracts::ItemName;
 
 use crate::handed::{self, Derived};
 use crate::made::Form;

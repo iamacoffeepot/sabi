@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wasm_rustc_contracts::Module;
-use wasm_rustc_store::Store;
+use sabi_contracts::Module;
+use sabi_store::Store;
 
 use crate::build::rustc_stdout;
 use crate::command::workspace_root;
@@ -93,14 +93,14 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
 pub fn record_corpus() -> Result<(), String> {
     let root = workspace_root()?;
     build_host_tools(&root)?;
-    let diff = root.join("target/release/wasm-rustc-diff");
+    let diff = root.join("target/release/sabi-diff");
     let work = root.join("build/verify/record");
     fs::create_dir_all(&work).map_err(|error| format!("cannot create {}: {error}", work.display()))?;
 
     let _ = writeln!(io::stdout(), "==> recording corpus reference observations");
     run_checked(
         Command::new(&diff).current_dir(&root).args(["record", "--corpus", "corpus", "--work"]).arg(&work),
-        "wasm-rustc-diff record",
+        "sabi-diff record",
     )
 }
 
@@ -113,7 +113,7 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
     fs::create_dir_all(&verify_dir).map_err(|error| format!("cannot create {}: {error}", verify_dir.display()))?;
 
     let programs_file = prepare_programs_file(root, &store_dir, &verify_dir, "wasm32-unknown-unknown")?;
-    let diff = root.join("target/release/wasm-rustc-diff");
+    let diff = root.join("target/release/sabi-diff");
     let diff_work = verify_dir.join("corpus-diff");
     fs::create_dir_all(&diff_work).map_err(|error| format!("cannot create {}: {error}", diff_work.display()))?;
 
@@ -121,14 +121,14 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new(&diff)
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
+            .env("SABI_STORE", &store_dir)
             .args(["check", "--corpus", "corpus", "--work"])
             .arg(&diff_work)
             .args(["--left", "reference", "--right", "native"]),
-        "wasm-rustc-diff reference vs native",
+        "sabi-diff reference vs native",
     )?;
 
-    // Every program run is made twice and compared (`wasm-rustc-pipe --twice`), so this comparison is also the
+    // Every program run is made twice and compared (`sabi-pipe --twice`), so this comparison is also the
     // purity check, and no result remembered in the store from an earlier run stands in for a run of this one.
     let _ =
         writeln!(io::stdout(), "==> verifying corpus through analyse.wasm -> emit.wasm -> link.wasm, each run twice");
@@ -136,11 +136,11 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new(&diff)
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
+            .env("SABI_STORE", &store_dir)
             .args(["check", "--corpus", "corpus", "--work"])
             .arg(&diff_work)
             .args(["--left", "native-with-library-source", "--right", &right_side]),
-        "wasm-rustc-diff native vs pipeline",
+        "sabi-diff native vs pipeline",
     )?;
 
     // The comparison must be able to fail: with the pipeline side broken on purpose, exactly the canaries
@@ -153,7 +153,7 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new(&diff)
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
+            .env("SABI_STORE", &store_dir)
             .args(["check", "--corpus", "corpus", "--work"])
             .arg(&break_work)
             .args(["--left", "native-with-library-source", "--right", &broken_side])
@@ -168,7 +168,7 @@ fn verify_corpus(root: &Path) -> Result<(), String> {
                 "canary_warning",
                 "int_wrapping",
             ]),
-        "wasm-rustc-diff break is caught",
+        "sabi-diff break is caught",
     )
 }
 
@@ -190,8 +190,8 @@ fn verify_tree(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new("python3")
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
-            .env("WASM_RUSTC_UPSTREAM", upstreams::upstream_root(root))
+            .env("SABI_STORE", &store_dir)
+            .env("SABI_UPSTREAM", upstreams::upstream_root(root))
             .arg(&script)
             .args(["--work"])
             .arg(&tree_work)
@@ -220,7 +220,7 @@ fn verify_macro_simd(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new(root.join("tools/macro-simd-verify.sh"))
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
+            .env("SABI_STORE", &store_dir)
             .arg(&programs_file)
             .arg(&work),
         "tools/macro-simd-verify.sh",
@@ -245,7 +245,7 @@ fn verify_metadata_library(root: &Path) -> Result<(), String> {
     run_checked(
         Command::new(root.join("tools/metadata-library-verify.sh"))
             .current_dir(root)
-            .env("WASM_RUSTC_STORE", &store_dir)
+            .env("SABI_STORE", &store_dir)
             .arg(&programs_file)
             .arg(&work),
         "tools/metadata-library-verify.sh",
@@ -334,9 +334,9 @@ pub fn prepare_programs_file(
     let source_dir = sysroot_root.join("lib/rustlib/src/rust/library");
     let virtual_prefix = format!("rustc/{commit}/library");
 
-    let sysroot_tool = root.join("target/release/wasm-rustc-sysroot");
+    let sysroot_tool = root.join("target/release/sabi-sysroot");
     let output = Command::new(&sysroot_tool)
-        .env("WASM_RUSTC_STORE", store_dir)
+        .env("SABI_STORE", store_dir)
         .arg(&target_libs)
         .args(["--source"])
         .arg(&source_dir)
@@ -345,13 +345,13 @@ pub fn prepare_programs_file(
         .map_err(|error| format!("cannot run {}: {error}", sysroot_tool.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("wasm-rustc-sysroot failed for {target}: {stderr}"));
+        return Err(format!("sabi-sysroot failed for {target}: {stderr}"));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let library_set = stdout
         .split_whitespace()
         .find_map(|word| word.strip_prefix("library_set="))
-        .ok_or_else(|| format!("wasm-rustc-sysroot output missing library_set=: {stdout}"))?;
+        .ok_or_else(|| format!("sabi-sysroot output missing library_set=: {stdout}"))?;
 
     let programs_file = verify_dir.join(format!("programs-{target}.txt"));
     let mut content = String::new();
@@ -377,15 +377,15 @@ pub fn build_host_tools(root: &Path) -> Result<(), String> {
             "build",
             "--release",
             "-p",
-            "wasm-rustc-store",
+            "sabi-store",
             "-p",
-            "wasm-rustc-run",
+            "sabi-run",
             "-p",
-            "wasm-rustc-pipe",
+            "sabi-pipe",
             "-p",
-            "wasm-rustc-sysroot",
+            "sabi-sysroot",
             "-p",
-            "wasm-rustc-diff",
+            "sabi-diff",
         ]),
         "cargo build --release host tools",
     )

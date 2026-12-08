@@ -7,7 +7,7 @@ usage: tools/digest-identity.py --old-store DIR --old-programs FILE [--old-progr
 Each side is a store that one set of programs and host tools wrote (`<store>/runs.jsonl`, the run log) and the
 programs files that named its programs (`analyse=`, `emit=`, `link=` lines; `verify corpus` and `verify tree` each
 write one, and both must name the same three programs). The two sides must have been given the same inputs: the
-same corpus programs, tree and suite cases, run from scratch (`pipeline-twice`, `--fresh`, `WASM_RUSTC_FRESH`).
+same corpus programs, tree and suite cases, run from scratch (`pipeline-twice`, `--fresh`, `SABI_FRESH`).
 
 A run is a program applied to an input. The old side's analyse program is paired with the new side's analyse
 program, and so for emit and link; any other program both logs ran under one digest (a macro program the pipeline

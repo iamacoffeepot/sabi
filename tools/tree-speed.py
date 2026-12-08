@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark a compiled tree program (native rustc vs wasm-rustc pipeline) under wasm-rustc-run exec.
+"""Benchmark a compiled tree program (native rustc vs sabi pipeline) under sabi-run exec.
 
 Reports module size, median wall time, median work time (minus startup), and work ratio.
 """
@@ -35,9 +35,9 @@ def main() -> int:
     arguments = parser.parse_args()
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    runner = os.path.join(repo_root, "target", "release", "wasm-rustc-run")
+    runner = os.path.join(repo_root, "target", "release", "sabi-run")
     if not os.path.isfile(runner):
-        raise SystemExit(f"missing {runner} (build release wasm-rustc-run first)")
+        raise SystemExit(f"missing {runner} (build release sabi-run first)")
 
     modules = {
         "native": os.path.join(arguments.work, "native", arguments.program, f"{arguments.program}.wasm"),

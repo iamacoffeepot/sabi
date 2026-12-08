@@ -6,8 +6,8 @@ use std::path::Path;
 
 use rustc_proc_macro::bridge::client::Client as ProcMacroClient;
 use rustc_span::def_id::StableCrateId;
-use wasm_rustc_macro_abi::mirror;
-use wasm_rustc_macro_interp::loader;
+use sabi_macro_abi::mirror;
+use sabi_macro_interp::loader;
 
 #[unsafe(no_mangle)]
 pub fn rp_proc_macro_clients(

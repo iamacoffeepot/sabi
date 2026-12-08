@@ -1,7 +1,7 @@
-//! `cargo xtask graph`: translates a Cargo workspace into a pure, Cargo-free `wasm_rustc.build_graph.v1`
-//! JSON file and optionally builds it in parallel through `wasm-rustc-pipe graph`.
+//! `cargo xtask graph`: translates a Cargo workspace into a pure, Cargo-free `sabi.build_graph.v1`
+//! JSON file and optionally builds it in parallel through `sabi-pipe graph`.
 //!
-//! Core `wasm-rustc` crates (`contracts`, `store`, `run`, `pipe`, and the `.wasm` compiler programs)
+//! Core `sabi` crates (`contracts`, `store`, `run`, `pipe`, and the `.wasm` compiler programs)
 //! stay Cargo-agnostic. This `xtask` subcommand queries `cargo build --unit-graph` and `cargo metadata`
 //! without compiling target crates through Cargo, runs host `build.rs` scripts, builds reachable WASI
 //! proc-macro programs, stages `OUT_DIR` files, and writes a self-contained build graph.
@@ -20,7 +20,7 @@ use std::process::Command;
 use std::str::FromStr;
 use std::time::Instant;
 
-use wasm_rustc_store::Store;
+use sabi_store::Store;
 
 use crate::command::workspace_root;
 use crate::toml_lite;
@@ -170,16 +170,16 @@ fn find_pipe_binary(repo_root: &Path, explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
     }
-    if let Some(env_path) = env::var_os("WASM_RUSTC_PIPE") {
+    if let Some(env_path) = env::var_os("SABI_PIPE") {
         return PathBuf::from(env_path);
     }
     for profile in ["release", "fast", "debug"] {
-        let candidate = repo_root.join("target").join(profile).join("wasm-rustc-pipe");
+        let candidate = repo_root.join("target").join(profile).join("sabi-pipe");
         if candidate.is_file() {
             return candidate;
         }
     }
-    PathBuf::from("wasm-rustc-pipe")
+    PathBuf::from("sabi-pipe")
 }
 
 pub fn run(arguments: &GraphArgs) -> Result<(), String> {
@@ -200,7 +200,7 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
     let store_path = arguments
         .store
         .clone()
-        .or_else(|| env::var_os("WASM_RUSTC_STORE").map(PathBuf::from))
+        .or_else(|| env::var_os("SABI_STORE").map(PathBuf::from))
         .unwrap_or_else(|| repo_root.join("build/store"));
     let store = Store::at(&store_path);
     let sysroot_libraries = parse_libraries_from_programs(&programs_path)?;
@@ -287,7 +287,7 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
 
     let status = cmd.status().map_err(|error| format!("failed to run {}: {error}", pipe_bin.display()))?;
     if !status.success() {
-        return Err(format!("wasm-rustc-pipe graph exited with {status}"));
+        return Err(format!("sabi-pipe graph exited with {status}"));
     }
     Ok(())
 }

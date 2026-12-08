@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use wasm_rustc_macro_abi::step::{MacroStep, TokensRequest};
+use sabi_macro_abi::step::{MacroStep, TokensRequest};
 
 /// One macro program, ready to be started any number of times. Each start is a fresh instance.
 ///

@@ -1,8 +1,8 @@
 //! One expansion, as the compiler's server sees a client: a `BridgeConfig` in, an output buffer out.
 
-use wasm_rustc_macro_abi::mirror::{BridgeConfig, Buffer, Closure};
-use wasm_rustc_macro_abi::step::{MacroStep, TokensRequest};
-use wasm_rustc_macro_abi::wire;
+use sabi_macro_abi::mirror::{BridgeConfig, Buffer, Closure};
+use sabi_macro_abi::step::{MacroStep, TokensRequest};
+use sabi_macro_abi::wire;
 
 use crate::host::{Fault, MacroProgram};
 use crate::{environment, slots};
@@ -62,7 +62,7 @@ fn converse(program: &dyn MacroProgram, request: &TokensRequest, dispatch: &mut 
 mod tests {
     use std::sync::Mutex;
 
-    use wasm_rustc_macro_abi::step::TokensReply;
+    use sabi_macro_abi::step::TokensReply;
 
     use super::*;
     use crate::host::Session;

@@ -2,29 +2,29 @@
 
 use crate::archive::Member;
 use crate::archive::archive_of;
-use wasm_rustc_link_arguments::LinkPlan;
-use wasm_rustc_link_arguments::NamedArchive;
-use wasm_rustc_link_arguments::SessionOptions;
-use wasm_rustc_link_arguments::linker_arguments;
-use wasm_rustc_link_arguments::printed_command;
+use sabi_link_arguments::LinkPlan;
+use sabi_link_arguments::NamedArchive;
+use sabi_link_arguments::SessionOptions;
+use sabi_link_arguments::linker_arguments;
+use sabi_link_arguments::printed_command;
 use crate::diagnostics;
 use crate::fault::Fault;
 use crate::files::ArtifactFiles;
 use crate::link;
 use crate::lint::LinkerMessages;
 use crate::settings;
-use wasm_rustc_contracts::Blob;
-use wasm_rustc_contracts::Diagnostics;
-use wasm_rustc_contracts::LinkInput;
-use wasm_rustc_contracts::LinkLibraries;
-use wasm_rustc_contracts::LinkOutcome;
-use wasm_rustc_contracts::LinkResult;
-use wasm_rustc_contracts::Module;
-use wasm_rustc_contracts::Object;
-use wasm_rustc_contracts::Ref;
-use wasm_rustc_link_fold::Switches;
-use wasm_rustc_program::ProgramError;
-use wasm_rustc_program::Run;
+use sabi_contracts::Blob;
+use sabi_contracts::Diagnostics;
+use sabi_contracts::LinkInput;
+use sabi_contracts::LinkLibraries;
+use sabi_contracts::LinkOutcome;
+use sabi_contracts::LinkResult;
+use sabi_contracts::Module;
+use sabi_contracts::Object;
+use sabi_contracts::Ref;
+use sabi_link_fold::Switches;
+use sabi_program::ProgramError;
+use sabi_program::Run;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,7 +59,7 @@ pub fn run(run: &Run) -> Result<(), Fault> {
     let outcome = match attempt.module {
         Ok(module) => {
             // Bytes an engine would refuse are never a result, whatever the linker said.
-            if let Some(reason) = wasm_rustc_link_module_check::why_invalid(&module) {
+            if let Some(reason) = sabi_link_module_check::why_invalid(&module) {
                 return Err(Fault::InvalidModule(reason));
             }
             // The lint's level is read only when the linker printed something; then the input must state it.

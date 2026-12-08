@@ -1,0 +1,17 @@
+[package]
+name = "sabi-web"
+description = "Browser-side artifact framing and BLAKE3 codec for sabi."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sabi-digest.workspace = true
+sabi-contracts.workspace = true
+
+[lints]
+workspace = true

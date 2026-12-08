@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-macro-guest"
+name = "sabi-macro-guest"
 description = "Guest runtime for a proc macro WASM program."
 version = "0.1.0"
 edition = "2024"
@@ -7,6 +7,6 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-wasm-rustc-macro-abi = { path = "../abi" }
+sabi-macro-abi = { path = "../abi" }
 
 [workspace]

@@ -1,11 +1,11 @@
-//! The `EmitResult` artifact kind, `wasm_rustc.emit.result.v1`, as `contracts/README.md` lays it out: emit's root result,
+//! The `EmitResult` artifact kind, `sabi.emit.result.v1`, as `contracts/README.md` lays it out: emit's root result,
 //! which is an object or the reasons there is none.
 
 use crate::plain::{PlainError, Reader, Writer};
 use crate::unit_ir::OBJECT_TAG;
 
-/// The eight bytes that begin an `wasm_rustc.emit.result.v1` artifact: FNV-1a of the kind name, little-endian.
-pub const EMIT_RESULT_TAG: [u8; 8] = 0x11b8_ece8_5101_3148_u64.to_le_bytes();
+/// The eight bytes that begin an `sabi.emit.result.v1` artifact: FNV-1a of the kind name, little-endian.
+pub const EMIT_RESULT_TAG: [u8; 8] = 0xd94b_ebb1_b27e_ce4f_u64.to_le_bytes();
 
 /// The size of an artifact's digest.
 pub const DIGEST_BYTES: usize = 32;
@@ -68,9 +68,9 @@ fn optional_index(writer: &mut Writer, index: Option<u32>) {
 /// Why framed bytes are not an `EmitResult` artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultError {
-    /// The first eight bytes are not the `wasm_rustc.emit.result.v1` tag.
+    /// The first eight bytes are not the `sabi.emit.result.v1` tag.
     WrongKind,
-    /// The reference in `Emitted` does not carry the `wasm_rustc.object.v1` tag.
+    /// The reference in `Emitted` does not carry the `sabi.object.v1` tag.
     WrongReference,
     /// `Refused` with no refusals, which the contract does not allow.
     NoRefusals,
@@ -80,10 +80,10 @@ pub enum ResultError {
 impl std::fmt::Display for ResultError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResultError::WrongKind => write!(out, "the bytes do not begin with the wasm_rustc.emit.result.v1 tag"),
-            ResultError::WrongReference => write!(out, "the result refers to something that is not an wasm_rustc.object.v1"),
+            ResultError::WrongKind => write!(out, "the bytes do not begin with the sabi.emit.result.v1 tag"),
+            ResultError::WrongReference => write!(out, "the result refers to something that is not an sabi.object.v1"),
             ResultError::NoRefusals => write!(out, "the result is `Refused` with no refusals"),
-            ResultError::Plain(error) => write!(out, "wasm_rustc.emit.result.v1 payload: {error}"),
+            ResultError::Plain(error) => write!(out, "sabi.emit.result.v1 payload: {error}"),
         }
     }
 }

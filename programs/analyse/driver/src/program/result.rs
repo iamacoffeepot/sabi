@@ -1,7 +1,7 @@
 //! Stages what a compilation produced and writes the result artifact.
 
-use wasm_rustc_contracts::{AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Diagnostics, LinkDirectives, OutputFile};
-use wasm_rustc_program::Run;
+use sabi_contracts::{AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Diagnostics, LinkDirectives, OutputFile};
+use sabi_program::Run;
 
 use crate::compile::{Outcome, Status};
 use crate::program::outputs::Written;

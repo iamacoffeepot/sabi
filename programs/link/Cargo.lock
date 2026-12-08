@@ -870,6 +870,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "sabi-contracts"
+version = "0.1.0"
+dependencies = [
+ "sabi-digest",
+]
+
+[[package]]
+name = "sabi-digest"
+version = "0.1.0"
+
+[[package]]
+name = "sabi-link"
+version = "0.1.0"
+dependencies = [
+ "libwild",
+ "sabi-contracts",
+ "sabi-link-arguments",
+ "sabi-link-fold",
+ "sabi-link-module-check",
+ "sabi-program",
+]
+
+[[package]]
+name = "sabi-link-arguments"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+]
+
+[[package]]
+name = "sabi-link-fold"
+version = "0.1.0"
+dependencies = [
+ "wasmparser",
+]
+
+[[package]]
+name = "sabi-link-module-check"
+version = "0.1.0"
+dependencies = [
+ "wasmparser",
+]
+
+[[package]]
+name = "sabi-program"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1193,58 +1245,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
 dependencies = [
  "leb128fmt",
-]
-
-[[package]]
-name = "wasm-rustc-contracts"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-digest",
-]
-
-[[package]]
-name = "wasm-rustc-digest"
-version = "0.1.0"
-
-[[package]]
-name = "wasm-rustc-link"
-version = "0.1.0"
-dependencies = [
- "libwild",
- "wasm-rustc-contracts",
- "wasm-rustc-link-arguments",
- "wasm-rustc-link-fold",
- "wasm-rustc-link-module-check",
- "wasm-rustc-program",
-]
-
-[[package]]
-name = "wasm-rustc-link-arguments"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
-]
-
-[[package]]
-name = "wasm-rustc-link-fold"
-version = "0.1.0"
-dependencies = [
- "wasmparser",
-]
-
-[[package]]
-name = "wasm-rustc-link-module-check"
-version = "0.1.0"
-dependencies = [
- "wasmparser",
-]
-
-[[package]]
-name = "wasm-rustc-program"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
 ]
 
 [[package]]

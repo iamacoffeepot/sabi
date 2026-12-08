@@ -1,4 +1,4 @@
-// Main UI controller for the wasm-rustc pure-browser parallel Rust compiler playground.
+// Main UI controller for the sabi pure-browser parallel Rust compiler playground.
 
 import { PRESETS } from './examples.js';
 

@@ -1,4 +1,4 @@
-//! Build script of `wasm-rustc-macro-abi` and `rp-macro-prototype`: says whether the bridge's `with_api!` list
+//! Build script of `sabi-macro-abi` and `rp-macro-prototype`: says whether the bridge's `with_api!` list
 //! (`library/proc_macro/src/bridge/mod.rs`) of the compiling toolchain has `injected_env_var`. It is there
 //! before Rust 1.100.0 and gone from 1.100.0: where it is, the `server::Server` trait has one more method and
 //! every method after it in the list has a tag one higher.

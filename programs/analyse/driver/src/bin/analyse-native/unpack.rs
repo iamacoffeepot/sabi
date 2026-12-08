@@ -21,7 +21,7 @@
 use std::fs;
 use std::path::Path;
 
-use wasm_rustc_contracts::{
+use sabi_contracts::{
     AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Diagnostics, Kind, LibrarySet, LinkerLint, LintLevel,
     NamedNativeLibrary, Ref, UnitIr, frame, unframe,
 };

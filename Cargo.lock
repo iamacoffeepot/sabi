@@ -678,6 +678,85 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabi-contracts"
+version = "0.1.0"
+dependencies = [
+ "sabi-digest",
+]
+
+[[package]]
+name = "sabi-diff"
+version = "0.1.0"
+dependencies = [
+ "sabi-run",
+]
+
+[[package]]
+name = "sabi-digest"
+version = "0.1.0"
+
+[[package]]
+name = "sabi-pipe"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+ "sabi-run",
+ "sabi-store",
+]
+
+[[package]]
+name = "sabi-program"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+]
+
+[[package]]
+name = "sabi-run"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+ "sabi-store",
+ "sabi-wasi",
+ "wasmtime",
+]
+
+[[package]]
+name = "sabi-store"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+]
+
+[[package]]
+name = "sabi-sysroot"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-store",
+]
+
+[[package]]
+name = "sabi-ui"
+version = "0.1.0"
+
+[[package]]
+name = "sabi-wasi"
+version = "0.1.0"
+
+[[package]]
+name = "sabi-web"
+version = "0.1.0"
+dependencies = [
+ "sabi-contracts",
+ "sabi-digest",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -838,85 +917,6 @@ checksum = "ebaca0b540bdb15d195ff34fb23074255948708b8916a11a339ba4513dc61906"
 dependencies = [
  "leb128fmt",
  "wasmparser",
-]
-
-[[package]]
-name = "wasm-rustc-contracts"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-digest",
-]
-
-[[package]]
-name = "wasm-rustc-diff"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-run",
-]
-
-[[package]]
-name = "wasm-rustc-digest"
-version = "0.1.0"
-
-[[package]]
-name = "wasm-rustc-pipe"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
- "wasm-rustc-run",
- "wasm-rustc-store",
-]
-
-[[package]]
-name = "wasm-rustc-program"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
-]
-
-[[package]]
-name = "wasm-rustc-run"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
- "wasm-rustc-store",
- "wasm-rustc-wasi",
- "wasmtime",
-]
-
-[[package]]
-name = "wasm-rustc-store"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
-]
-
-[[package]]
-name = "wasm-rustc-sysroot"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-store",
-]
-
-[[package]]
-name = "wasm-rustc-ui"
-version = "0.1.0"
-
-[[package]]
-name = "wasm-rustc-wasi"
-version = "0.1.0"
-
-[[package]]
-name = "wasm-rustc-web"
-version = "0.1.0"
-dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
 ]
 
 [[package]]
@@ -1141,7 +1141,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "wasm-rustc-contracts",
- "wasm-rustc-digest",
- "wasm-rustc-store",
+ "sabi-contracts",
+ "sabi-digest",
+ "sabi-store",
 ]

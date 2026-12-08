@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-macro-interp"
+name = "sabi-macro-interp"
 description = "In-process wasmi interpreter (with load-time WASM exception lowering) for proc macro programs."
 version = "0.1.0"
 edition = "2024"
@@ -7,11 +7,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-wasm-rustc-contracts = { path = "../../../crates/wasm-rustc-contracts" }
-wasm-rustc-digest = { path = "../../../crates/wasm-rustc-digest" }
-wasm-rustc-macro-abi = { path = "../abi" }
-wasm-rustc-macro-relay = { path = "../relay" }
-wasm-rustc-wasi = { path = "../../../crates/wasm-rustc-wasi" }
+sabi-contracts = { path = "../../../crates/sabi-contracts" }
+sabi-digest = { path = "../../../crates/sabi-digest" }
+sabi-macro-abi = { path = "../abi" }
+sabi-macro-relay = { path = "../relay" }
+sabi-wasi = { path = "../../../crates/sabi-wasi" }
 # `simd`: a macro program links the unwinding sysroot, which is compiled with simd128 (PROGRAM_TARGET_FEATURES of
 # xtask/src/build.rs), and a user's proc macro may use `core::arch::wasm32` itself. The lowering reads every
 # function body with this wasmparser, so it must read the SIMD opcodes too.
@@ -22,7 +22,7 @@ wasmi = { version = "=2.0.5", default-features = false, features = ["std", "vali
 wasmparser = { version = "=0.228.0", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-rustc-program = { path = "../../../crates/wasm-rustc-program" }
+sabi-program = { path = "../../../crates/sabi-program" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wasm-rustc-store = { path = "../../../crates/wasm-rustc-store" }
+sabi-store = { path = "../../../crates/sabi-store" }

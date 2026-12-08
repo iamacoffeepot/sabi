@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use wasm_rustc_contracts::LibrarySet;
-use wasm_rustc_program::Run;
+use sabi_contracts::LibrarySet;
+use sabi_program::Run;
 
 use crate::program::Fault;
 use crate::source::LibrarySource;

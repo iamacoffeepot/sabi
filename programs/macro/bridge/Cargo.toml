@@ -1,5 +1,5 @@
 [package]
-name = "wasm-rustc-macro-bridge"
+name = "sabi-macro-bridge"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -8,7 +8,7 @@ description = "Links the in-process wasmi proc macro loader into rustc_metadata.
 workspace = "../../../factory"
 
 [dependencies]
-wasm-rustc-macro-abi = { path = "../abi" }
-wasm-rustc-macro-interp = { path = "../interp" }
+sabi-macro-abi = { path = "../abi" }
+sabi-macro-interp = { path = "../interp" }
 rustc_proc_macro = { path = "../../../factory/rust/compiler/rustc_proc_macro" }
 rustc_span = { path = "../../../factory/rust/compiler/rustc_span" }

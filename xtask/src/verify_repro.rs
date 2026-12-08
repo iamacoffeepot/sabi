@@ -13,7 +13,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use wasm_rustc_digest::Digest;
+use sabi_digest::Digest;
 
 use crate::build::cargo_home_dir;
 use crate::upstreams;
@@ -44,7 +44,7 @@ pub fn verify_repro(root: &Path, include_analyse: bool) -> Result<(), String> {
         fs::remove_dir_all(&work).map_err(|error| format!("cannot clean {}: {error}", work.display()))?;
     }
     let sides = [
-        Side { checkout: work.join("one/wasm-rustc"), home: Home::Inherited },
+        Side { checkout: work.join("one/sabi"), home: Home::Inherited },
         Side { checkout: work.join("two/a-second-checkout-named-longer"), home: Home::Fresh(work.join("cargo-home")) },
     ];
     let mut host_paths = vec![root.display().to_string(), caller_home.display().to_string()];
@@ -156,7 +156,7 @@ fn build_program(root: &Path, side: &Side, name: &str) -> Result<(), String> {
     let mut command = Command::new(cargo);
     command
         .current_dir(&side.checkout)
-        .env("WASM_RUSTC_UPSTREAM", upstreams::upstream_root(root))
+        .env("SABI_UPSTREAM", upstreams::upstream_root(root))
         .args(["xtask", "build", name]);
     if let Home::Fresh(home) = &side.home {
         // Offline so nothing is written to the caller's cache or index through the links, and never cleaned

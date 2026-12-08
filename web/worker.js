@@ -1,4 +1,4 @@
-// Parallel browser build coordinator for wasm-rustc.
+// Parallel browser build coordinator for sabi.
 // Orchestrates a Web Worker pool running analyse.wasm, emit.wasm, and link.wasm with:
 // - Multi-crate DAG scheduling & priority ordering (link > analyse > emit, critical-path first)
 // - Tier 1 .rmeta pipelining (dependents start analyse as soon as upstream analyse finishes)
@@ -7,8 +7,8 @@
 
 import { WasiInstance, WasiExit } from './wasi.js';
 
-const CACHE_NAME = 'wasm-rustc-assets-v3';
-const LEGACY_CACHE_NAMES = ['wasm-rustc-assets-v1', 'wasm-rustc-assets-v2'];
+const CACHE_NAME = 'sabi-assets-v1';
+const LEGACY_CACHE_NAMES = ['wasm-rustc-assets-v1', 'wasm-rustc-assets-v2', 'wasm-rustc-assets-v3'];
 
 function assetCacheKey(asset) {
   return asset.digest ? `${asset.path}?d=${asset.digest}` : asset.path;

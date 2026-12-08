@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use wasm_rustc_contracts::{
+use sabi_contracts::{
     AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Digest, Kind, Library, LibraryCode, LibrarySet, Ref,
     SourceTree, frame, unframe,
 };

@@ -126,7 +126,7 @@ impl Drop for Stream {
 /// Under the run contract: `fd_renumber` is the one call of WASI preview 1 that moves a descriptor, and it
 /// closes the number it moves from. So the original stream is moved onto a descriptor opened for the purpose,
 /// which leaves the stream's own number closed, and the file opened next takes that number: the runner gives a
-/// new descriptor the lowest closed number (`harness/wasm-rustc-wasi/src/lib.rs`, where descriptors are added). A runner
+/// new descriptor the lowest closed number (`harness/sabi-wasi/src/lib.rs`, where descriptors are added). A runner
 /// that numbers otherwise must accept a closed number as the target of `fd_renumber`, which is tried second.
 #[cfg(target_os = "wasi")]
 mod descriptors {

@@ -18,8 +18,8 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{Jobs, LinkerJobs, OutputType};
 use rustc_span::source_map::FileLoader;
 
-use wasm_rustc_contracts::{Ref, UnitIr};
-use wasm_rustc_program::ProgramError;
+use sabi_contracts::{Ref, UnitIr};
+use sabi_program::ProgramError;
 
 use crate::backend::{LinkDirectives, MakeBackend, Sink};
 use crate::diagnostics::{self, DiagnosticsBuffer};

@@ -15,30 +15,30 @@ exclude = [
     "sysroot/unwind-seed",
 ]
 members = [
-    "crates/wasm-rustc-digest",
-    "crates/wasm-rustc-contracts",
-    "crates/wasm-rustc-program",
-    "crates/wasm-rustc-store",
-    "crates/wasm-rustc-wasi",
-    "crates/wasm-rustc-run",
-    "crates/wasm-rustc-pipe",
-    "crates/wasm-rustc-diff",
-    "crates/wasm-rustc-sysroot",
-    "crates/wasm-rustc-web",
-    "crates/wasm-rustc-ui",
+    "crates/sabi-digest",
+    "crates/sabi-contracts",
+    "crates/sabi-program",
+    "crates/sabi-store",
+    "crates/sabi-wasi",
+    "crates/sabi-run",
+    "crates/sabi-pipe",
+    "crates/sabi-diff",
+    "crates/sabi-sysroot",
+    "crates/sabi-web",
+    "crates/sabi-ui",
     "xtask",
 ]
 default-members = [
-    "crates/wasm-rustc-digest",
-    "crates/wasm-rustc-contracts",
-    "crates/wasm-rustc-program",
-    "crates/wasm-rustc-store",
-    "crates/wasm-rustc-wasi",
-    "crates/wasm-rustc-run",
-    "crates/wasm-rustc-pipe",
-    "crates/wasm-rustc-diff",
-    "crates/wasm-rustc-sysroot",
-    "crates/wasm-rustc-ui",
+    "crates/sabi-digest",
+    "crates/sabi-contracts",
+    "crates/sabi-program",
+    "crates/sabi-store",
+    "crates/sabi-wasi",
+    "crates/sabi-run",
+    "crates/sabi-pipe",
+    "crates/sabi-diff",
+    "crates/sabi-sysroot",
+    "crates/sabi-ui",
 ]
 
 [workspace.package]
@@ -48,11 +48,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-wasm-rustc-digest = { path = "crates/wasm-rustc-digest" }
-wasm-rustc-contracts = { path = "crates/wasm-rustc-contracts" }
-wasm-rustc-store = { path = "crates/wasm-rustc-store" }
-wasm-rustc-wasi = { path = "crates/wasm-rustc-wasi" }
-wasm-rustc-run = { path = "crates/wasm-rustc-run" }
+sabi-digest = { path = "crates/sabi-digest" }
+sabi-contracts = { path = "crates/sabi-contracts" }
+sabi-store = { path = "crates/sabi-store" }
+sabi-wasi = { path = "crates/sabi-wasi" }
+sabi-run = { path = "crates/sabi-run" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -63,7 +63,7 @@ opt-level = 3
 debug-assertions = false
 overflow-checks = false
 
-[profile.dev.package.wasm-rustc-digest]
+[profile.dev.package.sabi-digest]
 opt-level = 3
 
 [profile.release]
