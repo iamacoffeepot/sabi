@@ -36,6 +36,7 @@ use wasmtime::{Engine, Instance, Module};
 use crate::engine::{Ended, Limits, Said, State, TaskRun, Took};
 use crate::snapshot::{Paused, TASK, place_beside_input};
 use crate::task::Lowered;
+use crate::wasi::Wasi;
 use crate::{Fault, task, wasi};
 
 /// The entry that starts a run and stops at a pause.
@@ -101,7 +102,8 @@ pub enum Tasks {
     /// At this pause, the crate's bodies ([`crate::task::handed`]): tasks check them in groups, as many as the
     /// crate's size is worth, and the run is handed what each wrote before it goes on. When the run also pauses
     /// after its analysis, a second wave of tasks optimises the bodies there, and the run is handed that too
-    /// ([`crate::task::Wave`]).
+    /// ([`crate::task::Wave`]). When it pauses with code generation started as well, tasks lower its units, as
+    /// [`Tasks::UnitsAt`] has them do.
     HandedAt(i32),
 }
 
@@ -235,6 +237,56 @@ pub fn call(
     Ok((ended, store, instance))
 }
 
+/// What the tasks of a run do with its program, paused at one pause.
+enum Work {
+    /// Nothing: the run only goes on.
+    Nothing,
+    /// This task, as the framed bytes of its artifact, [`TASK_RUNS`] times.
+    Each(Arc<[u8]>),
+    /// The units of these names are lowered, each by a task, for the run.
+    Units(Vec<String>),
+    /// The crate's bodies are checked in groups, and each group is read back.
+    Checked,
+    /// A wave of this many tasks checks or optimises the crate's bodies, for the run.
+    Bodies(task::Wave, u64),
+}
+
+/// What `tasks` do with the program of `world`, paused at `at`. A run whose bodies are handed to it is given its
+/// units too when it pauses with code generation started: each pause has the work that can be done there.
+fn work_at(tasks: &Tasks, at: i32, world: &mut Wasi) -> Work {
+    match tasks {
+        Tasks::Each(task) => Work::Each(Arc::clone(task)),
+        Tasks::UnitsAt(pause) if *pause == at => units_owed(world),
+        Tasks::CheckedAt(pause) if *pause == at => Work::Checked,
+        Tasks::HandedAt(pause) if *pause == at => wave_of(task::Wave::Checks, world),
+        Tasks::HandedAt(_) if at == task::AFTER_ANALYSIS => wave_of(task::Wave::Optimises, world),
+        Tasks::HandedAt(_) if at == task::CODE_STARTED => units_owed(world),
+        Tasks::NoTask | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => Work::Nothing,
+    }
+}
+
+/// The lowering of the units the program of `world` says it owes: nothing when it owes too few to be worth tasks.
+fn units_owed(world: &mut Wasi) -> Work {
+    let owed = task::owed_units(world);
+    if owed.len() < task::FEWEST_UNITS_FOR_TASKS {
+        return Work::Nothing;
+    }
+    Work::Units(owed)
+}
+
+/// The wave `wave` over the bodies of the crate the program of `world` says the size of: nothing when the crate
+/// is too small to be worth a group.
+fn wave_of(wave: task::Wave, world: &mut Wasi) -> Work {
+    let groups = task::groups_for(task::crate_definitions(world));
+    if groups == 0 {
+        return Work::Nothing;
+    }
+    Work::Bodies(wave, groups)
+}
+
+/// The name, under `/in`, of the lowered units a run is handed.
+const HANDED_UNITS: &str = "units";
+
 /// What the runner does with the program paused at `at` before the run goes on: the store and the instance the
 /// run goes on in. The program is kept when it is given a task or goes on in a fresh instance. Each task is run
 /// from what was kept, in an instance of its own, and what it left is added to the run's; then the run goes on in
@@ -251,29 +303,8 @@ fn between(
     at: i32,
 ) -> Result<(wasmtime::Store<State>, Instance), Fault> {
     let goes_on_fresh = parts.instances == Instances::Fresh;
-    let owed = match &parts.tasks {
-        Tasks::UnitsAt(pause) if *pause == at => task::owed_units(&mut store.data_mut().wasi),
-        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => Vec::new(),
-    };
-    let wave = match &parts.tasks {
-        Tasks::HandedAt(_) if at == task::AFTER_ANALYSIS => task::Wave::Optimises,
-        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => {
-            task::Wave::Checks
-        }
-    };
-    let groups = match &parts.tasks {
-        Tasks::HandedAt(pause) if *pause == at || wave == task::Wave::Optimises => {
-            task::groups_for(task::crate_definitions(&mut store.data_mut().wasi))
-        }
-        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => 0,
-    };
-    let has_task = match &parts.tasks {
-        Tasks::NoTask => false,
-        Tasks::Each(_) => true,
-        Tasks::UnitsAt(_) => owed.len() >= task::FEWEST_UNITS_FOR_TASKS,
-        Tasks::CheckedAt(pause) => *pause == at,
-        Tasks::HandedAt(_) => groups > 0,
-    };
+    let work = work_at(&parts.tasks, at, &mut store.data_mut().wasi);
+    let has_task = !matches!(work, Work::Nothing);
     let keeps = goes_on_fresh || has_task;
     if !keeps {
         return Ok((store, instance));
@@ -281,56 +312,44 @@ fn between(
 
     let began = Instant::now();
     let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
-    let mut handed = Lowered::NotEvery;
-    let mut checked: Vec<task::Written> = Vec::new();
-    match &parts.tasks {
-        Tasks::Each(task) => {
+    // What the run is handed before it goes on: each answer, and the name it is placed under beside the input.
+    let mut handed: Vec<(String, Arc<[u8]>)> = Vec::new();
+    let run_at = |((task, stop, wasi), dependencies): (task::Ran, Vec<task::Dependency>)| TaskRun {
+        pause: at,
+        task,
+        stop,
+        wasi,
+        dependencies,
+    };
+    match work {
+        Work::Nothing => {}
+        Work::Each(task) => {
             for _ in 0..TASK_RUNS {
                 let error = store.data().wasi.error_for_session();
-                let (stop, wasi) = kept.task(engine, module, task, &[], limits, error)?;
-                let run = TaskRun { pause: at, task: Arc::clone(task), stop, wasi, dependencies: Vec::new() };
-                store.data_mut().tasks.push(run);
+                let (stop, wasi) = kept.task(engine, module, &task, &[], limits, error)?;
+                store.data_mut().tasks.push(run_at(((Arc::clone(&task), stop, wasi), Vec::new())));
             }
         }
-        Tasks::UnitsAt(_) if has_task => {
+        Work::Units(owed) => {
             let error = || store.data().wasi.error_for_session();
             let (ran, lowered) = task::units(engine, module, &kept, owed, limits, error)?;
-            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun {
-                pause: at,
-                task,
-                stop,
-                wasi,
-                dependencies: Vec::new(),
-            });
-            store.data_mut().tasks.extend(runs);
-            handed = lowered;
+            store.data_mut().tasks.extend(ran.into_iter().map(|ran| run_at((ran, Vec::new()))));
+            if let Lowered::Every(units) = lowered {
+                handed.push((HANDED_UNITS.to_owned(), units));
+            }
         }
-        Tasks::CheckedAt(_) if has_task => {
+        Work::Checked => {
             let error = || store.data().wasi.error_for_session();
             let ran = task::checked(engine, module, &kept, limits, error)?;
-            let runs = ran.into_iter().map(|((task, stop, wasi), dependencies)| TaskRun {
-                pause: at,
-                task,
-                stop,
-                wasi,
-                dependencies,
-            });
-            store.data_mut().tasks.extend(runs);
+            store.data_mut().tasks.extend(ran.into_iter().map(run_at));
         }
-        Tasks::HandedAt(_) if has_task => {
+        Work::Bodies(wave, groups) => {
             let error = || store.data().wasi.error_for_session();
             let (ran, written) = task::handed(engine, module, &kept, wave, groups, limits, error)?;
-            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun {
-                pause: at,
-                task,
-                stop,
-                wasi,
-                dependencies: Vec::new(),
-            });
-            store.data_mut().tasks.extend(runs);
-            checked = written;
+            store.data_mut().tasks.extend(ran.into_iter().map(|ran| run_at((ran, Vec::new()))));
+            let named = written.into_iter().enumerate();
+            handed.extend(named.map(|(number, written)| (format!("{}{number}", wave.handed_as()), written)));
         }
-        Tasks::NoTask | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => {}
     }
     if has_task {
         store.data_mut().tasks_millis += u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -340,12 +359,8 @@ fn between(
         Instances::Same => (store, instance),
         Instances::Fresh => kept.replace(engine, module, store, limits)?,
     };
-    if let Lowered::Every(units) = handed {
-        place_beside_input(&mut store.data_mut().wasi, "units", &units)?;
-        store.data_mut().took = Took::FromTasks;
-    }
-    for (number, written) in checked.iter().enumerate() {
-        place_beside_input(&mut store.data_mut().wasi, &format!("{}{number}", wave.handed_as()), written)?;
+    for (name, answer) in &handed {
+        place_beside_input(&mut store.data_mut().wasi, name, answer)?;
         store.data_mut().took = Took::FromTasks;
     }
     Ok((store, instance))
@@ -361,14 +376,19 @@ fn entry(store: &mut wasmtime::Store<State>, instance: &Instance, name: &str, pa
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
-    use super::{FINISHED, Instances, NOT_AS_WHOLE, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
+    use super::{
+        FINISHED, Instances, NOT_AS_WHOLE, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, Work, call,
+        work_at,
+    };
     use crate::Fault;
     use crate::engine::{self, Ended, Limits, Said, State, Stop};
     use crate::snapshot::TASK;
+    use crate::task::{AFTER_ANALYSIS, CODE_STARTED, Wave};
     use crate::wasi::{Exit, Files, Wasi};
     use crate::wasm_bytes::{module, name, section, unsigned};
     use std::io;
     use std::sync::Arc;
+    use wasm_rustc_contracts::{CrateSize, Kind, Units, frame};
     use wasmtime::{Instance, Module, Val};
 
     /// What marks a call of [`RESUME_UNTIL`] in the test module's record of its calls.
@@ -382,6 +402,46 @@ mod tests {
         let mut files = Files::new();
         files.place_directory(Files::ROOT, "in", false);
         Wasi::new(files, Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()))
+    }
+
+    /// A world as a paused program leaves it: `/out/size` says the crate has `definitions` definitions, and
+    /// `/out/units` names the units `owed`.
+    fn paused_world(definitions: u64, owed: &[&str]) -> Wasi {
+        fn leave<K: Kind>(files: &mut Files, out: usize, name: &str, artifact: &K) {
+            let file = files.create_file(out, name).unwrap();
+            *files.written(file).unwrap() = frame(artifact).unwrap();
+        }
+        let mut world = world();
+        let files = world.files_mut();
+        let out = files.place_directory(Files::ROOT, "out", true);
+        leave(files, out, "size", &CrateSize { definitions });
+        leave(files, out, "units", &Units { names: owed.iter().map(|name| (*name).to_owned()).collect() });
+        world
+    }
+
+    #[test]
+    fn a_run_handed_its_bodies_has_at_each_pause_the_work_that_can_be_done_there() {
+        // Catches a wave given at another pause than its own (bodies optimised before the run holds their MIR,
+        // which costs what the second wave saves; units lowered where none is owed, so the run lowers them all
+        // itself), the units of such a run left to it, and a crate of one unit or of few definitions given tasks
+        // that cost more than they save.
+        const ITEMS_CHECKED: i32 = 4;
+        let tasks = Tasks::HandedAt(ITEMS_CHECKED);
+        let large = 350 * 8;
+        let at =
+            |pause: i32, definitions: u64, owed: &[&str]| work_at(&tasks, pause, &mut paused_world(definitions, owed));
+
+        assert!(matches!(at(ITEMS_CHECKED, large, &[]), Work::Bodies(Wave::Checks, 8)));
+        assert!(matches!(at(AFTER_ANALYSIS, large, &[]), Work::Bodies(Wave::Optimises, 8)));
+        let Work::Units(owed) = at(CODE_STARTED, large, &["first", "second"]) else {
+            panic!("a run handed its bodies has its units lowered by tasks")
+        };
+        assert_eq!(owed, ["first", "second"]);
+
+        assert!(matches!(at(1, large, &["first", "second"]), Work::Nothing));
+        assert!(matches!(at(ITEMS_CHECKED, large, &["first", "second"]), Work::Bodies(Wave::Checks, _)));
+        assert!(matches!(at(CODE_STARTED, large, &["only"]), Work::Nothing));
+        assert!(matches!(at(ITEMS_CHECKED, 350, &[]), Work::Nothing));
     }
 
     /// A program of two entries that records each call in its memory, one byte a call from byte 0 on: the pause it
