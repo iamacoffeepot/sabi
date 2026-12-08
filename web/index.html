@@ -37,6 +37,18 @@
           <option value="none">none</option>
         </select>
       </label>
+      <label class="select-group" title="Parallel Web Workers compiling crates and codegen units">
+        <span>Workers</span>
+        <select id="workers-select">
+          <option value="0" selected>Auto</option>
+          <option value="1">1</option>
+          <option value="2">2</option>
+          <option value="4">4</option>
+          <option value="6">6</option>
+          <option value="8">8</option>
+          <option value="12">12</option>
+        </select>
+      </label>
       <button id="run-btn" class="btn btn-run" disabled>
         <span class="btn-icon">▶</span>
         <span id="run-btn-label">Loading…</span>

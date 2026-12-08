@@ -9,7 +9,7 @@
 mod build_script;
 mod cargo;
 mod emit;
-mod json;
+pub mod json;
 mod proc_macro;
 
 use std::env;

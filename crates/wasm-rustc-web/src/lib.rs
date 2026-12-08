@@ -12,9 +12,9 @@ use std::str;
 use std::sync::Mutex;
 
 use wasm_rustc_contracts::{
-    AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, Diagnostics, EmitOutcome, EmitResult, Kind, Library,
-    LibraryCode, LibrarySet, LinkInput, LinkLibraries, LinkOutcome, LinkOutput, LinkResult, Options, Ref, SourceTree,
-    TAG_BYTES, UnstableFeatures, frame, unframe,
+    AnalyseInput, AnalyseOutcome, AnalyseResult, Blob, Diagnostics, EmitOutcome, EmitResult, EnvironmentVariable, Kind,
+    Library, LibraryCode, LibrarySet, LinkInput, LinkLibraries, LinkOutcome, LinkOutput, LinkResult, LintLevel,
+    Options, Ref, SourceTree, TAG_BYTES, UnstableFeatures, frame, unframe,
 };
 use wasm_rustc_digest::Digest;
 
@@ -93,6 +93,11 @@ pub unsafe extern "C" fn hash_blake3(ptr: *const u8, len: usize) -> i32 {
 /// - Repeated `file_count` times: `path: str`, `contents: bytes` (u32 LE len + bytes)
 /// - Optional trailing `extra_codegen_count: u32 LE`, followed by `extra_codegen_count` strings
 ///   appended to `Options.codegen` (e.g. `strip=debuginfo`, `strip=symbols`).
+/// - Optional trailing extended options (in order, each omitted if input ends):
+///   - `cfg_count: u32 LE`, followed by `cfg_count` strings (`Options.cfgs`).
+///   - `check_cfg_count: u32 LE`, followed by `check_cfg_count` strings (`Options.check_cfgs`).
+///   - `env_count: u32 LE`, followed by `env_count` `(name: str, value: str)` pairs (`Options.environment`).
+///   - `cap_lints: u32 LE` (`0` = none, `1` = allow, `2` = warn).
 ///
 /// Output binary layout:
 /// - `analyse_input_digest: [u8; 32]`
@@ -111,6 +116,54 @@ pub unsafe extern "C" fn pack_analyse_input(ptr: *const u8, len: usize) -> i32 {
         Ok(bytes) => set_result(bytes),
         Err(message) => set_error(&message),
     }
+}
+
+type ExtendedOptions = (Vec<String>, Vec<String>, Vec<EnvironmentVariable>, Option<LintLevel>);
+
+fn read_str_list(reader: &mut BinReader<'_>) -> Result<Vec<String>, String> {
+    if reader.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count = reader.read_u32()? as usize;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let item = reader.read_str()?;
+        if !item.is_empty() {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+fn read_extended_options(reader: &mut BinReader<'_>) -> Result<ExtendedOptions, String> {
+    let cfgs = read_str_list(reader)?;
+    let check_cfgs = read_str_list(reader)?;
+
+    let mut env_map = BTreeMap::new();
+    if !reader.is_empty() {
+        let env_count = reader.read_u32()? as usize;
+        for _ in 0..env_count {
+            let name = reader.read_str()?;
+            let value = reader.read_str()?;
+            if !name.is_empty() {
+                env_map.insert(name, value);
+            }
+        }
+    }
+    let environment = env_map.into_iter().map(|(name, value)| EnvironmentVariable { name, value }).collect();
+
+    let cap_lints = if reader.is_empty() {
+        None
+    } else {
+        match reader.read_u32()? {
+            0 => None,
+            1 => Some(LintLevel::Allow),
+            2 => Some(LintLevel::Warn),
+            other => return Err(format!("invalid cap_lints discriminant: {other}")),
+        }
+    };
+
+    Ok((cfgs, check_cfgs, environment, cap_lints))
 }
 
 fn pack_analyse_inner(input: &[u8]) -> Result<Vec<u8>, String> {
@@ -151,19 +204,21 @@ fn pack_analyse_inner(input: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
+    let (cfgs, check_cfgs, environment, cap_lints) = read_extended_options(&mut reader)?;
+
     let options = Options {
         crate_name,
         crate_types: vec![crate_type],
         edition,
         target: "wasm32-unknown-unknown".to_owned(),
-        cfgs: Vec::new(),
-        check_cfgs: Vec::new(),
+        cfgs,
+        check_cfgs,
         lints: Vec::new(),
-        cap_lints: None,
+        cap_lints,
         codegen,
         unstable: Vec::new(),
         unstable_features: UnstableFeatures::Stable,
-        environment: Vec::new(),
+        environment,
         native_libraries: Vec::new(),
         prints: Vec::new(),
         explain: None,
@@ -622,6 +677,29 @@ mod trailing_codegen_tests {
 
         let options = extract_options(&pack_analyse_inner(&buf).expect("pack with strip"));
         assert_eq!(options.codegen, vec!["opt-level=2".to_owned(), "strip=debuginfo".to_owned()]);
+
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut buf, "feature=\"std\"");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_str(&mut buf, "cfg(docsrs,test)");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut buf, "OUT_DIR");
+        push_str(&mut buf, "/out");
+        push_str(&mut buf, "CARGO_PKG_NAME");
+        push_str(&mut buf, "demo");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+
+        let extended = extract_options(&pack_analyse_inner(&buf).expect("pack with extended options"));
+        assert_eq!(extended.cfgs, vec!["feature=\"std\"".to_owned()]);
+        assert_eq!(extended.check_cfgs, vec!["cfg(docsrs,test)".to_owned()]);
+        assert_eq!(extended.cap_lints, Some(LintLevel::Allow));
+        assert_eq!(
+            extended.environment,
+            vec![
+                EnvironmentVariable { name: "CARGO_PKG_NAME".to_owned(), value: "demo".to_owned() },
+                EnvironmentVariable { name: "OUT_DIR".to_owned(), value: "/out".to_owned() },
+            ]
+        );
     }
 
     #[test]

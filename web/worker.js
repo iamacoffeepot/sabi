@@ -31,6 +31,8 @@ const memoMap = new Map(); // `${role}:${inputDigestHex}` -> { resultDigest, res
 
 // Worker pool state
 let poolWorkers = []; // { id, worker, busy, knownDigests: Set<string> }
+let activeWorkerLimit = 1;
+let defaultWorkerCount = 4;
 let nextJobId = 1;
 const activeJobs = new Map(); // jobId -> { resolve, reject, workerSlot }
 const readyQueue = []; // { priority, seq, role, inputDigestHex, neededDigests, resolve, reject }
@@ -291,7 +293,13 @@ function runLocalProgram(role, inputBytes) {
   };
 }
 
-async function spawnWorkerPool(count) {
+async function ensureWorkerPoolSize(targetCount) {
+  if (typeof Worker === 'undefined' || targetCount <= 0) {
+    return;
+  }
+  if (poolWorkers.length >= targetCount) {
+    return;
+  }
   const sysrootEntries = [];
   for (const digest of sysrootDigests) {
     const bytes = storeMap.get(digest);
@@ -299,9 +307,9 @@ async function spawnWorkerPool(count) {
   }
   const modules = { analyse: analyseModule, emit: emitModule, link: linkModule };
   const readyPromises = [];
-  const slots = [];
+  const newSlots = [];
 
-  for (let i = 0; i < count; i++) {
+  for (let i = poolWorkers.length; i < targetCount; i++) {
     const worker = new Worker(new URL('./task-worker.js', import.meta.url), { type: 'module' });
     const slot = {
       id: i,
@@ -309,7 +317,7 @@ async function spawnWorkerPool(count) {
       busy: false,
       knownDigests: new Set(sysrootDigests),
     };
-    slots.push(slot);
+    newSlots.push(slot);
 
     const readyPromise = new Promise((resolve, reject) => {
       const onInitMsg = (event) => {
@@ -333,7 +341,7 @@ async function spawnWorkerPool(count) {
   }
 
   await Promise.all(readyPromises);
-  poolWorkers = slots;
+  poolWorkers = poolWorkers.concat(newSlots);
 }
 
 function handleSubWorkerCrash(slot, err) {
@@ -381,7 +389,9 @@ function pumpReadyQueue() {
   // Priority descending, then FIFO sequence ascending.
   readyQueue.sort((a, b) => b.priority - a.priority || a.seq - b.seq);
 
-  for (const slot of poolWorkers) {
+  const limit = Math.min(Math.max(1, activeWorkerLimit), poolWorkers.length);
+  for (let i = 0; i < limit; i++) {
+    const slot = poolWorkers[i];
     if (slot.busy || readyQueue.length === 0) continue;
     const job = readyQueue.shift();
     slot.busy = true;
@@ -521,12 +531,15 @@ async function init() {
     WebAssembly.compile(analyseRaw),
   ]);
 
-  const desiredWorkers = Math.min(Math.max(navigator.hardwareConcurrency || 4, 2), 6);
-  postMessage({ type: 'status', stage: 'pool', text: `Starting ${desiredWorkers} parallel Web Workers…` });
+  const cores = navigator.hardwareConcurrency || 4;
+  defaultWorkerCount = Math.min(Math.max(cores, 2), 8);
+  activeWorkerLimit = defaultWorkerCount;
+  postMessage({ type: 'status', stage: 'pool', text: `Starting ${activeWorkerLimit} parallel Web Workers…` });
   try {
-    await spawnWorkerPool(desiredWorkers);
+    await ensureWorkerPoolSize(activeWorkerLimit);
   } catch {
     poolWorkers = [];
+    activeWorkerLimit = 1;
   }
 
   const allCached = sysrootGz.fromCache && emitGz.fromCache && linkGz.fromCache && analyseGz.fromCache;
@@ -536,7 +549,9 @@ async function init() {
     rustCommit: m.rust_commit,
     sysrootArtifacts: m.sysroot_artifacts,
     fromCache: allCached,
-    workerCount: Math.max(1, poolWorkers.length),
+    workerCount: Math.max(1, Math.min(activeWorkerLimit, poolWorkers.length || 1)),
+    defaultWorkerCount,
+    hardwareConcurrency: cores,
   });
 }
 
@@ -756,34 +771,56 @@ function buildLibrarySetArtifact(addedLibs) {
   return { digestHex, digestBytes, createdDigests };
 }
 
+function depIdOf(dep) {
+  return typeof dep === 'string' ? dep : dep.id;
+}
+
+function depExternNameOf(dep, depCrate) {
+  if (typeof dep === 'object' && dep.extern_name) return dep.extern_name;
+  return depCrate ? depCrate.name : depIdOf(dep);
+}
+
+function crateSourceBytes(crate) {
+  let total = 0;
+  for (const content of Object.values(crate.files || {})) {
+    total += content.length;
+  }
+  return total;
+}
+
 function computeCriticalPriorities(crates) {
   const byId = new Map(crates.map((c) => [c.id, c]));
   const dependents = new Map(crates.map((c) => [c.id, []]));
+  const sizeWeight = new Map();
   for (const c of crates) {
-    for (const depId of c.deps || []) {
+    sizeWeight.set(c.id, Math.max(1, Math.ceil(crateSourceBytes(c) / 16384)));
+    for (const dep of c.deps || []) {
+      const depId = depIdOf(dep);
       if (dependents.has(depId)) dependents.get(depId).push(c.id);
     }
   }
   const memo = new Map();
-  const depth = (id) => {
+  const weight = (id) => {
     if (memo.has(id)) return memo.get(id);
-    let best = 1;
+    const own = sizeWeight.get(id) || 1;
+    let bestChild = 0;
     for (const dep of dependents.get(id) || []) {
-      best = Math.max(best, 1 + depth(dep));
+      bestChild = Math.max(bestChild, weight(dep));
     }
-    memo.set(id, best);
-    return best;
+    const score = own + bestChild;
+    memo.set(id, score);
+    return score;
   };
   const out = new Map();
   for (const c of crates) {
-    out.set(c.id, depth(c.id));
+    out.set(c.id, weight(c.id));
   }
-  // Also compute transitive dependency closure for each crate.
   const transitive = new Map();
   const collect = (id, acc) => {
     const c = byId.get(id);
     if (!c) return;
-    for (const depId of c.deps || []) {
+    for (const dep of c.deps || []) {
+      const depId = depIdOf(dep);
       if (!acc.has(depId)) {
         acc.add(depId);
         collect(depId, acc);
@@ -857,10 +894,16 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
   }
 
   // Launch every crate asynchronously; dependencies synchronize on `metaReady` (Tier 1 .rmeta pipelining!).
+  const effectiveWorkers = Math.max(1, Math.min(activeWorkerLimit, poolWorkers.length || 1));
+
   const cratePromises = crates.map(async (c) => {
     const st = crateState.get(c.id);
     const transDeps = transitive.get(c.id) || [];
-    const directDeps = new Set(c.deps || []);
+    const directExterns = new Map();
+    for (const dep of c.deps || []) {
+      const depId = depIdOf(dep);
+      directExterns.set(depId, depExternNameOf(dep, byId.get(depId)));
+    }
 
     // Wait ONLY for upstream `.rmeta` (NOT upstream emit objects!).
     if (transDeps.length > 0) {
@@ -875,7 +918,7 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
       const depSt = crateState.get(depId);
       return {
         crateName: depSt.spec.name,
-        externName: directDeps.has(depId) ? depSt.spec.name : '',
+        externName: directExterns.get(depId) || '',
         metadataDigestHex: depSt.metadataDigestHex,
         objectDigests: [], // Empty objects -> Tier 1 .rmeta pipelining!
       };
@@ -887,26 +930,48 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
     encodeBinStr(parts, c.root);
     encodeBinStr(parts, c.name);
     encodeBinStr(parts, c.kind);
-    encodeBinStr(parts, '2024');
+    encodeBinStr(parts, c.edition || '2024');
     encodeBinStr(parts, optLevel);
     parts.push(analyseLibSet.digestBytes);
     const entries = Object.entries(effectiveFiles).sort((a, b) => (a[0] < b[0] ? -1 : 1));
     encodeBinU32(parts, entries.length);
-    for (const [path, text] of entries) {
+    let sourceBytes = 0;
+    for (const [path, fileText] of entries) {
+      sourceBytes += fileText.length;
       encodeBinStr(parts, path);
-      encodeBinBytes(parts, encoder.encode(text));
+      encodeBinBytes(parts, encoder.encode(fileText));
     }
     const extraCodegen = [];
+    if (c.codegen_metadata) {
+      extraCodegen.push(`metadata=${c.codegen_metadata}`);
+    }
     if (c.kind === 'cdylib' && strip && strip !== 'none') {
       extraCodegen.push(`strip=${strip}`);
     }
-    if (!isMultiCrate && poolWorkers.length > 1) {
-      // Fan out single-crate CGUs across Web Workers so single-crate presets parallelize emit too.
-      extraCodegen.push(`codegen-units=${Math.min(4, poolWorkers.length)}`);
+    if (effectiveWorkers > 1 && (!isMultiCrate || sourceBytes >= 250000)) {
+      // Fan out CGUs across Web Workers on single-crate presets and large crates in workspaces.
+      extraCodegen.push(`codegen-units=${Math.min(4, effectiveWorkers)}`);
     }
     encodeBinU32(parts, extraCodegen.length);
     for (const flag of extraCodegen) {
       encodeBinStr(parts, flag);
+    }
+
+    const cfgs = c.cfgs || [];
+    const checkCfgs = c.check_cfgs || [];
+    const envVars = c.env || [];
+    const capLints = c.cap_lints_allow ? 1 : 0;
+    if (cfgs.length > 0 || checkCfgs.length > 0 || envVars.length > 0 || capLints > 0) {
+      encodeBinU32(parts, cfgs.length);
+      for (const cfg of cfgs) encodeBinStr(parts, cfg);
+      encodeBinU32(parts, checkCfgs.length);
+      for (const chk of checkCfgs) encodeBinStr(parts, chk);
+      encodeBinU32(parts, envVars.length);
+      for (const [k, v] of envVars) {
+        encodeBinStr(parts, k);
+        encodeBinStr(parts, v);
+      }
+      encodeBinU32(parts, capLints);
     }
 
     const packed = callCodec('pack_analyse_input', concatUint8(parts));
@@ -1035,7 +1100,7 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
         timeline: {
           totalMillis: Math.max(1, Math.round(performance.now() - tStart)),
           cpuMillis: analyseCpuMillis + emitCpuMillis,
-          workers: Math.max(1, poolWorkers.length),
+          workers: effectiveWorkers,
           cacheHits,
           totalTasks,
           events,
@@ -1049,13 +1114,17 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
   // Link the root cdylib crate with all transitive library objects.
   const rootSt = crateState.get(rootCrate.id);
   const rootTransDeps = transitive.get(rootCrate.id) || [];
-  const rootDirectDeps = new Set(rootCrate.deps || []);
+  const rootDirectExterns = new Map();
+  for (const dep of rootCrate.deps || []) {
+    const depId = depIdOf(dep);
+    rootDirectExterns.set(depId, depExternNameOf(dep, byId.get(depId)));
+  }
 
   const addedForLink = rootTransDeps.map((depId) => {
     const depSt = crateState.get(depId);
     return {
       crateName: depSt.spec.name,
-      externName: rootDirectDeps.has(depId) ? depSt.spec.name : '',
+      externName: rootDirectExterns.get(depId) || '',
       metadataDigestHex: depSt.metadataDigestHex,
       objectDigests: depSt.objectDigests,
     };
@@ -1139,7 +1208,7 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
       timeline: {
         totalMillis,
         cpuMillis,
-        workers: Math.max(1, poolWorkers.length),
+        workers: effectiveWorkers,
         cacheHits,
         totalTasks,
         events,
@@ -1172,7 +1241,7 @@ async function compileWorkspace({ crates, optLevel, strip, fresh }) {
       timeline: {
         totalMillis,
         cpuMillis,
-        workers: Math.max(1, poolWorkers.length),
+        workers: effectiveWorkers,
         cacheHits,
         totalTasks,
         events,
@@ -1189,6 +1258,17 @@ self.onmessage = async (event) => {
       await checkCacheStatus();
     } else if (msg.type === 'init') {
       await init();
+    } else if (msg.type === 'set-workers') {
+      const requested = Number(msg.count) || 0;
+      const nextLimit = requested > 0 ? Math.min(Math.max(requested, 1), 16) : defaultWorkerCount;
+      await ensureWorkerPoolSize(nextLimit);
+      activeWorkerLimit = Math.min(nextLimit, poolWorkers.length || 1);
+      postMessage({
+        type: 'workers-updated',
+        workers: activeWorkerLimit,
+        defaultWorkerCount,
+        hardwareConcurrency: navigator.hardwareConcurrency || 4,
+      });
     } else if (msg.type === 'compile') {
       const crates = msg.crates
         ? msg.crates
