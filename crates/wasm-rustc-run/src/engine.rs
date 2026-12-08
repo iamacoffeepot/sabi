@@ -123,6 +123,10 @@ pub fn engine(limits: Limits) -> Result<Engine, Fault> {
 }
 
 /// Which allocation strategy a cached engine uses.
+///
+/// `Pooled` and `OnDemand` share identical compiled code (`<program>-plain-rN.cwasm`). `Kept` disables copy-on-write memory
+/// initialization for `memfd`-backed memories, so Wasmtime refuses code compiled for the other engines and `Kept`
+/// caches its own compiled form (`<program>-plain-kept-rN.cwasm`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EngineKind {
     /// Pooled instances with resident linear memory: for fresh non-snapshot runs (`emit`, `link`, whole `analyse`).
@@ -131,6 +135,16 @@ pub enum EngineKind {
     OnDemand,
     /// On-demand `memfd` linear memory: for paused runs whose state is kept and forked into tasks.
     Kept,
+}
+
+impl EngineKind {
+    /// What the name of a program's compiled form carries for this engine, after whether it counts fuel.
+    const fn in_a_file_name(self) -> &'static str {
+        match self {
+            Self::Pooled | Self::OnDemand => "",
+            Self::Kept => "-kept",
+        }
+    }
 }
 
 /// The engine for fresh non-snapshot runs: as [`engine`], using Wasmtime's pooling allocator (when built with the
@@ -166,7 +180,8 @@ pub fn engine_pooled(limits: Limits) -> Result<Engine, Fault> {
 
 /// The engine for a run whose paused program is kept: as [`engine`], with each instance's memory a file the kernel
 /// holds where the platform has one, so that keeping the program copies none of its memory
-/// ([`crate::memory_file`]). Code compiled for one engine is valid for the other.
+/// ([`crate::memory_file`]). The engine refuses code compiled for the other engines, so it caches its own compiled
+/// form ([`EngineKind::Kept`]).
 pub fn engine_for_kept(limits: Limits) -> Result<Engine, Fault> {
     #[cfg_attr(not(target_os = "linux"), expect(unused_mut, reason = "only a platform with such a file sets it"))]
     let mut config = config(limits);
@@ -239,7 +254,7 @@ pub fn cached_compiled(
     if let Some(found) = entry.as_ref() {
         return Ok((found.clone(), Load { compiled: false, millis: 0 }));
     }
-    let (module, load) = compiled(store, engine, program, framed, limits)?;
+    let (module, load) = compiled(store, engine, kind, program, framed, limits)?;
     *entry = Some(module.clone());
     drop(entry);
     Ok((module, load))
@@ -308,11 +323,12 @@ pub struct Load {
     pub millis: u64,
 }
 
-/// The compiled form of the program, made now if the cache does not hold it. `framed` fetches the module's framed
-/// bytes from the store, and is called only when the engine has to compile.
+/// The compiled form of the program for `engine` (of `kind`), made now if the cache does not hold it. `framed`
+/// fetches the module's framed bytes from the store, and is called only when the engine has to compile.
 pub fn compiled(
     store: &Store,
     engine: &Engine,
+    kind: EngineKind,
     program: Digest,
     framed: impl FnOnce() -> Result<Vec<u8>, Fault>,
     limits: Limits,
@@ -326,7 +342,8 @@ pub fn compiled(
         "plain"
     };
     let cache = store.root().join(".compiled");
-    let path = cache.join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.cwasm"));
+    let name = format!("{program}-{fuelled}{}-r{SETTINGS_REVISION}", kind.in_a_file_name());
+    let path = cache.join(format!("{name}.cwasm"));
 
     // SAFETY: the file was written by `precompile_module` below, by this runner or an earlier run of it, into a
     // directory under the store that only the runner writes. Wasmtime refuses a file made by another version or
@@ -339,8 +356,7 @@ pub fn compiled(
     // time and over 5 GB of memory, and a test suite starts many runners at once on a store that has no compiled
     // form yet: without the lock each of them would compile it. The lock is released when `lock` is dropped.
     fs::create_dir_all(&cache).map_err(Fault::runner)?;
-    let lock = fs::File::create(cache.join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.lock")))
-        .map_err(Fault::runner)?;
+    let lock = fs::File::create(cache.join(format!("{name}.lock"))).map_err(Fault::runner)?;
     lock.lock().map_err(Fault::runner)?;
 
     // SAFETY: as above. Another process may have compiled the program while this one waited for the lock; the
@@ -390,8 +406,15 @@ pub fn forget_compiled(store: &Store, program: Digest) -> Result<(), Fault> {
         let mut cache = module_cache().lock().unwrap_or_else(PoisonError::into_inner);
         cache.retain(|(root, digest, _, _), _| !(root == store.root() && *digest == program));
     }
-    for fuelled in ["fuel", "plain"] {
-        let path = store.root().join(".compiled").join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.cwasm"));
+    let every_form = [
+        ("fuel", EngineKind::OnDemand),
+        ("fuel", EngineKind::Kept),
+        ("plain", EngineKind::OnDemand),
+        ("plain", EngineKind::Kept),
+    ];
+    for (fuelled, kind) in every_form {
+        let name = format!("{program}-{fuelled}{}-r{SETTINGS_REVISION}.cwasm", kind.in_a_file_name());
+        let path = store.root().join(".compiled").join(name);
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

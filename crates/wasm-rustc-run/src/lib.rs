@@ -259,7 +259,8 @@ pub fn load(store: &Store, program: Digest, fuel: Option<u64>, forget: bool) -> 
         engine::forget_compiled(store, program)?;
     }
     let framed = || store.get(program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
-    engine::compiled(store, &engine::engine(limits)?, program, framed, limits).map(|(_, load)| load)
+    let kind = engine::EngineKind::OnDemand;
+    engine::compiled(store, &engine::engine(limits)?, kind, program, framed, limits).map(|(_, load)| load)
 }
 
 /// One or two runs from scratch, as `mode` asks.
