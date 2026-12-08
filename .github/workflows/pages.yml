@@ -14,7 +14,7 @@ on:
       release_tag:
         description: "Release tag holding prebuilt .wasm.gz assets"
         required: false
-        default: "rustc-1.100.1-rc3"
+        default: "rustc-1.100.1-rc4"
 
 permissions:
   contents: read
@@ -41,7 +41,7 @@ jobs:
       - name: Assemble static site with prebuilt release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name || 'rustc-1.100.1-rc3' }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.event.release.tag_name || 'rustc-1.100.1-rc4' }}
         run: |
           mkdir -p _site/assets
           cp -r web/* _site/
