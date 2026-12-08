@@ -9,7 +9,7 @@ use crate::kinds::options::Options;
 use crate::kinds::source::{Diagnostics, SourceTree};
 use crate::kinds::task::{
     Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CompareCheckedTask, ComparedChecked, CrateSize, LowerUnitTask,
-    LoweredUnits, Units,
+    LoweredUnits, OptimiseGroupTask, Units,
 };
 use crate::kinds::tokens::{TokensReply, TokensRequest};
 use crate::kinds::unit::UnitIr;
@@ -171,6 +171,7 @@ known_kinds!(
     ComparedChecked,
     CrateSize,
     CheckGroupTask,
+    OptimiseGroupTask,
     EmitResult,
     LinkLibraries,
     LinkInput,

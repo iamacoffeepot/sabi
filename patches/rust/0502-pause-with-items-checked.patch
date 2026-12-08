@@ -1,0 +1,97 @@
+--- a/compiler/rustc_driver_impl/src/lib.rs
++++ b/compiler/rustc_driver_impl/src/lib.rs
+@@ -329,6 +329,22 @@
+         return None;
+     }
+ 
++    // A compilation asked to pause with its items checked checks them here, and is kept.
++    #[cfg(rp_fills)]
++    if resume::pauses_with_items_checked(tcx) {
++        return None;
++    }
++
++    continue_with_analysis(compiler, tcx, callbacks)
++}
++
++/// What `run_compiler` does with a crate from its analysis on, up to the linker it hands back.
++/// A compilation that paused with its items checked continues here.
++pub fn continue_with_analysis<'tcx>(
++    compiler: &interface::Compiler,
++    tcx: TyCtxt<'tcx>,
++    callbacks: &mut (dyn Callbacks + Send),
++) -> Option<Linker> {
+     tcx.ensure_ok().analysis(());
+ 
+     if callbacks.after_analysis(compiler, tcx) == Compilation::Stop {
+--- a/compiler/rustc_hir_analysis/src/lib.rs
++++ b/compiler/rustc_hir_analysis/src/lib.rs
+@@ -146,6 +146,12 @@
+ pub fn check_crate(tcx: TyCtxt<'_>) {
+     let _prof_timer = tcx.sess.timer("type_check_crate");
+ 
++    check_crate_items(tcx);
++    check_crate_bodies(tcx);
++}
++
++/// The part of `check_crate` that looks at no body: the crate's items are well-formed and coherent.
++pub fn check_crate_items(tcx: TyCtxt<'_>) {
+     tcx.sess.time("coherence_checking", || {
+         // When discarding query call results, use an explicit type to indicate
+         // what we are intending to discard, to help future type-based refactoring.
+@@ -160,7 +166,10 @@
+         let _: R = tcx.ensure_result().crate_inherent_impls_validity_check(());
+         let _: R = tcx.ensure_result().crate_inherent_impls_overlap_check(());
+     });
++}
+ 
++/// The part of `check_crate` that comes once the items are checked: every body is type-checked.
++pub fn check_crate_bodies(tcx: TyCtxt<'_>) {
+     tcx.par_hir_body_owners(|item_def_id| {
+         let def_kind = tcx.def_kind(item_def_id);
+         // Make sure we evaluate all static and (non-associated) const items, even if unused.
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -1111,6 +1111,30 @@
+ /// Runs all analyses that we guarantee to run, even if errors were reported in earlier analyses.
+ /// This function never fails.
+ fn run_required_analyses(tcx: TyCtxt<'_>) {
++    // A compilation that paused with its items checked has done what comes before any body.
++    #[cfg(rp_fills)]
++    let items_checked = crate::pause::items_are_checked();
++    #[cfg(not(rp_fills))]
++    let items_checked = false;
++    if items_checked {
++        rustc_hir_analysis::check_crate_bodies(tcx);
++    } else {
++        check_before_items(tcx);
++        rustc_hir_analysis::check_crate(tcx);
++    }
++
++    check_after_items(tcx);
++}
++
++/// What the analysis of a crate does before it looks at any body, by the functions the analysis does it with.
++#[cfg(rp_fills)]
++pub fn check_items(tcx: TyCtxt<'_>) {
++    check_before_items(tcx);
++    rustc_hir_analysis::check_crate_items(tcx);
++}
++
++/// What the analysis of a crate does before it checks the crate's items.
++fn check_before_items(tcx: TyCtxt<'_>) {
+     if tcx.sess.opts.unstable_opts.input_stats {
+         rustc_passes::input_stats::print_hir_stats(tcx);
+     }
+@@ -1162,8 +1186,11 @@
+     sess.time("emit_ast_lowering_delayed_lints", || {
+         emit_delayed_lints(tcx);
+     });
++}
+ 
+-    rustc_hir_analysis::check_crate(tcx);
++/// What the analysis of a crate does once its items are checked and its bodies type-checked.
++fn check_after_items(tcx: TyCtxt<'_>) {
++    let sess = tcx.sess;
+     // Freeze definitions as we don't add new ones at this point.
+     // We need to wait until now since we synthesize a by-move body
+     // for all coroutine-closures.

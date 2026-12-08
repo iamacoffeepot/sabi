@@ -355,10 +355,10 @@ fn second_step(
             (ended, store)
         }
     };
-    let State { mut wasi, memory_bytes, memory_refused, tasks, tasks_millis, took, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, memory_refused, tasks, tasks_millis, took, said, .. } = store.into_data();
     match engine::stopped(started, &mut wasi) {
         Stop::Fault(fault) if bound(&fault, memory_refused) => Ok(Second::Bound(fault.of_a_program_at(memory_bytes))),
-        stop => Ok(Second::Stopped(Finished { stop, wasi, memory_bytes, tasks, tasks_millis, took })),
+        stop => Ok(Second::Stopped(Finished { stop, wasi, memory_bytes, tasks, tasks_millis, took, said })),
     }
 }
 

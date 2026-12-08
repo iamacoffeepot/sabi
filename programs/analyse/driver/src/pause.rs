@@ -23,6 +23,10 @@ use rustc_middle::ty::TyCtxt;
 pub enum Pause {
     /// The crate is parsed, expanded and resolved. Nothing has been lowered or checked.
     AfterExpansion,
+    /// The crate's items are checked: everything upstream's analysis does before it checks a body is done, and no
+    /// body has been checked. Not a callback of upstream's driver: the driver pauses there on its way to the
+    /// analysis when it was asked to (hole 0502).
+    ItemsChecked,
     /// The crate passed analysis. Nothing has been handed to the backend.
     AfterAnalysis,
     /// Code generation has been started: upstream has done everything it does inside the global context, the
@@ -72,6 +76,15 @@ impl Pauses {
             }
         }
         Compilation::Continue
+    }
+
+    /// Asks upstream's driver for the pause this is at, when the pause is none of the driver's callbacks: the one
+    /// with the crate's items checked, which the driver makes on its way to the analysis.
+    #[cfg(rp_fills)]
+    fn ask_the_driver(self) {
+        if self.0 == Plan::At(Pause::ItemsChecked) {
+            rustc_driver_impl::resume::pause_with_items_checked();
+        }
     }
 }
 
@@ -136,8 +149,10 @@ mod paused {
         // pause is reached by going on from the callback before it.
         let first = match pause {
             Pause::AfterExpansion => Pause::AfterExpansion,
+            Pause::ItemsChecked => Pause::ItemsChecked,
             Pause::AfterAnalysis | Pause::CodeStarted => Pause::AfterAnalysis,
         };
+        Pauses::at(first).ask_the_driver();
         let underway = Underway::begin(&request);
         let sink = underway.sink.clone();
         let run = panic::AssertUnwindSafe(|| compile::run(request, make_backend, sink, Pauses::at(first)));
@@ -226,6 +241,7 @@ mod paused {
             let sink = underway.sink.clone();
             let ended = match at {
                 At::Callback(from) => {
+                    pauses.ask_the_driver();
                     let mut hooks = Hooks::past_configuration(sink, pauses);
                     panic::catch_unwind(panic::AssertUnwindSafe(|| resume::resume(from, &mut hooks)))
                 }
@@ -250,6 +266,7 @@ mod paused {
     fn reached(underway: Underway, ended: thread::Result<()>, pause: Pause) -> Result<Reached, ProgramError> {
         let at = match pause {
             Pause::AfterExpansion => Callback::AfterExpansion,
+            Pause::ItemsChecked => Callback::ItemsChecked,
             Pause::AfterAnalysis | Pause::CodeStarted => Callback::AfterAnalysis,
         };
         if rustc_interface::pause::is_paused() {

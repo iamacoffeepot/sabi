@@ -9,7 +9,8 @@
 //! - a definition as its def path hash, and a crate as its stable id;
 //! - a span as its file (the file's stable id, and the crate it belongs to) and its place within that file;
 //! - an expansion as its hash, and a hygiene context as the chain of expansions that makes it;
-//! - an allocation as its content.
+//! - an allocation as what it is to a compilation: the content every literal of it shares, what made it and
+//!   its place among what that made, or its content alone ([`crate::made`]).
 //!
 //! The rules are those of upstream's own cache of query results between compilations
 //! (`rustc_middle::query::on_disk_cache`), whose helpers for hygiene and allocations do the work here too. That
@@ -32,8 +33,20 @@
 mod decode;
 mod encode;
 
-pub(crate) use decode::{Opened, Relocated};
-pub(crate) use encode::Encoder;
+pub(crate) use decode::{Decoder, Opened, Relocated};
+pub(crate) use encode::{Encoder, written_alone};
+
+/// An allocation written as upstream's caches write one.
+const ALLOCATION_AS_UPSTREAM: u8 = 0;
+
+/// Memory shared by content: its content.
+const ALLOCATION_SHARED: u8 = 1;
+
+/// Memory that came out of MIR these bytes hold: its content.
+const ALLOCATION_MADE_HERE: u8 = 2;
+
+/// Memory that came out of something a reader does again: what made it, and its place among what that made.
+const ALLOCATION_MADE_ELSEWHERE: u8 = 3;
 
 /// A span with no place.
 const SPAN_NOWHERE: u8 = 0;

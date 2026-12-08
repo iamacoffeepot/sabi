@@ -29,6 +29,7 @@ wasm_rustc.analyse.task.compare_checked.v1 b521d988789c7406 CompareCheckedTask{c
 wasm_rustc.analyse.compared_checked.v1 a251c78a0376f0a5 ComparedChecked{bodies:u64,}
 wasm_rustc.analyse.crate_size.v1 40e8f39ac22bb299 CrateSize{definitions:u64,}
 wasm_rustc.analyse.task.check_group.v1 ce3cf75a0307af1a CheckGroupTask{group:u64,groups:u64,}
+wasm_rustc.analyse.task.optimise_group.v1 721428fa59fe22f1 OptimiseGroupTask{group:u64,groups:u64,}
 # Superseded kinds: each line above stays as recorded; an artifact of an old name belongs to an earlier revision of
 # the contracts, and a run given one faults (`InputKind`).
 # library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with

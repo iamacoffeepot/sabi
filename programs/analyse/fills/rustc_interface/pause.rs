@@ -57,6 +57,20 @@ pub fn is_paused() -> bool {
     PAUSED.load(Ordering::Relaxed)
 }
 
+/// Whether the checks of the crate's items are done: the compilation paused with them done, and the analysis it
+/// goes on to does not do them again (`passes::run_required_analyses`, hole 0502).
+static ITEMS_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Says that the checks of the crate's items are done (`passes::check_items`).
+pub fn note_items_checked() {
+    ITEMS_CHECKED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the checks of the crate's items are done already.
+pub(crate) fn items_are_checked() -> bool {
+    ITEMS_CHECKED.load(Ordering::Relaxed)
+}
+
 /// Keeps the session globals of a paused compilation, and frees those of one that ended.
 pub(crate) fn keep_session_globals(globals: Box<SessionGlobals>) {
     if is_paused() {

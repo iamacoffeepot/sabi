@@ -24,7 +24,7 @@ pub use log::{RunLog, json_text};
 pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
-use engine::{Finished, Limits, Stop, Took};
+use engine::{Finished, Limits, Said, Stop, Took};
 use parts::Entry;
 use remembered::Remembered;
 use snapshot::Second;
@@ -277,11 +277,12 @@ fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
 
 /// One run from scratch. A run that took anything its tasks worked out and whose compilation failed is thrown away
 /// and run again whole, and the whole run's outcome is the run's: an error can say something that depends on how
-/// much work came before it (the number of an allocation), and taking work from tasks changes that. The time of
-/// the run thrown away is counted with the whole run's.
+/// much work came before it (the number of an allocation), and taking work from tasks changes that. So is a run
+/// whose program says its result is not a whole run's. The time of the run thrown away is counted with the whole
+/// run's.
 fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
     match from_a_snapshot_or_fresh(store, request, Driven::AsAsked) {
-        Err(Unfinished::TookAndFailed { wall_millis }) => {
+        Err(Unfinished::NotAsWhole { wall_millis }) => {
             RunLog::of(store).whole_again(request).map_err(Fault::runner)?;
             let whole = from_a_snapshot_or_fresh(store, request, Driven::Whole).map_err(Unfinished::into_fault)?;
             Ok(Ran { wall_millis: whole.wall_millis.saturating_add(wall_millis), ..whole })
@@ -332,9 +333,9 @@ enum Unfinished {
     Fault(Fault),
     /// A run from the snapshot of `set` reached a bound of fuel or memory, which a fresh run may not reach.
     Bound { set: Digest, fault: Fault },
-    /// The run took something its tasks worked out and its compilation failed, after this long: what it left is
-    /// thrown away.
-    TookAndFailed { wall_millis: u64 },
+    /// What the run left, after this long, cannot be taken for what a whole run leaves, and is thrown away: it took
+    /// something its tasks worked out and its compilation failed, or its program said so itself.
+    NotAsWhole { wall_millis: u64 },
 }
 
 impl From<Fault> for Unfinished {
@@ -347,7 +348,7 @@ impl Unfinished {
     fn into_fault(self) -> Fault {
         match self {
             Self::Fault(fault) | Self::Bound { fault, .. } => fault,
-            Self::TookAndFailed { .. } => Fault::runner("a run driven whole took something from tasks"),
+            Self::NotAsWhole { .. } => Fault::runner("a run driven whole is to be run whole again"),
         }
     }
 }
@@ -408,7 +409,7 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Resu
         }
         None => (Start::Fresh, engine::run(&engine, &module, wasi, limits, entry.clone())?),
     };
-    let Finished { stop, mut wasi, memory_bytes, tasks, tasks_millis, took } = finished;
+    let Finished { stop, mut wasi, memory_bytes, tasks, tasks_millis, took, said } = finished;
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
@@ -421,8 +422,9 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Resu
     let known: BTreeSet<Digest> = closure.union(&answers).copied().collect();
     let left = view.left(wasi.into_files());
     let failed_on_what_it_took = took == Took::FromTasks && check::failed_to_compile(&left);
-    if failed_on_what_it_took {
-        return Err(Unfinished::TookAndFailed { wall_millis });
+    let not_as_whole = said == Said::NotAsWhole || failed_on_what_it_took;
+    if not_as_whole {
+        return Err(Unfinished::NotAsWhole { wall_millis });
     }
     let result = check::accept(store, left, &known, request.result_kind)?;
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })

@@ -72,6 +72,11 @@ const PAUSED: u8 = 1;
 #[cfg(rp_fills)]
 const FAULT: u8 = 2;
 
+/// A call of a run taken in parts ended at the run's end, with a result that is not the one a whole run writes:
+/// the runner is to throw it away and run the crate whole.
+#[cfg(rp_fills)]
+const NOT_AS_WHOLE: u8 = 3;
+
 /// What [`UNTIL`] holds when `main` runs to the run's end, and what [`rp_analyse_resume_until`] is given to go on
 /// to it.
 #[cfg(rp_fills)]
@@ -81,8 +86,9 @@ const TO_THE_END: u32 = 0;
 #[cfg(rp_fills)]
 static UNTIL: AtomicU32 = AtomicU32::new(TO_THE_END);
 
-/// The pause a number names to the two entries below: 1 is after expansion, 2 after analysis, and 3 once code
-/// generation is started, where the crate is split into units and none is lowered.
+/// The pause a number names to the two entries below: 1 is after expansion, 2 after analysis, 3 once code
+/// generation is started, where the crate is split into units and none is lowered, and 4 with the crate's items
+/// checked and no body checked, which a compilation meets between 1 and 2.
 #[cfg(rp_fills)]
 fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
     use wasm_rustc_analyse_driver::pause::Pause;
@@ -91,6 +97,7 @@ fn pause_named(number: u32) -> Option<wasm_rustc_analyse_driver::pause::Pause> {
         1 => Some(Pause::AfterExpansion),
         2 => Some(Pause::AfterAnalysis),
         3 => Some(Pause::CodeStarted),
+        4 => Some(Pause::ItemsChecked),
         _ => None,
     }
 }
@@ -101,6 +108,7 @@ fn status(progress: Result<program::Progress, program::Fault>) -> u8 {
     match progress {
         Ok(program::Progress::Finished) => FINISHED,
         Ok(program::Progress::Paused) => PAUSED,
+        Ok(program::Progress::NotAsWhole) => NOT_AS_WHOLE,
         Err(fault) => {
             eprintln!("analyse: {fault}");
             FAULT
@@ -109,7 +117,8 @@ fn status(progress: Result<program::Progress, program::Fault>) -> u8 {
 }
 
 /// Runs `main` up to the pause `pause` names. [`PAUSED`] when it paused there; [`FINISHED`] when the run ended
-/// first, as a run does that stops early; [`FAULT`] when it failed or `pause` names none.
+/// first, as a run does that stops early; [`NOT_AS_WHOLE`] when it ended first and a whole run would say
+/// otherwise; [`FAULT`] when it failed or `pause` names none.
 ///
 /// The run starts through the program's own start and not through a call of its own, so that the standard
 /// library's runtime is as a whole run has it: a panic names the thread `main`, as a whole run's does.

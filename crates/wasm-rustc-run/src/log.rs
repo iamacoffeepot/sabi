@@ -152,8 +152,9 @@ impl RunLog {
         ))
     }
 
-    /// A run that took something its tasks worked out, whose compilation failed, and is run again whole: the event
-    /// that comes before the whole run's own.
+    /// A run whose result cannot be taken for a whole run's (it took something its tasks worked out and its
+    /// compilation failed, or its program said so) and is run again whole: the event that comes before the whole
+    /// run's own.
     pub(crate) fn whole_again(&self, request: &Request) -> io::Result<()> {
         let (program, input) = (request.program, request.input);
         self.append(&format!(r#"{{"event":"whole-again","program":"{program}","input":"{input}","at":"{}"}}"#, now()))

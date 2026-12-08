@@ -4,7 +4,8 @@
 //! A program that can be taken in parts exports two entries beside its `main`. [`RUN_UNTIL`] starts the run and
 //! takes the number of the pause to stop at; [`RESUME_UNTIL`] goes on with it and takes the number of the next
 //! pause, or [`TO_THE_END`]. Each answers [`FINISHED`] when the run ended, with its result written as `main`
-//! writes it, or [`PAUSED`] when it stopped where it was asked to. What the numbers mean is the program's own.
+//! writes it, [`PAUSED`] when it stopped where it was asked to, or [`NOT_AS_WHOLE`] when the run ended and the
+//! program knows its result is not the one a whole run writes. What the numbers mean is the program's own.
 //!
 //! The runner's environment names the pauses of every run of such a program (`WASM_RUSTC_PAUSES`: numbers, in the
 //! order the program meets them, separated by commas). A program without the two entries runs whole, whatever the
@@ -15,7 +16,7 @@
 //!
 //! A run that took anything its tasks worked out and whose compilation failed is thrown away and run again
 //! whole ([`crate::run`]): what a failing compilation says is what a whole run says, whatever the tasks changed
-//! about the order of its work.
+//! about the order of its work. So is a run whose program answers [`NOT_AS_WHOLE`].
 //!
 //! Between two parts the same instance is called again, unless the environment also asks for an instance to each
 //! part (`WASM_RUSTC_PAUSES_FRESH`, set to anything). Then the runner keeps the paused program whole, drops its
@@ -32,7 +33,7 @@ use std::time::Instant;
 
 use wasmtime::{Engine, Instance, Module};
 
-use crate::engine::{Ended, Limits, State, TaskRun, Took};
+use crate::engine::{Ended, Limits, Said, State, TaskRun, Took};
 use crate::snapshot::{Paused, TASK, place_beside_input};
 use crate::task::Lowered;
 use crate::{Fault, task, wasi};
@@ -51,6 +52,9 @@ const FINISHED: i32 = 0;
 
 /// The status of a call that stopped at the pause it was given.
 const PAUSED: i32 = 1;
+
+/// The status of a call that ended the run with a result the program knows is not the one a whole run writes.
+const NOT_AS_WHOLE: i32 = 3;
 
 /// The runner's own environment variable naming the pauses of a run in parts.
 const PAUSES_VARIABLE: &str = "WASM_RUSTC_PAUSES";
@@ -95,7 +99,9 @@ pub enum Tasks {
     /// handed nothing.
     CheckedAt(i32),
     /// At this pause, the crate's bodies ([`crate::task::handed`]): tasks check them in groups, as many as the
-    /// crate's size is worth, and the run is handed what each wrote before it goes on.
+    /// crate's size is worth, and the run is handed what each wrote before it goes on. When the run also pauses
+    /// after its analysis, a second wave of tasks optimises the bodies there, and the run is handed that too
+    /// ([`crate::task::Wave`]).
     HandedAt(i32),
 }
 
@@ -219,6 +225,10 @@ pub fn call(
 
     let ended = match called {
         Ok(FINISHED) => Ok(()),
+        Ok(NOT_AS_WHOLE) => {
+            store.data_mut().said = Said::NotAsWhole;
+            Ok(())
+        }
         Ok(status) => Err(Ended::Stopped(wasmtime::Error::new(wasi::Exit(status.cast_unsigned())))),
         Err(ended) => Err(ended),
     };
@@ -245,8 +255,16 @@ fn between(
         Tasks::UnitsAt(pause) if *pause == at => task::owed_units(&mut store.data_mut().wasi),
         Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => Vec::new(),
     };
+    let wave = match &parts.tasks {
+        Tasks::HandedAt(_) if at == task::AFTER_ANALYSIS => task::Wave::Optimises,
+        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => {
+            task::Wave::Checks
+        }
+    };
     let groups = match &parts.tasks {
-        Tasks::HandedAt(pause) if *pause == at => task::groups_for(task::crate_definitions(&mut store.data_mut().wasi)),
+        Tasks::HandedAt(pause) if *pause == at || wave == task::Wave::Optimises => {
+            task::groups_for(task::crate_definitions(&mut store.data_mut().wasi))
+        }
         Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => 0,
     };
     let has_task = match &parts.tasks {
@@ -301,7 +319,7 @@ fn between(
         }
         Tasks::HandedAt(_) if has_task => {
             let error = || store.data().wasi.error_for_session();
-            let (ran, written) = task::handed(engine, module, &kept, groups, limits, error)?;
+            let (ran, written) = task::handed(engine, module, &kept, wave, groups, limits, error)?;
             let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun {
                 pause: at,
                 task,
@@ -327,7 +345,7 @@ fn between(
         store.data_mut().took = Took::FromTasks;
     }
     for (number, written) in checked.iter().enumerate() {
-        place_beside_input(&mut store.data_mut().wasi, &format!("{}{number}", task::HANDED_CHECKED), written)?;
+        place_beside_input(&mut store.data_mut().wasi, &format!("{}{number}", wave.handed_as()), written)?;
         store.data_mut().took = Took::FromTasks;
     }
     Ok((store, instance))
@@ -343,9 +361,9 @@ fn entry(store: &mut wasmtime::Store<State>, instance: &Instance, name: &str, pa
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
 
-    use super::{FINISHED, Instances, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
+    use super::{FINISHED, Instances, NOT_AS_WHOLE, PAUSED, Parts, RESUME_UNTIL, RUN_UNTIL, TASK_RUNS, Tasks, call};
     use crate::Fault;
-    use crate::engine::{self, Ended, Limits, State, Stop, TaskRun};
+    use crate::engine::{self, Ended, Limits, Said, State, Stop};
     use crate::snapshot::TASK;
     use crate::wasi::{Exit, Files, Wasi};
     use crate::wasm_bytes::{module, name, section, unsigned};
@@ -441,14 +459,14 @@ mod tests {
     const ENGINES: [Built; 2] = [engine::engine, engine::engine_for_kept];
 
     /// Runs the recording program in parts, in an engine `built` builds, with `answer` as its answer to a pause:
-    /// how the run ended, the calls the run's own program recorded, and what its tasks left.
+    /// how the run ended, the calls the run's own program recorded, and the run's state at its end.
     fn calls(
         built: Built,
         pauses: &[i32],
         instances: Instances,
         tasks: Tasks,
         answer: i32,
-    ) -> (Result<(), Ended>, Vec<u8>, Vec<TaskRun>) {
+    ) -> (Result<(), Ended>, Vec<u8>, State) {
         let limits = Limits { fuel: None, memory_limit_bytes: None };
         let engine = built(limits).unwrap();
         let module = Module::new(&engine, recording_module()).unwrap();
@@ -460,7 +478,20 @@ mod tests {
         let (ended, mut store, instance) = call(&engine, &module, limits, store, instance, &parts).unwrap();
         let memory = instance.get_memory(&mut store, "memory").unwrap();
         let recorded = memory.data(&store).iter().copied().take_while(|byte| *byte != 0).collect();
-        (ended, recorded, store.into_data().tasks)
+        (ended, recorded, store.into_data())
+    }
+
+    #[test]
+    fn a_program_that_says_its_result_is_not_a_whole_runs_ends_the_run_with_that_said() {
+        // Catches the status taken for a failing exit (the run faults, where the crate was to be run whole) and
+        // taken for the plain end (what the program left is accepted as the result).
+        let (ended, recorded, state) = calls(engine::engine, &[4, 2], Instances::Same, Tasks::NoTask, NOT_AS_WHOLE);
+        assert!(ended.is_ok());
+        assert_eq!(recorded, [4]);
+        assert_eq!(state.said, Said::NotAsWhole);
+
+        let (_, _, state) = calls(engine::engine, &[4, 2], Instances::Same, Tasks::NoTask, FINISHED);
+        assert_eq!(state.said, Said::Nothing);
     }
 
     #[test]
@@ -510,7 +541,8 @@ mod tests {
         let ways = ENGINES.into_iter().flat_map(|built| [(built, Instances::Same), (built, Instances::Fresh)]);
         for (built, instances) in ways {
             let task: Arc<[u8]> = Arc::from(&b"the framed bytes of a task"[..]);
-            let (ended, recorded, tasks) = calls(built, &[1, 2], instances, Tasks::Each(task), PAUSED);
+            let (ended, recorded, state) = calls(built, &[1, 2], instances, Tasks::Each(task), PAUSED);
+            let tasks = state.tasks;
             assert!(ended.is_ok());
             assert_eq!(recorded, [1, 2 | RESUMED, RESUMED], "{instances:?}");
             assert!(!recorded.contains(&TASKED));

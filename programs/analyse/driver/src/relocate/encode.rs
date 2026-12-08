@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexSet};
 use rustc_middle::mir::interpret::{self, AllocId};
 use rustc_middle::ty::codec::TyEncoder;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -16,7 +16,18 @@ use rustc_span::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LOCAL_CRATE, St
 use rustc_span::hygiene::{ExpnHash, ExpnId, HygieneEncodeContext, SyntaxContext};
 use rustc_span::{BytePos, ByteSymbol, SourceFile, Span, SpanEncoder, StableSourceFileId, Symbol};
 
-use super::{SPAN_IN_FILE, SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN};
+use super::{
+    ALLOCATION_AS_UPSTREAM, ALLOCATION_MADE_ELSEWHERE, ALLOCATION_MADE_HERE, ALLOCATION_SHARED, SPAN_IN_FILE,
+    SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN,
+};
+use crate::made::{self, Form, Maker, Name};
+
+/// One value written by itself, for any instance compiling the crate: `write` writes it.
+pub(crate) fn written_alone<'tcx>(tcx: TyCtxt<'tcx>, write: impl FnOnce(&mut Encoder<'tcx>)) -> Rc<[u8]> {
+    let mut encoder = Encoder::new(tcx);
+    write(&mut encoder);
+    encoder.finish(0).into()
+}
 
 /// Writes compiler values as bytes another instance compiling the same crate can read ([`super::Relocated`]).
 pub(crate) struct Encoder<'tcx> {
@@ -34,6 +45,9 @@ pub(crate) struct Encoder<'tcx> {
     last_file: Option<(Arc<SourceFile>, usize)>,
     /// The table of allocations: each one a value has referred to, written after the values.
     allocations: FxIndexSet<AllocId>,
+    /// The MIR written here, by the body's name and the form: an allocation that came out of one of them is
+    /// written as its content, and one that came out of anything else as what made it.
+    mir_written: FxHashSet<(DefPathHash, Form)>,
     /// The table of expansions: each one of this crate a value has referred to. An expansion is written where it
     /// is referred to; the table is there for a reader to see, before it reads any value, that it has them all.
     expansions: FxIndexSet<ExpnHash>,
@@ -54,6 +68,7 @@ impl<'tcx> Encoder<'tcx> {
             files: FxIndexSet::default(),
             last_file: None,
             allocations: FxIndexSet::default(),
+            mir_written: FxHashSet::default(),
             expansions: FxIndexSet::default(),
             hygiene: Rc::default(),
         }
@@ -64,6 +79,11 @@ impl<'tcx> Encoder<'tcx> {
         self.bytes.position()
     }
 
+    /// Says that the MIR of `body` in the form `form` is written here.
+    pub(crate) fn writes_mir(&mut self, body: DefId, form: Form) {
+        self.mir_written.insert((self.tcx.def_path_hash(body), form));
+    }
+
     /// Closes the bytes: the allocations and hygiene contexts the values referred to, the tables, and the
     /// position of `root`, the value a reader starts from.
     pub(crate) fn finish(mut self, root: usize) -> Vec<u8> {
@@ -71,10 +91,30 @@ impl<'tcx> Encoder<'tcx> {
 
         // An allocation may refer to more allocations, which join the table as they are met.
         let mut allocation_positions: Vec<u64> = Vec::new();
+        let mut allocation_kinds: Vec<u8> = Vec::new();
         while allocation_positions.len() < self.allocations.len() {
             let allocation = self.allocations[allocation_positions.len()];
             allocation_positions.push(self.position() as u64);
-            interpret::specialized_encode_alloc_id(&mut self, tcx, allocation);
+            let kind = match made::name_of(tcx, allocation) {
+                Name::Shared(memory) => {
+                    memory.encode(&mut self);
+                    ALLOCATION_SHARED
+                }
+                Name::Made(Maker::Mir(body, form), _, memory) if self.mir_written.contains(&(body, form)) => {
+                    memory.encode(&mut self);
+                    ALLOCATION_MADE_HERE
+                }
+                Name::Made(maker, place, _) => {
+                    maker.write(&mut self);
+                    self.emit_usize(place);
+                    ALLOCATION_MADE_ELSEWHERE
+                }
+                Name::AsUpstreamWritesIt => {
+                    interpret::specialized_encode_alloc_id(&mut self, tcx, allocation);
+                    ALLOCATION_AS_UPSTREAM
+                }
+            };
+            allocation_kinds.push(kind);
         }
 
         // A context is written as the context it was made from, the expansion that made it, and how. An
@@ -98,6 +138,7 @@ impl<'tcx> Encoder<'tcx> {
         let files: Vec<(StableSourceFileId, StableCrateId)> = self.files.iter().copied().collect();
         files.encode(&mut self);
         allocation_positions.encode(&mut self);
+        allocation_kinds.encode(&mut self);
         context_positions.encode(&mut self);
         let expansions: Vec<ExpnHash> = self.expansions.iter().copied().collect();
         expansions.encode(&mut self);

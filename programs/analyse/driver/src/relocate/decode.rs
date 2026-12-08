@@ -5,7 +5,9 @@ use std::mem;
 use std::sync::Arc;
 
 use rustc_data_structures::fx::FxHashMap;
-use rustc_middle::mir::interpret::{AllocDecodingSession, AllocDecodingState, AllocId};
+use rustc_middle::mir::interpret::{
+    AllocDecodingSession, AllocDecodingState, AllocId, CTFE_ALLOC_SALT, ConstAllocation,
+};
 use rustc_middle::ty::codec::TyDecoder;
 use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_serialize::opaque::{MAGIC_END_BYTES, MemDecoder};
@@ -14,7 +16,11 @@ use rustc_span::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LOCAL_CRATE, Lo
 use rustc_span::hygiene::{self, ExpnHash, ExpnId, HygieneDecodeContext, SyntaxContext, SyntaxContextKey};
 use rustc_span::{AttrId, BlobDecoder, BytePos, ByteSymbol, SourceFile, Span, SpanDecoder, StableSourceFileId, Symbol};
 
-use super::{CLOSING_BYTES, SPAN_IN_FILE, SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN};
+use super::{
+    ALLOCATION_AS_UPSTREAM, ALLOCATION_MADE_ELSEWHERE, ALLOCATION_MADE_HERE, ALLOCATION_SHARED, CLOSING_BYTES,
+    SPAN_IN_FILE, SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN,
+};
+use crate::made::{self, Maker};
 
 /// What an [`super::Encoder`] wrote, opened in this instance: its tables, and what this instance has for each
 /// name it has looked up so far. It holds nothing that lives only as long as a compilation does, so it can be
@@ -26,8 +32,12 @@ pub(crate) struct Opened {
     definitions: Vec<(DefPathHash, OnceCell<DefId>)>,
     /// The table of files, and this instance's file for each one looked up.
     files: Vec<((StableSourceFileId, StableCrateId), OnceCell<Arc<SourceFile>>)>,
-    /// The table of allocations, and this instance's allocation for each one read.
+    /// The table of allocations, and this instance's allocation for each one read that is written as upstream's
+    /// caches write one.
     allocations: AllocDecodingState,
+    /// How each allocation of the table is written, where, and this instance's allocation for each one read
+    /// that is written another way.
+    allocations_named: Vec<(u8, usize, OnceCell<AllocId>)>,
     /// Where each hygiene context is written, by its number.
     contexts: FxHashMap<u32, usize>,
     /// This instance's context for each one read.
@@ -65,6 +75,7 @@ impl Opened {
         let definitions = Vec::<DefPathHash>::decode(&mut reader);
         let files = Vec::<(StableSourceFileId, StableCrateId)>::decode(&mut reader);
         let allocation_positions = Vec::<u64>::decode(&mut reader);
+        let allocation_kinds = Vec::<u8>::decode(&mut reader);
         let context_positions = Vec::<(u32, u64)>::decode(&mut reader);
         let expansions = Vec::<ExpnHash>::decode(&mut reader);
 
@@ -72,12 +83,15 @@ impl Opened {
             definitions.into_iter().map(|name| (name, OnceCell::new())).collect(),
             files.into_iter().map(|name| (name, OnceCell::new())).collect(),
         );
+        let named = |(kind, at): (&u8, &u64)| (*kind, *at as usize, OnceCell::new());
+        let allocations_named = allocation_kinds.iter().zip(&allocation_positions).map(named).collect();
         Ok(Self {
             bytes,
             root,
             definitions,
             files,
             allocations: AllocDecodingState::new(allocation_positions),
+            allocations_named,
             contexts: context_positions.into_iter().map(|(number, at)| (number, at as usize)).collect(),
             hygiene: HygieneDecodeContext::default(),
             expansions,
@@ -329,7 +343,30 @@ impl<'tcx> TyDecoder<'tcx> for Decoder<'_, '_, 'tcx> {
     }
 
     fn decode_alloc_id(&mut self) -> AllocId {
-        let allocations = self.allocations;
-        allocations.decode_alloc_id(self)
+        let start = self.position();
+        let number = self.read_u32() as usize;
+        let (kind, at, read) = &self.from.opened.allocations_named[number];
+        if *kind == ALLOCATION_AS_UPSTREAM {
+            // Upstream's reader reads the number itself.
+            let allocations = self.allocations;
+            return self.with_position(start, |this| allocations.decode_alloc_id(this));
+        }
+        if let Some(read) = read.get() {
+            return *read;
+        }
+
+        let tcx = self.from.tcx;
+        let allocation = self.with_position(*at, |this| match *kind {
+            ALLOCATION_SHARED => tcx.reserve_and_set_memory_dedup(ConstAllocation::decode(this), CTFE_ALLOC_SALT),
+            ALLOCATION_MADE_HERE => tcx.reserve_and_set_memory_alloc(ConstAllocation::decode(this)),
+            ALLOCATION_MADE_ELSEWHERE => {
+                let maker = Maker::read(this);
+                let place = this.read_usize();
+                made::made_by(tcx, &maker, place)
+            }
+            kind => panic!("an allocation written as {kind}"),
+        });
+        // Reading it may have read it: memory that points into what made it.
+        *read.get_or_init(|| allocation)
     }
 }
