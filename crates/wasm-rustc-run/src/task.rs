@@ -27,6 +27,7 @@
 //! lowers its units itself. Whether a run that took its units from tasks gave the result a whole run gives is the
 //! check every run in parts has.
 
+use crate::cores::{Core, Cores};
 use crate::engine::{Limits, PROGRAM_STACK_BYTES, Stop, TaskRun};
 use crate::log::RunLog;
 use crate::parts::TASK_RUNS;
@@ -157,8 +158,9 @@ pub fn owed_units(world: &mut Wasi) -> Vec<String> {
 }
 
 /// Lowers the units named `names` of the crate `kept` has paused with code generation started, each as a task of
-/// its own, several at once. Each task's instance gets a standard error from `error`. Every task as it ended, in
-/// the order of `names`, and the lowered units for the run when every one was lowered.
+/// its own, several at once: on the run's own core and on those `beside` it. Each task's instance gets a standard
+/// error from `error`. Every task as it ended, in the order of `names`, and the lowered units for the run when
+/// every one was lowered.
 ///
 /// # Errors
 ///
@@ -169,6 +171,7 @@ pub fn units(
     kept: &Paused,
     names: Vec<String>,
     limits: Limits,
+    beside: Vec<Core>,
     error: impl Fn() -> Box<dyn Write + Send>,
 ) -> Result<(Vec<Ran>, Lowered), Fault> {
     let mut jobs = Vec::new();
@@ -183,7 +186,7 @@ pub fn units(
         ((task, stop, world), reference)
     };
     let (lowered, references): (Vec<Ran>, Vec<Option<Ref<UnitIr>>>) =
-        each_on_threads(engine, module, kept, limits, jobs, unit)?.into_iter().unzip();
+        each_on_threads(engine, module, kept, limits, jobs, beside, unit)?.into_iter().unzip();
     let references: Vec<Ref<UnitIr>> = references.into_iter().flatten().collect();
     let every_unit = !lowered.is_empty() && references.len() == lowered.len();
     let handed = if every_unit {
@@ -205,7 +208,8 @@ const GIVEN_CHECKED: &str = "checked";
 /// agree, and what the first of those wrote is given to a task that reads it and compares it with what it works
 /// out itself. Each task's instance gets a standard error from `error`. Every task as it ended, with what its
 /// answer depended on beside the run's input: the listing, then each group's checks followed by its comparison.
-/// A group whose check wrote nothing has no comparison.
+/// A group whose check wrote nothing has no comparison. The tasks run on the run's own core and on the idle ones of
+/// `cores`.
 ///
 /// # Errors
 ///
@@ -215,6 +219,7 @@ pub fn checked(
     module: &Module,
     kept: &Paused,
     limits: Limits,
+    cores: &Arc<Cores>,
     error: impl Fn() -> Box<dyn Write + Send>,
 ) -> Result<Vec<(Ran, Vec<Dependency>)>, Fault> {
     let (listing, bodies) = listed_bodies(engine, module, kept, limits, error())?;
@@ -234,7 +239,8 @@ pub fn checked(
         let answer = answer_written(&stop, &mut world);
         ((task, stop, world), answer)
     };
-    let checks = each_on_threads(engine, module, kept, limits, checks, with_answer)?;
+    let beside = cores.take_idle(checks.len().saturating_sub(1));
+    let checks = each_on_threads(engine, module, kept, limits, checks, beside, with_answer)?;
 
     // What a group's first check wrote is what its comparison reads; the runs of one check agree or the run of
     // the program faults when its tasks are settled.
@@ -249,7 +255,8 @@ pub fn checked(
         comparisons.push((task, vec![(GIVEN_CHECKED, Arc::clone(checked))], error()));
         compared.push((group, Dependency { name: GIVEN_CHECKED, digest }));
     }
-    let comparisons = each_on_threads(engine, module, kept, limits, comparisons, |ran| ran)?;
+    let beside = cores.take_idle(comparisons.len().saturating_sub(1));
+    let comparisons = each_on_threads(engine, module, kept, limits, comparisons, beside, |ran| ran)?;
 
     let groups = checks.len() / TASK_RUNS;
     let mut checks = checks.into_iter().map(|(ran, _)| (ran, Vec::new()));
@@ -291,7 +298,7 @@ const DEFINITIONS_A_GROUP: u64 = 350;
 /// The fewest groups worth checking a crate's bodies in. A task starts an instance, lowers the crate again and
 /// works out for itself what a whole compilation works out once about the crate's items, before it checks one
 /// body: with few groups each task's share of the bodies saves less than that costs.
-const FEWEST_GROUPS: u64 = 6;
+const FEWEST_GROUPS: usize = 6;
 
 /// How many definitions the program of `world` says its crate has so far, having paused (`/out/size`): none
 /// when it left no size.
@@ -304,16 +311,16 @@ pub fn crate_definitions(world: &mut Wasi) -> u64 {
 /// the crate's size: for checking that crates too small to be worth tasks give the same result with them.
 const GROUPS_VARIABLE: &str = "WASM_RUSTC_HANDED_GROUPS";
 
-/// How many groups the bodies of a crate of `definitions` definitions are checked in by tasks: none for a crate
-/// too small to be worth the fewest, unless the environment says how many.
-pub fn groups_for(definitions: u64) -> u64 {
+/// How many groups the environment says every crate's bodies are checked in: none when it does not say.
+pub fn groups_said() -> Option<u64> {
     #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
-    let said = env::var(GROUPS_VARIABLE).ok().and_then(|said| said.parse::<u64>().ok());
-    if let Some(said) = said {
-        return said;
-    }
+    env::var(GROUPS_VARIABLE).ok().and_then(|said| said.parse::<u64>().ok())
+}
 
-    let groups = (definitions / DEFINITIONS_A_GROUP).min(CHECKED_GROUPS as u64);
+/// The most groups the bodies of a crate of `definitions` definitions are worth checking in by tasks, given the
+/// cores for them: none for a crate too small to be worth the fewest.
+pub fn groups_worth(definitions: u64) -> usize {
+    let groups = usize::try_from(definitions / DEFINITIONS_A_GROUP).unwrap_or(usize::MAX).min(CHECKED_GROUPS);
     if groups < FEWEST_GROUPS {
         return 0;
     }
@@ -322,7 +329,8 @@ pub fn groups_for(definitions: u64) -> u64 {
 
 /// Checks the bodies of the crate `kept` has paused, in `groups` groups, for the run that goes on. Each group is
 /// checked by a task, once, which finds its own bodies: whether a run that takes what they wrote gives the result
-/// a whole run gives is the check every run in parts has. Each task's instance gets a standard error from
+/// a whole run gives is the check every run in parts has. The tasks run on the run's own core and on those
+/// `beside` it. Each task's instance gets a standard error from
 /// `error`. Every task as it ended, and what each wrote, in the order of the groups. When any task has no answer
 /// the run is handed nothing, and checks every body itself: a task without an answer most often met an error, and
 /// a compilation that fails is to say what a whole run says.
@@ -334,25 +342,18 @@ pub fn handed(
     engine: &Engine,
     module: &Module,
     kept: &Paused,
-    wave: Wave,
-    groups: u64,
+    tasks: Vec<Arc<[u8]>>,
     limits: Limits,
+    beside: Vec<Core>,
     error: impl Fn() -> Box<dyn Write + Send>,
 ) -> Result<(Vec<Ran>, Vec<Written>), Fault> {
-    let mut checks = Vec::new();
-    for group in 0..groups {
-        let task = match wave {
-            Wave::Checks => framed(&CheckGroupTask { group, groups })?,
-            Wave::Optimises => framed(&OptimiseGroupTask { group, groups })?,
-        };
-        checks.push((task, Vec::new(), error()));
-    }
+    let checks = tasks.into_iter().map(|task| (task, Vec::new(), error())).collect();
     let with_answer = |(task, stop, mut world): Ran| {
         let answer = answer_written(&stop, &mut world);
         ((task, stop, world), answer)
     };
     let (ran, written): (Vec<Ran>, Vec<Option<Written>>) =
-        each_on_threads(engine, module, kept, limits, checks, with_answer)?.into_iter().unzip();
+        each_on_threads(engine, module, kept, limits, checks, beside, with_answer)?.into_iter().unzip();
     let every_group_answered = written.iter().all(Option::is_some);
     if !every_group_answered {
         return Ok((ran, Vec::new()));
@@ -373,6 +374,20 @@ pub enum Wave {
 }
 
 impl Wave {
+    /// The wave's tasks when the crate's bodies are split into `groups` groups, one to a group, each as the framed
+    /// bytes of its artifact.
+    ///
+    /// # Errors
+    ///
+    /// The runner's own [`Fault`] when a task cannot be framed.
+    pub fn tasks(self, groups: u64) -> Result<Vec<Arc<[u8]>>, Fault> {
+        let task = |group: u64| match self {
+            Self::Checks => framed(&CheckGroupTask { group, groups }),
+            Self::Optimises => framed(&OptimiseGroupTask { group, groups }),
+        };
+        (0..groups).map(task).collect()
+    }
+
     /// What the name of each answer handed to the run starts with, beside the run's input.
     pub const fn handed_as(self) -> &'static str {
         match self {
@@ -389,27 +404,16 @@ fn answer_written(stop: &Stop, world: &mut Wasi) -> Option<Arc<[u8]>> {
     written(world, "out/result").filter(|_| exited).map(Arc::from)
 }
 
-/// The runner's own environment variable giving the most threads tasks are run on at once.
-const THREADS_VARIABLE: &str = "WASM_RUSTC_TASK_THREADS";
-
-/// The most threads tasks are run on at once when the environment does not say.
-const DEFAULT_THREADS: usize = 16;
-
-/// How many threads `tasks` tasks are run on: as many as the environment allows and the host has, and no more
-/// than there are tasks.
-fn threads_for(tasks: usize) -> usize {
-    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
-    let allowed = env::var(THREADS_VARIABLE).ok().and_then(|allowed| allowed.parse::<usize>().ok());
-    let host = thread::available_parallelism().map_or(1, usize::from);
-    allowed.unwrap_or(DEFAULT_THREADS).min(host).min(tasks).max(1)
-}
-
 /// A task to run: its artifact's framed bytes, what it is given beside them, and its instance's standard error.
 type Job = (Arc<[u8]>, Vec<Given>, Box<dyn Write + Send>);
 
 /// Runs each of `jobs` on the program `kept`, each in an instance of its own, several at once: what `finish` makes
 /// of every task as it ended, on the thread that ran it, in the order of `jobs`. An instance shares nothing with
 /// another that either can change, so the order the tasks end in changes no answer.
+///
+/// The tasks are taken in turn by this thread, on the core the paused run holds and has no use for while it waits
+/// for them, and by a thread for each core of `beside`, which gives its core back as soon as no task is left to
+/// take. With no core beside the run's own the tasks are done one after another here.
 ///
 /// # Errors
 ///
@@ -421,10 +425,10 @@ fn each_on_threads<T: Send>(
     kept: &Paused,
     limits: Limits,
     jobs: Vec<Job>,
+    beside: Vec<Core>,
     finish: impl Fn(Ran) -> T + Sync,
 ) -> Result<Vec<T>, Fault> {
     let tasks = jobs.len();
-    let threads = threads_for(tasks);
     let waiting: Mutex<Vec<(usize, Job)>> = Mutex::new(jobs.into_iter().enumerate().rev().collect());
     let done: Mutex<Vec<(usize, Result<T, Fault>)>> = Mutex::new(Vec::new());
 
@@ -441,13 +445,19 @@ fn each_on_threads<T: Send>(
             }
         }
     };
+    let work = &work;
     let started: Result<(), Fault> = thread::scope(|scope| {
-        for _ in 0..threads {
+        for core in beside {
             let builder = thread::Builder::new().name("task".to_string()).stack_size(PROGRAM_STACK_BYTES);
+            let on_its_core = move || {
+                work();
+                drop(core);
+            };
             builder
-                .spawn_scoped(scope, work)
+                .spawn_scoped(scope, on_its_core)
                 .map_err(|error| Fault::runner(format!("starting a task's thread: {error}")))?;
         }
+        work();
         Ok(())
     });
     started?;

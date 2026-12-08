@@ -16,12 +16,12 @@ use wasm_rustc_contracts::{
     UnstableFeatures,
 };
 use wasm_rustc_digest::Digest;
-use wasm_rustc_run::Mode;
+use wasm_rustc_run::{Cores, Mode};
 use wasm_rustc_store::Store;
 
 use crate::graph::{BuildGraph, CrateSpec};
 use crate::natives::Available;
-use crate::reactor::{Ends, Finished, How, Packing, Permits, PipeError, Reactor, Report, Together};
+use crate::reactor::{Build, Ends, Finished, How, Packing, PipeError, Reactor, Report, Together};
 use crate::request;
 use crate::rules::Programs;
 use crate::summary;
@@ -34,6 +34,11 @@ pub struct GraphArguments {
     pub store: Option<PathBuf>,
     pub mode: Mode,
     pub jobs: usize,
+    /// The most crates under analysis at once: as many as there are jobs, unless `--analyses` says fewer. A program
+    /// under analysis holds a whole compiler in its memory, so a host short of memory may want fewer than it has
+    /// cores. Fewer is slower where memory is not short: the crates that depend on nothing wait in line for an
+    /// analysis while cores stand idle (jaq, 60 crates: about 1.5 s of 20 with four at once).
+    pub analyses: usize,
     pub scratch: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
     pub out_dir: Option<PathBuf>,
@@ -50,6 +55,7 @@ impl GraphArguments {
         let mut store = None;
         let mut mode = default_mode;
         let mut jobs = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let mut analyses = None;
         let mut scratch = None;
         let mut log_dir = None;
         let mut out_dir = None;
@@ -75,6 +81,11 @@ impl GraphArguments {
                         .filter(|&count| count > 0)
                         .ok_or_else(|| format!("--jobs takes a positive integer, not `{raw}`"))?;
                 }
+                "--analyses" => {
+                    let raw = value(word)?;
+                    let said = raw.parse::<usize>().ok().filter(|&count| count > 0);
+                    analyses = Some(said.ok_or_else(|| format!("--analyses takes a positive integer, not `{raw}`"))?);
+                }
                 "--scratch" => scratch = Some(PathBuf::from(value("--scratch")?)),
                 "--log-dir" => log_dir = Some(PathBuf::from(value("--log-dir")?)),
                 "--out-dir" => out_dir = Some(PathBuf::from(value("--out-dir")?)),
@@ -92,6 +103,7 @@ impl GraphArguments {
             store,
             mode,
             jobs,
+            analyses: analyses.unwrap_or(jobs).min(jobs),
             scratch,
             log_dir,
             out_dir,
@@ -311,7 +323,8 @@ struct RunContext<'a> {
     programs: &'a Programs,
     mode: Mode,
     natives: &'a Available,
-    permits: &'a Arc<Permits>,
+    cores: &'a Arc<Cores>,
+    analyses: &'a Arc<Cores>,
     base_libraries: &'a LibrarySet,
     proc_macros: &'a BTreeMap<String, Library>,
     graph: &'a BuildGraph,
@@ -392,6 +405,11 @@ fn compile_graph_crate(
 
     let packing = Packing { libraries: packing_libraries, crate_name: options.crate_name.clone() };
     let ends = Ends::AsRustc { packing, emit: options.emit };
+    let build = Build {
+        cores: Arc::clone(context.cores),
+        analyses: Arc::clone(context.analyses),
+        wanted: context.graph.priority[crate_index],
+    };
     let others = AmongOthers {
         shared: context.shared,
         wake: context.wake,
@@ -401,7 +419,7 @@ fn compile_graph_crate(
     };
     let report =
         Reactor::new(context.store, context.programs.clone(), context.mode, input, ends, context.natives.clone())
-            .with_permits(Arc::clone(context.permits))
+            .in_build(build)
             .together_with(&others)
             .drive()
             .map_err(|error| format_pipe_error(&spec.id, error))?;
@@ -531,6 +549,11 @@ fn write_crate_log(dir: &Path, spec: &CrateSpec, input_digest: Digest, report: &
     Ok(())
 }
 
+/// How many threads drive crates for each core of the build. A crate's thread mostly waits: for a core, for the
+/// threads that emit its units, for the objects of its libraries. So there are more of them than cores, and a
+/// crate that becomes ready is not kept from waiting for a core in its turn by the crates under way.
+const CRATE_THREADS_A_CORE: usize = 4;
+
 /// Runs every crate in `arguments.graph` in parallel, respecting dependency order and `--jobs`.
 #[allow(clippy::too_many_lines, reason = "scheduler setup and thread scope stay readable together")]
 pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
@@ -566,7 +589,8 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
 
     let natives = build_natives(&store, &graph, arguments)?;
     let proc_macros = load_proc_macros(&store, &graph)?;
-    let permits = Arc::new(Permits::new(arguments.jobs));
+    let cores = Cores::new(arguments.jobs);
+    let analyses = Cores::new(arguments.analyses);
 
     let count = graph.crates.len();
     let mut remaining_deps = vec![0usize; count];
@@ -590,7 +614,7 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
         failed: None,
     });
     let wake = Condvar::new();
-    let workers = arguments.jobs.min(count).max(1);
+    let workers = count.min(arguments.jobs.saturating_mul(CRATE_THREADS_A_CORE)).max(1);
     let context = RunContext {
         began: started,
         shared: &shared,
@@ -599,7 +623,8 @@ pub fn run_graph(arguments: &GraphArguments) -> Result<(), String> {
         programs: &programs,
         mode: arguments.mode,
         natives: &natives,
-        permits: &permits,
+        cores: &cores,
+        analyses: &analyses,
         base_libraries: &base_libraries,
         proc_macros: &proc_macros,
         graph: &graph,

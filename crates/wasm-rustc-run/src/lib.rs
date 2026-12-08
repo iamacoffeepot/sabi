@@ -5,6 +5,7 @@
 //! never remembered.
 
 mod check;
+mod cores;
 mod engine;
 mod exec;
 #[cfg(target_os = "linux")]
@@ -23,6 +24,7 @@ mod wasm_bytes;
 
 pub use log::{RunLog, json_text};
 
+pub use cores::{Among, Core, Cores, Priority};
 pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
@@ -182,9 +184,17 @@ pub(crate) enum Start {
     Snapshot(Digest),
 }
 
-/// Runs `request` against `store` and records how it ended.
+/// Runs `request` against `store` and records how it ended: a run that is part of no build, with cores of its own.
 #[must_use]
 pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
+    run_among(store, request, mode, &Among::alone())
+}
+
+/// Runs `request` against `store` and records how it ended, as one of the runs of a build. The run holds one of
+/// the build's cores while its program runs, and waits for it as `among` says; a paused program's tasks run on
+/// that core and on the build's idle ones.
+#[must_use]
+pub fn run_among(store: &Store, request: &Request, mode: Mode, among: &Among) -> Outcome {
     let log = RunLog::of(store);
     let kept = Remembered::of(store);
     // A run in parts is there to be compared with the result remembered, never to be answered with it.
@@ -207,7 +217,7 @@ pub fn run(store: &Store, request: &Request, mode: Mode) -> Outcome {
     }
 
     let started = Instant::now();
-    let attempt = attempt(store, request, mode);
+    let attempt = attempt(store, request, mode, among);
     let elapsed_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let attempt = attempt.and_then(|ran| same_as_remembered(ran, remembered));
@@ -264,13 +274,14 @@ pub fn load(store: &Store, program: Digest, fuel: Option<u64>, forget: bool) -> 
 }
 
 /// One or two runs from scratch, as `mode` asks.
-fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
-    let first = once(store, request)?;
+fn attempt(store: &Store, request: &Request, mode: Mode, among: &Among) -> Result<Ran, Fault> {
+    let _core = among.cores.take(among.priority);
+    let first = once(store, request, among)?;
     if mode != Mode::Twice {
         return Ok(first);
     }
 
-    let second = once(store, request)?;
+    let second = once(store, request, among)?;
     if first.result != second.result {
         let detail = format!("the first run gave {} and the second {}", first.result, second.result);
         return Err(Fault::new(FaultReason::Impure, detail));
@@ -283,11 +294,12 @@ fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
 /// much work came before it (the number of an allocation), and taking work from tasks changes that. So is a run
 /// whose program says its result is not a whole run's. The time of the run thrown away is counted with the whole
 /// run's.
-fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
-    match from_a_snapshot_or_fresh(store, request, Driven::AsAsked) {
+fn once(store: &Store, request: &Request, among: &Among) -> Result<Ran, Fault> {
+    match from_a_snapshot_or_fresh(store, request, Driven::AsAsked, among) {
         Err(Unfinished::NotAsWhole { wall_millis }) => {
             RunLog::of(store).whole_again(request).map_err(Fault::runner)?;
-            let whole = from_a_snapshot_or_fresh(store, request, Driven::Whole).map_err(Unfinished::into_fault)?;
+            let whole =
+                from_a_snapshot_or_fresh(store, request, Driven::Whole, among).map_err(Unfinished::into_fault)?;
             Ok(Ran { wall_millis: whole.wall_millis.saturating_add(wall_millis), ..whole })
         }
         ended => ended.map_err(Unfinished::into_fault),
@@ -300,13 +312,18 @@ fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
 /// fall inside work the fresh run never does. Every other fault of a run from a snapshot is the run's, and is never
 /// run again.
 #[allow(clippy::print_stderr, reason = "the runner's own note of a run begun again, which a reader counts")]
-fn from_a_snapshot_or_fresh(store: &Store, request: &Request, driven: Driven) -> Result<Ran, Unfinished> {
-    match begun(store, request, Begin::FromSnapshot, driven) {
+fn from_a_snapshot_or_fresh(
+    store: &Store,
+    request: &Request,
+    driven: Driven,
+    among: &Among,
+) -> Result<Ran, Unfinished> {
+    match begun(store, request, Begin::FromSnapshot, driven, among) {
         Err(Unfinished::Bound { set, fault }) => {
             let (program, input, reason) = (request.program, request.input, fault.reason);
             eprintln!("wasm-rustc-run: retried fresh reason={reason} snapshot={set} program={program} input={input}");
             RunLog::of(store).retried(request, set, &fault).map_err(Fault::runner)?;
-            begun(store, request, Begin::Fresh, driven)
+            begun(store, request, Begin::Fresh, driven, among)
         }
         ended => ended,
     }
@@ -358,7 +375,7 @@ impl Unfinished {
 
 /// One run from scratch, begun as `begin` allows and driven as `driven` says: build the view, run the module, check
 /// what it left, and move it into the store. The program's command line is the one argument the contract gives.
-fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Result<Ran, Unfinished> {
+fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven, among: &Among) -> Result<Ran, Unfinished> {
     if !store.has(request.program) {
         let detail = format!("the store does not hold {}", request.program);
         return Err(Fault::new(FaultReason::ProgramMissing, detail).into());
@@ -378,7 +395,7 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Resu
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::cached_compiled(store, engine_kind, &engine, request.program, framed, limits)?;
     let entry = match driven {
-        Driven::AsAsked => parts::entry_for(&module, tasks)?,
+        Driven::AsAsked => parts::entry_for(&module, tasks, &among.cores)?,
         Driven::Whole => Entry::Whole,
     };
     if entry.keeps() {
