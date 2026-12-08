@@ -6,6 +6,7 @@
 //! lowering to WASM come from the pinned `clif-to-wasm` crate; this crate reads the artifact and replays it into
 //! that crate's `cranelift_module::Module`.
 
+pub mod alloc;
 pub mod object;
 pub mod plain;
 pub mod result;

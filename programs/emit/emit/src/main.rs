@@ -7,6 +7,10 @@
 
 use std::process::ExitCode;
 
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: wasm_rustc_emit::alloc::WasmSlabAlloc = wasm_rustc_emit::alloc::WasmSlabAlloc::new();
+
 const INPUT_PATH: &str = "/in/input";
 const RESULT_PATH: &str = "/out/result";
 const STAGED_DIRECTORY: &str = "/out/staged";
