@@ -57,6 +57,13 @@ pub const MAIN: &str = "__main_void";
 /// commas: in a pipeline, the sysroot sets its programs files name.
 const SETS_VARIABLE: &str = "WASM_RUSTC_SNAPSHOT_SETS";
 
+/// Whether the runner's environment asks to start runs from a library-set snapshot.
+#[must_use]
+pub fn sets_asked() -> bool {
+    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
+    env::var_os(SETS_VARIABLE).is_some()
+}
+
 /// The unit the memory is compared and kept in.
 const PAGE_BYTES: usize = 4096;
 

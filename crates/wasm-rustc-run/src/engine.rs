@@ -2,17 +2,21 @@
 //! the store, and run on a thread of its own with the stack a compiler needs.
 
 #[cfg(target_os = "linux")]
+use crate::hugepages;
+#[cfg(target_os = "linux")]
 use crate::memory_file::{FileMemories, Lends, Lent};
 use crate::parts::{self, Entry};
 use crate::task::Dependency;
 use crate::wasi::{self, Exit, Wasi};
 use crate::{Fault, FaultReason};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use wasm_rustc_contracts::TAG_BYTES;
@@ -118,6 +122,48 @@ pub fn engine(limits: Limits) -> Result<Engine, Fault> {
     built(&config(limits))
 }
 
+/// Which allocation strategy a cached engine uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineKind {
+    /// Pooled instances with resident linear memory: for fresh non-snapshot runs (`emit`, `link`, whole `analyse`).
+    Pooled,
+    /// On-demand linear memory: for runs that map library-set snapshots (`WASM_RUSTC_SNAPSHOT_SETS`).
+    OnDemand,
+    /// On-demand `memfd` linear memory: for paused runs whose state is kept and forked into tasks.
+    Kept,
+}
+
+/// The engine for fresh non-snapshot runs: as [`engine`], using Wasmtime's pooling allocator (when built with the
+/// `pooling` feature) so linear memory stays resident across repeated runs in the same process.
+pub fn engine_pooled(limits: Limits) -> Result<Engine, Fault> {
+    #[cfg(feature = "pooling")]
+    {
+        let mut config = config(limits);
+        let slots = u32::try_from(
+            thread::available_parallelism().map_or(16, |count| count.get().saturating_mul(2)).clamp(16, 64),
+        )
+        .unwrap_or(64);
+        let mut pool = wasmtime::PoolingAllocationConfig::new();
+        pool.total_core_instances(slots)
+            .total_memories(slots)
+            .total_tables(slots)
+            .total_gc_heaps(slots)
+            .max_core_instance_size(4 << 20)
+            .max_memories_per_module(2)
+            .max_tables_per_module(4)
+            .table_elements(1 << 20)
+            .max_memory_size(4 << 30)
+            .linear_memory_keep_resident(256 << 20)
+            .table_keep_resident(8 << 20);
+        config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        built(&config)
+    }
+    #[cfg(not(feature = "pooling"))]
+    {
+        engine(limits)
+    }
+}
+
 /// The engine for a run whose paused program is kept: as [`engine`], with each instance's memory a file the kernel
 /// holds where the platform has one, so that keeping the program copies none of its memory
 /// ([`crate::memory_file`]). Code compiled for one engine is valid for the other.
@@ -130,6 +176,73 @@ pub fn engine_for_kept(limits: Limits) -> Result<Engine, Fault> {
     #[cfg(target_os = "linux")]
     config.with_host_memory(Arc::new(FileMemories)).memory_init_cow(false);
     built(&config)
+}
+
+type EngineCacheKey = (EngineKind, bool);
+type ModuleCacheKey = (PathBuf, Digest, EngineKind, bool);
+type EngineSlot = Arc<Mutex<Option<Engine>>>;
+type ModuleSlot = Arc<Mutex<Option<Module>>>;
+
+static ENGINE_CACHE: OnceLock<Mutex<BTreeMap<EngineCacheKey, EngineSlot>>> = OnceLock::new();
+static MODULE_CACHE: OnceLock<Mutex<BTreeMap<ModuleCacheKey, ModuleSlot>>> = OnceLock::new();
+
+fn engine_cache() -> &'static Mutex<BTreeMap<EngineCacheKey, EngineSlot>> {
+    ENGINE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn module_cache() -> &'static Mutex<BTreeMap<ModuleCacheKey, ModuleSlot>> {
+    MODULE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Returns a process-wide cached [`Engine`] for `(kind, limits.fuel.is_some())`, building it once per key even when
+/// multiple worker threads start concurrently.
+pub fn cached_engine(kind: EngineKind, limits: Limits) -> Result<Engine, Fault> {
+    let key = (kind, limits.fuel.is_some());
+    let slot = engine_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone();
+    let mut entry = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = entry.as_ref() {
+        return Ok(found.clone());
+    }
+    let created = match kind {
+        EngineKind::Pooled => engine_pooled(limits)?,
+        EngineKind::OnDemand => engine(limits)?,
+        EngineKind::Kept => engine_for_kept(limits)?,
+    };
+    *entry = Some(created.clone());
+    drop(entry);
+    Ok(created)
+}
+
+/// Returns a process-wide cached [`Module`] for `(store, program, kind, limits.fuel.is_some())`, falling back to
+/// [`compiled`] once per key so concurrent workers share a single deserialization and hugepage collapse.
+pub fn cached_compiled(
+    store: &Store,
+    kind: EngineKind,
+    engine: &Engine,
+    program: Digest,
+    framed: impl FnOnce() -> Result<Vec<u8>, Fault>,
+    limits: Limits,
+) -> Result<(Module, Load), Fault> {
+    let key = (store.root().to_path_buf(), program, kind, limits.fuel.is_some());
+    let slot = module_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(None)))
+        .clone();
+    let mut entry = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = entry.as_ref() {
+        return Ok((found.clone(), Load { compiled: false, millis: 0 }));
+    }
+    let (module, load) = compiled(store, engine, program, framed, limits)?;
+    *entry = Some(module.clone());
+    drop(entry);
+    Ok((module, load))
 }
 
 fn built(config: &Config) -> Result<Engine, Fault> {
@@ -218,7 +331,7 @@ pub fn compiled(
     // SAFETY: the file was written by `precompile_module` below, by this runner or an earlier run of it, into a
     // directory under the store that only the runner writes. Wasmtime refuses a file made by another version or
     // with other settings; a refusal falls through to compiling again.
-    if let Ok(module) = unsafe { Module::deserialize_file(engine, &path) } {
+    if let Ok(module) = unsafe { deserialize_cached_module(engine, &path) } {
         return Ok((module, load(false)));
     }
 
@@ -232,7 +345,7 @@ pub fn compiled(
 
     // SAFETY: as above. Another process may have compiled the program while this one waited for the lock; the
     // time waited is then this load's `millis`, and `compiled` is false because this process compiled nothing.
-    if let Ok(module) = unsafe { Module::deserialize_file(engine, &path) } {
+    if let Ok(module) = unsafe { deserialize_cached_module(engine, &path) } {
         return Ok((module, load(false)));
     }
 
@@ -247,13 +360,36 @@ pub fn compiled(
     fs::rename(&partial, &path).map_err(Fault::runner)?;
 
     // SAFETY: as above; these are the bytes `precompile_module` just returned.
-    let module = unsafe { Module::deserialize_file(engine, &path) }
+    let module = unsafe { deserialize_cached_module(engine, &path) }
         .map_err(|error| Fault::runner(format!("loading the compiled program: {error:#}")))?;
     Ok((module, load(true)))
 }
 
-/// Removes the program's cached compilations, so that the next load compiles: for timing the uncached load.
+/// Deserializes a trusted `.cwasm` from `path`, promoting large `.text` mappings to 2 MiB hugepages on Linux.
+///
+/// # Safety
+///
+/// Same as [`Module::deserialize_file`]: `path` must hold bytes produced by [`Engine::precompile_module`].
+unsafe fn deserialize_cached_module(engine: &Engine, path: &Path) -> wasmtime::Result<Module> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: Caller guarantees `path` holds a trusted precompiled module.
+        unsafe { hugepages::deserialize_module(engine, path) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: Caller guarantees `path` holds a trusted precompiled module.
+        unsafe { Module::deserialize_file(engine, path) }
+    }
+}
+
+/// Removes the program's cached compilations (on disk and in process), so that the next load compiles: for timing
+/// the uncached load.
 pub fn forget_compiled(store: &Store, program: Digest) -> Result<(), Fault> {
+    {
+        let mut cache = module_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache.retain(|(root, digest, _, _), _| !(root == store.root() && *digest == program));
+    }
     for fuelled in ["fuel", "plain"] {
         let path = store.root().join(".compiled").join(format!("{program}-{fuelled}-r{SETTINGS_REVISION}.cwasm"));
         match fs::remove_file(&path) {
@@ -554,6 +690,7 @@ fn detail(error: &wasmtime::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ABSENT_COMMAND_WORDS, Limits, command_flags, engine, settings, wasmtime_version};
+    use std::{env, fs, process};
 
     #[test]
     fn the_settings_printed_are_the_ones_the_engine_was_built_and_configured_with() {
@@ -621,5 +758,62 @@ mod tests {
 
         // Tripwire: 65536 in each of the four 32-bit lanes, computed from the profile's definition above.
         assert_eq!(lanes, [0, 0, 1, 0].repeat(4).as_slice(), "{lanes:02x?}");
+    }
+
+    #[test]
+    fn pooled_engine_shares_compiled_modules_with_on_demand_engine() {
+        // Catches: pooling configuration changing compilation tunables so a `.cwasm` cached by an on-demand engine
+        // fails to deserialize in a pooled engine, or vice versa.
+        let minimal_wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let limits = Limits { fuel: None, memory_limit_bytes: None };
+        let pooled = super::engine_pooled(limits).expect("pooled engine builds");
+        let on_demand = engine(limits).expect("on-demand engine builds");
+
+        let from_pooled = pooled.precompile_module(minimal_wasm).expect("precompiles under pooled engine");
+        let from_on_demand = on_demand.precompile_module(minimal_wasm).expect("precompiles under on-demand engine");
+        // SAFETY: both buffers were just returned by `precompile_module` above.
+        unsafe {
+            wasmtime::Module::deserialize(&on_demand, &from_pooled).expect("on-demand loads pooled .cwasm");
+            wasmtime::Module::deserialize(&pooled, &from_on_demand).expect("pooled loads on-demand .cwasm");
+        }
+    }
+
+    #[test]
+    fn cached_compiled_reuses_in_process_module_and_forget_evicts_it() {
+        let minimal_wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let mut framed = vec![0u8; super::TAG_BYTES];
+        framed.extend_from_slice(minimal_wasm);
+        let digest = wasm_rustc_digest::Digest::of(&framed);
+
+        let dir =
+            env::temp_dir().join(format!("wasm-rustc-run-cache-test-{}-{}", process::id(), &digest.to_string()[..12]));
+        let _ = fs::remove_dir_all(&dir);
+        let store = wasm_rustc_store::Store::at(&dir);
+        let limits = Limits { fuel: None, memory_limit_bytes: None };
+        let engine = super::cached_engine(super::EngineKind::Pooled, limits).expect("cached engine");
+
+        let (_, first) =
+            super::cached_compiled(&store, super::EngineKind::Pooled, &engine, digest, || Ok(framed.clone()), limits)
+                .expect("first compile");
+        assert!(first.compiled);
+
+        let (_, second) = super::cached_compiled(
+            &store,
+            super::EngineKind::Pooled,
+            &engine,
+            digest,
+            || panic!("second call must hit the in-process module cache"),
+            limits,
+        )
+        .expect("cache hit");
+        assert!(!second.compiled);
+
+        super::forget_compiled(&store, digest).expect("forget clears disk and memory cache");
+        let (_, third) =
+            super::cached_compiled(&store, super::EngineKind::Pooled, &engine, digest, || Ok(framed.clone()), limits)
+                .expect("recompiles after forget");
+        assert!(third.compiled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,8 @@
 mod check;
 mod engine;
 mod exec;
+#[cfg(target_os = "linux")]
+mod hugepages;
 mod log;
 #[cfg(target_os = "linux")]
 mod memory_file;
@@ -364,13 +366,16 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Resu
 
     let limits = Limits { fuel: request.fuel, memory_limit_bytes: request.memory_limit_bytes };
     let tasks = task::asked()?;
-    let engine = if parts::asked_to_keep(&tasks) {
-        engine::engine_for_kept(limits)?
+    let engine_kind = if parts::asked_to_keep(&tasks) {
+        engine::EngineKind::Kept
+    } else if matches!(begin, Begin::FromSnapshot) && snapshot::sets_asked() {
+        engine::EngineKind::OnDemand
     } else {
-        engine::engine(limits)?
+        engine::EngineKind::Pooled
     };
+    let engine = engine::cached_engine(engine_kind, limits)?;
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
-    let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
+    let (module, load) = engine::cached_compiled(store, engine_kind, &engine, request.program, framed, limits)?;
     let entry = match driven {
         Driven::AsAsked => parts::entry_for(&module, tasks)?,
         Driven::Whole => Entry::Whole,
