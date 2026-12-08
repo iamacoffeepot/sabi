@@ -1,0 +1,105 @@
+name: Promote Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Verified nightly tag to promote (e.g. nightly-2026-12-09)"
+        type: string
+        required: true
+      target_tag:
+        description: "Target release tag (e.g. v0.1.0-rc2 or v0.1.0)"
+        type: string
+        required: true
+      prerelease:
+        description: "Mark promoted release as a prerelease"
+        type: boolean
+        default: true
+      deploy_pages:
+        description: "Deploy promoted release to GitHub Pages playground"
+        type: boolean
+        default: true
+      notes:
+        description: "Optional headline note to prepend to release notes"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  promote:
+    name: Promote verified artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify source release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          mkdir -p dist/promote
+          gh release download "$SOURCE_TAG"             --repo "${{ github.repository }}"             --dir dist/promote             --clobber
+
+          for required in analyse.wasm.gz emit.wasm.gz link.wasm.gz sysroot.bundle.gz codec.wasm manifest.json; do
+            test -s "dist/promote/$required"
+          done
+          jq empty dist/promote/manifest.json
+
+          if [ -f dist/promote/SHA256SUMS.txt ]; then
+            (cd dist/promote && sha256sum -c SHA256SUMS.txt)
+          else
+            (cd dist/promote && sha256sum analyse.wasm.gz emit.wasm.gz link.wasm.gz sysroot.bundle.gz codec.wasm manifest.json > SHA256SUMS.txt)
+          fi
+
+      - name: Resolve source commit and create promoted release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          EXTRA_NOTES: ${{ inputs.notes }}
+        run: |
+          REF_JSON=$(gh api "repos/${{ github.repository }}/git/ref/tags/${SOURCE_TAG}")
+          OBJ_TYPE=$(echo "$REF_JSON" | jq -r '.object.type')
+          OBJ_SHA=$(echo "$REF_JSON" | jq -r '.object.sha')
+          if [ "$OBJ_TYPE" = "tag" ]; then
+            COMMIT_SHA=$(gh api "repos/${{ github.repository }}/git/tags/${OBJ_SHA}" --jq '.object.sha')
+          else
+            COMMIT_SHA="$OBJ_SHA"
+          fi
+          echo "Promoting $SOURCE_TAG ($COMMIT_SHA) -> $TARGET_TAG"
+
+          {
+            echo "# Sabi \`$TARGET_TAG\`"
+            echo ""
+            if [ -n "$EXTRA_NOTES" ]; then
+              echo "$EXTRA_NOTES"
+              echo ""
+            fi
+            echo "Promoted bit-for-bit (zero rebuild) from verified release \`$SOURCE_TAG\` (\`$COMMIT_SHA\`)."
+            echo ""
+            echo "> **Trademark Notice:** Sabi is an independent project. It builds on upstream Rust compiler source code licensed under MIT/Apache-2.0 and is not affiliated with or endorsed by the Rust Foundation."
+            echo ""
+            echo "## SHA-256 Checksums"
+            echo '```text'
+            cat dist/promote/SHA256SUMS.txt
+            echo '```'
+          } > /tmp/promote-notes.md
+
+          PRERELEASE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          gh release create "$TARGET_TAG"             --repo "${{ github.repository }}"             --target "$COMMIT_SHA"             $PRERELEASE_FLAG             --title "Sabi $TARGET_TAG"             --notes-file /tmp/promote-notes.md             dist/promote/analyse.wasm.gz             dist/promote/emit.wasm.gz             dist/promote/link.wasm.gz             dist/promote/sysroot.bundle.gz             dist/promote/codec.wasm             dist/promote/manifest.json             dist/promote/SHA256SUMS.txt
+
+      - name: Trigger GitHub Pages deployment on main
+        if: inputs.deploy_pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          gh workflow run pages.yml             --repo "${{ github.repository }}"             --ref main             -f release_tag="$TARGET_TAG"
