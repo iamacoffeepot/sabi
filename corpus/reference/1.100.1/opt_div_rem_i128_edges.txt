@@ -1,0 +1,6 @@
+outcome=returned
+ret=9eba2ae11edff779
+out=22792eda100ee1101021436587a9cbedffffffffffffff7fd8ffffffffffffff5b8ef1c4f1245b8eac6824004286ca0e
+standard-output=
+standard-error=
+diagnostics=0
