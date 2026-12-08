@@ -24,7 +24,7 @@ pub use log::{RunLog, json_text};
 pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
 
-use engine::{Finished, Limits, Stop};
+use engine::{Finished, Limits, Stop, Took};
 use parts::Entry;
 use remembered::Remembered;
 use snapshot::Second;
@@ -275,22 +275,46 @@ fn attempt(store: &Store, request: &Request, mode: Mode) -> Result<Ran, Fault> {
     Ok(first)
 }
 
-/// One run from scratch. A run that began from a library-set snapshot and stopped on a bound of fuel or memory is
-/// run again fresh, and the fresh run's outcome is the run's: the snapshot's first step read and checked every
-/// library of the set, where a fresh run reads only those the crate loads, so a bound can fall inside work the fresh
-/// run never does. Every other fault of a run from a snapshot is the run's, and is never run again.
-#[allow(clippy::print_stderr, reason = "the runner's own note of a run begun again, which a reader counts")]
+/// One run from scratch. A run that took anything its tasks worked out and whose compilation failed is thrown away
+/// and run again whole, and the whole run's outcome is the run's: an error can say something that depends on how
+/// much work came before it (the number of an allocation), and taking work from tasks changes that. The time of
+/// the run thrown away is counted with the whole run's.
 fn once(store: &Store, request: &Request) -> Result<Ran, Fault> {
-    match begun(store, request, Begin::FromSnapshot) {
-        Ok(ran) => Ok(ran),
-        Err(Unfinished::Fault(fault)) => Err(fault),
+    match from_a_snapshot_or_fresh(store, request, Driven::AsAsked) {
+        Err(Unfinished::TookAndFailed { wall_millis }) => {
+            RunLog::of(store).whole_again(request).map_err(Fault::runner)?;
+            let whole = from_a_snapshot_or_fresh(store, request, Driven::Whole).map_err(Unfinished::into_fault)?;
+            Ok(Ran { wall_millis: whole.wall_millis.saturating_add(wall_millis), ..whole })
+        }
+        ended => ended.map_err(Unfinished::into_fault),
+    }
+}
+
+/// One run from scratch, driven as `driven` says. A run that began from a library-set snapshot and stopped on a
+/// bound of fuel or memory is run again fresh, and the fresh run's outcome is the run's: the snapshot's first step
+/// read and checked every library of the set, where a fresh run reads only those the crate loads, so a bound can
+/// fall inside work the fresh run never does. Every other fault of a run from a snapshot is the run's, and is never
+/// run again.
+#[allow(clippy::print_stderr, reason = "the runner's own note of a run begun again, which a reader counts")]
+fn from_a_snapshot_or_fresh(store: &Store, request: &Request, driven: Driven) -> Result<Ran, Unfinished> {
+    match begun(store, request, Begin::FromSnapshot, driven) {
         Err(Unfinished::Bound { set, fault }) => {
             let (program, input, reason) = (request.program, request.input, fault.reason);
             eprintln!("wasm-rustc-run: retried fresh reason={reason} snapshot={set} program={program} input={input}");
             RunLog::of(store).retried(request, set, &fault).map_err(Fault::runner)?;
-            begun(store, request, Begin::Fresh).map_err(Unfinished::into_fault)
+            begun(store, request, Begin::Fresh, driven)
         }
+        ended => ended,
     }
+}
+
+/// How a run is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Driven {
+    /// As the runner's environment asks: whole, or in parts, with the tasks it names.
+    AsAsked,
+    /// Whole, whatever the environment asks.
+    Whole,
 }
 
 /// Where a run's program state may begin.
@@ -308,6 +332,9 @@ enum Unfinished {
     Fault(Fault),
     /// A run from the snapshot of `set` reached a bound of fuel or memory, which a fresh run may not reach.
     Bound { set: Digest, fault: Fault },
+    /// The run took something its tasks worked out and its compilation failed, after this long: what it left is
+    /// thrown away.
+    TookAndFailed { wall_millis: u64 },
 }
 
 impl From<Fault> for Unfinished {
@@ -320,13 +347,14 @@ impl Unfinished {
     fn into_fault(self) -> Fault {
         match self {
             Self::Fault(fault) | Self::Bound { fault, .. } => fault,
+            Self::TookAndFailed { .. } => Fault::runner("a run driven whole took something from tasks"),
         }
     }
 }
 
-/// One run from scratch, begun as `begin` allows: build the view, run the module, check what it left, and move it
-/// into the store. The program's command line is the one argument the contract gives.
-fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinished> {
+/// One run from scratch, begun as `begin` allows and driven as `driven` says: build the view, run the module, check
+/// what it left, and move it into the store. The program's command line is the one argument the contract gives.
+fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven) -> Result<Ran, Unfinished> {
     if !store.has(request.program) {
         let detail = format!("the store does not hold {}", request.program);
         return Err(Fault::new(FaultReason::ProgramMissing, detail).into());
@@ -342,7 +370,10 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     };
     let framed = || store.get(request.program).map_err(|error| missing(FaultReason::ProgramMissing, &error));
     let (module, load) = engine::compiled(store, &engine, request.program, framed, limits)?;
-    let entry = parts::entry_for(&module, tasks)?;
+    let entry = match driven {
+        Driven::AsAsked => parts::entry_for(&module, tasks)?,
+        Driven::Whole => Entry::Whole,
+    };
     if entry.keeps() {
         snapshot::keeps_every_global(store, &module, request.program)?;
     }
@@ -377,7 +408,7 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
         }
         None => (Start::Fresh, engine::run(&engine, &module, wasi, limits, entry.clone())?),
     };
-    let Finished { stop, mut wasi, memory_bytes, tasks, tasks_millis } = finished;
+    let Finished { stop, mut wasi, memory_bytes, tasks, tasks_millis, took } = finished;
     let wall_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     wasi.note_trace();
     if let Stop::Fault(fault) = stop {
@@ -388,7 +419,12 @@ fn begun(store: &Store, request: &Request, begin: Begin) -> Result<Ran, Unfinish
     // that took its units from tasks refers to their answers.
     let answers = task::settle(store, request, &view, &closure, tasks, tasks_millis)?;
     let known: BTreeSet<Digest> = closure.union(&answers).copied().collect();
-    let result = check::accept(store, view.left(wasi.into_files()), &known, request.result_kind)?;
+    let left = view.left(wasi.into_files());
+    let failed_on_what_it_took = took == Took::FromTasks && check::failed_to_compile(&left);
+    if failed_on_what_it_took {
+        return Err(Unfinished::TookAndFailed { wall_millis });
+    }
+    let result = check::accept(store, left, &known, request.result_kind)?;
     Ok(Ran { result, wall_millis, memory_bytes, load, start, entry })
 }
 

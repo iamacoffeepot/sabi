@@ -1,4 +1,4 @@
-//! The reading half: [`Relocated`] and its [`Decoder`].
+//! The reading half: what was written, [`Opened`]; a compilation reading it, [`Relocated`]; and its [`Decoder`].
 
 use std::cell::{OnceCell, RefCell};
 use std::mem;
@@ -17,10 +17,10 @@ use rustc_span::{AttrId, BlobDecoder, BytePos, ByteSymbol, SourceFile, Span, Spa
 use super::{CLOSING_BYTES, SPAN_IN_FILE, SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN};
 
 /// What an [`super::Encoder`] wrote, opened in this instance: its tables, and what this instance has for each
-/// name it has looked up so far.
-pub(crate) struct Relocated<'a, 'tcx> {
-    tcx: TyCtxt<'tcx>,
-    bytes: &'a [u8],
+/// name it has looked up so far. It holds nothing that lives only as long as a compilation does, so it can be
+/// kept from one query of a compilation to the next.
+pub(crate) struct Opened {
+    bytes: Box<[u8]>,
     root: usize,
     /// The table of definitions, and this instance's definition for each one looked up.
     definitions: Vec<(DefPathHash, OnceCell<DefId>)>,
@@ -32,17 +32,25 @@ pub(crate) struct Relocated<'a, 'tcx> {
     contexts: FxHashMap<u32, usize>,
     /// This instance's context for each one read.
     hygiene: HygieneDecodeContext,
-    /// This instance's type for each one read, by the position it is written at.
+    /// The table of expansions of the crate that the values refer to.
+    expansions: Vec<ExpnHash>,
+}
+
+/// A compilation reading what was [`Opened`].
+pub(crate) struct Relocated<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    opened: &'a Opened,
+    /// This reading's type for each one read, by the position it is written at.
     types: RefCell<FxHashMap<usize, Ty<'tcx>>>,
 }
 
-impl<'a, 'tcx> Relocated<'a, 'tcx> {
+impl Opened {
     /// Opens `bytes`, which an [`super::Encoder`] wrote.
     ///
     /// # Errors
     ///
     /// What is wrong with bytes that no encoder closed.
-    pub(crate) fn open(tcx: TyCtxt<'tcx>, bytes: &'a [u8]) -> Result<Self, String> {
+    pub(crate) fn open(bytes: Box<[u8]>) -> Result<Self, String> {
         let unclosed = || "the bytes are not closed as relocatable results are".to_owned();
         let written = bytes.strip_suffix(MAGIC_END_BYTES).ok_or_else(unclosed)?;
         let (_, closing) = written.split_last_chunk::<CLOSING_BYTES>().ok_or_else(unclosed)?;
@@ -53,41 +61,72 @@ impl<'a, 'tcx> Relocated<'a, 'tcx> {
         };
         let (tables, root) = (position(tables)?, position(root)?);
 
-        let mut reader = MemDecoder::new(bytes, tables).map_err(|()| unclosed())?;
+        let mut reader = MemDecoder::new(&bytes, tables).map_err(|()| unclosed())?;
         let definitions = Vec::<DefPathHash>::decode(&mut reader);
         let files = Vec::<(StableSourceFileId, StableCrateId)>::decode(&mut reader);
         let allocation_positions = Vec::<u64>::decode(&mut reader);
         let context_positions = Vec::<(u32, u64)>::decode(&mut reader);
+        let expansions = Vec::<ExpnHash>::decode(&mut reader);
 
+        let (definitions, files) = (
+            definitions.into_iter().map(|name| (name, OnceCell::new())).collect(),
+            files.into_iter().map(|name| (name, OnceCell::new())).collect(),
+        );
         Ok(Self {
-            tcx,
             bytes,
             root,
-            definitions: definitions.into_iter().map(|name| (name, OnceCell::new())).collect(),
-            files: files.into_iter().map(|name| (name, OnceCell::new())).collect(),
+            definitions,
+            files,
             allocations: AllocDecodingState::new(allocation_positions),
             contexts: context_positions.into_iter().map(|(number, at)| (number, at as usize)).collect(),
             hygiene: HygieneDecodeContext::default(),
-            types: RefCell::default(),
+            expansions,
         })
     }
 
+    /// Whether the compilation of `tcx` has every definition and every expansion of the crate that the values
+    /// refer to, as it stands now. Checking a body can make some (the body a coroutine closure is given when it
+    /// is called by value, say), and a compilation that has not done what made them cannot read a value that
+    /// names them.
+    ///
+    /// # Errors
+    ///
+    /// The first definition or expansion the compilation does not have.
+    pub(crate) fn names_only_what_is_held_by(&self, tcx: TyCtxt<'_>) -> Result<(), String> {
+        let unheld = |(name, _): &&(DefPathHash, OnceCell<DefId>)| tcx.def_path_hash_to_def_id(*name).is_none();
+        if let Some((name, _)) = self.definitions.iter().find(unheld) {
+            return Err(format!("it names the definition {name:?}, which this compilation does not have"));
+        }
+        if let Some(hash) = self.expansions.iter().find(|hash| ExpnId::from_hash(**hash).is_none()) {
+            return Err(format!("it names the expansion {hash:?}, which this compilation does not have"));
+        }
+        Ok(())
+    }
+
+    /// The compilation of `tcx` reading this. Every reading of one compilation finds the same definitions,
+    /// files, allocations and hygiene contexts: what one looked up, the next has.
+    pub(crate) fn read_by<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Relocated<'_, 'tcx> {
+        Relocated { tcx, opened: self, types: RefCell::default() }
+    }
+}
+
+impl<'a, 'tcx> Relocated<'a, 'tcx> {
     /// A decoder at the root: the value the writer said a reader starts from.
     pub(crate) fn root(&self) -> Decoder<'_, 'a, 'tcx> {
-        self.at(self.root)
+        self.at(self.opened.root)
     }
 
     /// A decoder at `position`.
     pub(crate) fn at(&self, position: usize) -> Decoder<'_, 'a, 'tcx> {
-        let Ok(bytes) = MemDecoder::new(self.bytes, position) else {
+        let Ok(bytes) = MemDecoder::new(&self.opened.bytes, position) else {
             unreachable!("the bytes ended as they must when they were opened")
         };
-        Decoder { from: self, bytes, allocations: self.allocations.new_decoding_session() }
+        Decoder { from: self, bytes, allocations: self.opened.allocations.new_decoding_session() }
     }
 
     /// This instance's definition for the table's entry `number`.
     fn definition(&self, number: usize) -> DefId {
-        let (name, found) = &self.definitions[number];
+        let (name, found) = &self.opened.definitions[number];
         *found.get_or_init(|| {
             let found = self.tcx.def_path_hash_to_def_id(*name);
             found.unwrap_or_else(|| panic!("this compilation has no definition named {name:?}"))
@@ -97,7 +136,7 @@ impl<'a, 'tcx> Relocated<'a, 'tcx> {
     /// This instance's file for the table's entry `number`. A file of another crate is one this instance may not
     /// have read yet: that crate's files are read first.
     fn file(&self, number: usize) -> &SourceFile {
-        let ((file, krate), found) = &self.files[number];
+        let ((file, krate), found) = &self.opened.files[number];
         found.get_or_init(|| {
             let krate = self.tcx.stable_crate_id_to_crate_num(*krate);
             if krate != LOCAL_CRATE {
@@ -113,7 +152,7 @@ impl<'a, 'tcx> Relocated<'a, 'tcx> {
 pub(crate) struct Decoder<'r, 'a, 'tcx> {
     from: &'r Relocated<'a, 'tcx>,
     bytes: MemDecoder<'a>,
-    allocations: AllocDecodingSession<'r>,
+    allocations: AllocDecodingSession<'a>,
 }
 
 impl Decoder<'_, '_, '_> {
@@ -231,8 +270,8 @@ impl SpanDecoder for Decoder<'_, '_, '_> {
 
     fn decode_syntax_context(&mut self) -> SyntaxContext {
         let from = self.from;
-        hygiene::decode_syntax_context(self, &from.hygiene, |this, number| {
-            let Some(at) = from.contexts.get(&number) else {
+        hygiene::decode_syntax_context(self, &from.opened.hygiene, |this, number| {
+            let Some(at) = from.opened.contexts.get(&number) else {
                 panic!("a hygiene context of the number {number}, which the bytes do not hold")
             };
             this.with_position(*at, |this| SyntaxContextKey::decode(this))

@@ -16,8 +16,8 @@
 //! cache cannot be used itself: it is built into the dependency graph of an incremental session, which a paused
 //! compilation does not have.
 //!
-//! [`Encoder`] writes, and what it wrote is opened as a [`Relocated`], which hands out a [`Decoder`] at any
-//! position. Names are kept in tables at the end of the bytes, each written once, and a value refers to one by
+//! [`Encoder`] writes. What it wrote is [`Opened`], and a compilation reading that ([`Relocated`]) hands out a
+//! decoder at any position. Names are kept in tables at the end of the bytes, each written once, and a value refers to one by
 //! its number in the table. The bytes hold no number of the instance that wrote them, so two instances that work
 //! out the same values write the same bytes.
 //!
@@ -32,7 +32,7 @@
 mod decode;
 mod encode;
 
-pub(crate) use decode::{Decoder, Relocated};
+pub(crate) use decode::{Opened, Relocated};
 pub(crate) use encode::Encoder;
 
 /// A span with no place.

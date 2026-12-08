@@ -4,13 +4,17 @@
 //! (`rustc_interface::passes::run_required_analyses`), step for step: its unsafety, its borrows, its transmutes,
 //! its calls that unwind across a foreign boundary, its liveness, its MIR with drops elaborated where code is
 //! wanted or the body is a constant's, and the layout of a coroutine. What is kept of that are the values the
-//! rest of a compilation reads: the body's types, the hidden types its borrow check settled, its MIR with drops
-//! elaborated, and its promoted constants.
+//! rest of a compilation reads: the body's types, the hidden types its borrow check settled, whether it calls
+//! across a foreign boundary that may unwind, what its liveness found, its MIR with drops elaborated, and its
+//! promoted constants.
 //!
-//! [`write`] checks some bodies and writes those values ([`crate::relocate`]). [`compare`] reads what another
-//! instance wrote, checks the same bodies itself, and says whether each value read is the value it worked out.
-//! Two values are the same when their stable hashes are, which is the compiler's own word for "the same value in
-//! another session": a hash over what things are named, never over where an instance holds them.
+//! [`write`] checks some bodies and writes those values ([`crate::relocate`]), each where a reader can find it
+//! without reading the others ([`Places`]), behind what a reader must know before it uses any ([`Root`]).
+//! [`compare`] reads what another instance wrote, checks the same bodies itself, and says whether each value read
+//! is the value it worked out. Two values are the same when their stable hashes are, which is the compiler's own
+//! word for "the same value in another session": a hash over what things are named, never over where an
+//! instance holds them. A compilation that is handed what was written answers its own queries from it
+//! ([`crate::handed`]).
 //!
 //! Two orders matter, and both are the order a whole compilation keeps. A constant written among types (a
 //! const argument, say) has its type from whoever lowered the path it stands in, so the item that holds it is
@@ -28,15 +32,19 @@ use rustc_hir::ConstContext;
 use rustc_hir::def::DefKind;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{Body, Promoted};
-use rustc_middle::ty::{self, DefinitionSiteHiddenType, TyCtxt, TypeckResults};
+use rustc_middle::ty::{self, DefinitionSiteHiddenType, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_serialize::{Decodable, Decoder as _, Encodable, Encoder as _};
+use rustc_span::Symbol;
 use rustc_span::def_id::{DefPathHash, LocalDefId};
 use wasm_rustc_contracts::ItemName;
 
-use crate::relocate::{Decoder, Encoder, Relocated};
+use crate::relocate::{Encoder, Opened, Relocated};
 
 /// The hidden types a borrow check settled, in the order it settled them.
-type HiddenTypes<'tcx> = Vec<(LocalDefId, DefinitionSiteHiddenType<'tcx>)>;
+pub(crate) type HiddenTypes<'tcx> = Vec<(LocalDefId, DefinitionSiteHiddenType<'tcx>)>;
+
+/// What the liveness of a body found: the captures of a closure that are never read.
+pub(crate) type Liveness<'tcx> = rustc_middle::queries::check_liveness::ProvidedValue<'tcx>;
 
 /// What checking one body worked out, as this instance holds it.
 struct Checked<'tcx> {
@@ -45,6 +53,9 @@ struct Checked<'tcx> {
     /// The hidden types the body's borrow check settled: none for a body borrow-checked with the body around it,
     /// and for a constant plain enough to have no MIR.
     hidden_types: Option<HiddenTypes<'tcx>>,
+    /// Whether the body calls across a foreign boundary that may unwind, and what its liveness found: none for a
+    /// constant plain enough to have no MIR.
+    effects: Option<(bool, &'tcx Liveness<'tcx>)>,
     /// The body's MIR with drops elaborated, and its promoted constants: none where the analysis does not ask
     /// for them (no code is wanted and the body is not a constant's).
     mir: Option<(&'tcx Steal<Body<'tcx>>, &'tcx IndexVec<Promoted, Body<'tcx>>)>,
@@ -52,7 +63,7 @@ struct Checked<'tcx> {
 
 /// How far an instance has taken a body's MIR: which query holds it now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     /// With drops elaborated (`mir_drops_elaborated_and_const_checked`).
     Elaborated,
     /// Ready for evaluation at compile time (`mir_for_ctfe`): the MIR of a constant or a static that has been
@@ -83,8 +94,19 @@ fn latest_mir<'tcx, R>(
     Err(format!("the MIR of {} was taken for a later step", tcx.def_path_str(body)))
 }
 
-/// Checks `body` as upstream's analysis checks each body of a crate.
-fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId) -> Result<Checked<'tcx>, String> {
+/// How much of a body's check is done and written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    /// Everything upstream's analysis does for a body, its MIR with drops elaborated and its promoted constants
+    /// among what is written.
+    Everything,
+    /// What a compilation that goes on takes ([`crate::handed`]): the types, the borrow check, and the checks
+    /// done with them. The MIR is neither elaborated nor written, and the compilation that goes on builds its own.
+    WhatARunTakes,
+}
+
+/// Checks `body` as upstream's analysis checks each body of a crate, as far as `wanted`.
+fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId, wanted: Wanted) -> Result<Checked<'tcx>, String> {
     // A constant among types takes its type from the lowering of the path it stands in, which is done when the
     // item that holds it is checked for well-formedness (a path in the item's signature) or type-checked (a path
     // in its body). A whole compilation has done both for every item before it checks any body.
@@ -102,7 +124,7 @@ fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId) -> Result<Checked<'tcx>, Str
         tcx.ensure_ok().check_unsafety(body);
     }
     if tcx.is_trivial_const(body) {
-        return Ok(Checked { types, hidden_types: None, mir: None });
+        return Ok(Checked { types, hidden_types: None, effects: None, mir: None });
     }
 
     let mut hidden_types = None;
@@ -115,8 +137,11 @@ fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId) -> Result<Checked<'tcx>, Str
             tcx.ensure_ok().check_offloads(body);
         }
     }
-    tcx.ensure_ok().has_ffi_unwind_calls(body);
-    tcx.ensure_ok().check_liveness(body);
+    let effects = Some((tcx.has_ffi_unwind_calls(body), tcx.check_liveness(body)));
+
+    if wanted == Wanted::WhatARunTakes {
+        return Ok(Checked { types, hidden_types, effects, mir: None });
+    }
 
     let wants_mir = tcx.sess.opts.output_types.should_codegen() || tcx.hir_body_const_context(body).is_some();
     let mir = wants_mir.then(|| (tcx.mir_drops_elaborated_and_const_checked(body), tcx.promoted_mir(body)));
@@ -126,32 +151,176 @@ fn check<'tcx>(tcx: TyCtxt<'tcx>, body: LocalDefId) -> Result<Checked<'tcx>, Str
         let coroutine = tcx.type_of(body).instantiate_identity().skip_norm_wip();
         tcx.ensure_ok().layout_of(ty::TypingEnv::codegen(tcx, body.to_def_id()).as_query_input(coroutine));
     }
-    Ok(Checked { types, hidden_types, mir })
+    Ok(Checked { types, hidden_types, effects, mir })
+}
+
+/// Where the values of one body are written: a position for each value there is, so that a reader takes one
+/// without reading the others.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Places {
+    types: Option<u64>,
+    hidden_types: Option<u64>,
+    effects: Option<u64>,
+    /// The stage the MIR was written at, the MIR, and the promoted constants.
+    mir: Option<(Stage, u64, u64)>,
+}
+
+impl Stage {
+    fn of_number(number: u8) -> Self {
+        match number {
+            0 => Self::Elaborated,
+            1 => Self::Evaluated,
+            number => panic!("MIR written at the stage {number}"),
+        }
+    }
+}
+
+impl Places {
+    fn write(self, encoder: &mut Encoder<'_>) {
+        let mir = self.mir.map(|(stage, mir, promoted)| (stage as u8, mir, promoted));
+        (self.types, self.hidden_types, self.effects, mir).encode(encoder);
+    }
+
+    /// The places written at `at`.
+    pub(crate) fn read(from: &Relocated<'_, '_>, at: u64) -> Self {
+        type Written = (Option<u64>, Option<u64>, Option<u64>, Option<(u8, u64, u64)>);
+        let (types, hidden_types, effects, mir) = Written::decode(&mut from.at(at as usize));
+        let mir = mir.map(|(stage, mir, promoted)| (Stage::of_number(stage), mir, promoted));
+        Self { types, hidden_types, effects, mir }
+    }
+
+    /// Whether the body's types were written: it was type-checked alone, and its unsafety checked with it.
+    pub(crate) fn has_types(&self) -> bool {
+        self.types.is_some()
+    }
+
+    /// Whether the body's hidden types were written: it was borrow-checked alone, and its transmutes checked.
+    pub(crate) fn has_hidden_types(&self) -> bool {
+        self.hidden_types.is_some()
+    }
+
+    /// The body's types, when they were written.
+    pub(crate) fn types<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<TypeckResults<'tcx>> {
+        self.types.map(|at| TypeckResults::decode(&mut from.at(at as usize)))
+    }
+
+    /// The hidden types the body's borrow check settled, when it was borrow-checked alone.
+    pub(crate) fn hidden_types<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<HiddenTypes<'tcx>> {
+        self.hidden_types.map(|at| HiddenTypes::decode(&mut from.at(at as usize)))
+    }
+
+    /// Whether the body calls across a foreign boundary that may unwind, and what its liveness found.
+    pub(crate) fn effects<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<(bool, Liveness<'tcx>)> {
+        self.effects.map(|at| <(bool, Liveness<'tcx>)>::decode(&mut from.at(at as usize)))
+    }
+
+    /// The stage the body's MIR was written at, when it was written.
+    pub(crate) fn stage(&self) -> Option<Stage> {
+        self.mir.map(|(stage, _, _)| stage)
+    }
+
+    /// The body's MIR, as far as the writer had taken it.
+    pub(crate) fn mir<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<Body<'tcx>> {
+        self.mir.map(|(_, at, _)| Body::decode(&mut from.at(at as usize)))
+    }
+
+    /// The body's promoted constants.
+    pub(crate) fn promoted<'tcx>(&self, from: &Relocated<'_, 'tcx>) -> Option<IndexVec<Promoted, Body<'tcx>>> {
+        self.mir.map(|(_, _, at)| IndexVec::decode(&mut from.at(at as usize)))
+    }
 }
 
 impl<'tcx> Checked<'tcx> {
-    /// Writes the values, each after whether there is one.
-    fn write(&self, tcx: TyCtxt<'tcx>, of: LocalDefId, encoder: &mut Encoder<'tcx>) -> Result<(), String> {
-        encoder.emit_bool(self.types.is_some());
+    /// Writes the values, and then where each is: the position of those [`Places`].
+    fn write(&self, tcx: TyCtxt<'tcx>, of: LocalDefId, encoder: &mut Encoder<'tcx>) -> Result<u64, String> {
+        let mut places = Places { types: None, hidden_types: None, effects: None, mir: None };
         if let Some(types) = self.types {
+            places.types = Some(encoder.position() as u64);
             types.encode(encoder);
         }
-
-        encoder.emit_bool(self.hidden_types.is_some());
         if let Some(hidden_types) = &self.hidden_types {
+            places.hidden_types = Some(encoder.position() as u64);
             hidden_types.encode(encoder);
         }
-
-        encoder.emit_bool(self.mir.is_some());
+        if let Some((unwinds, liveness)) = self.effects {
+            places.effects = Some(encoder.position() as u64);
+            (unwinds, liveness).encode(encoder);
+        }
         if let Some((elaborated, promoted)) = self.mir {
-            latest_mir(tcx, of, elaborated, |stage, mir| {
-                encoder.emit_u8(stage as u8);
+            let at = encoder.position() as u64;
+            let stage = latest_mir(tcx, of, elaborated, |stage, mir| {
                 mir.encode(encoder);
+                stage
             })?;
+            places.mir = Some((stage, at, encoder.position() as u64));
             promoted.encode(encoder);
         }
-        Ok(())
+
+        let at = encoder.position() as u64;
+        places.write(encoder);
+        Ok(at)
     }
+}
+
+/// What a reader starts from: what it must know before it uses any value, and where each body's values are.
+pub(crate) struct Root<'tcx> {
+    /// Whether checking the bodies said anything: emitted a diagnostic, or met a lint the source expects. What
+    /// was said went to the writer's instance and is lost with it, so a compilation that would have said it too
+    /// must check these bodies itself.
+    pub(crate) said_something: bool,
+    /// Every feature of the language or the library the writer had used by the time it had checked the bodies. A
+    /// compilation that takes the values without doing the work has not used them, and would report one as
+    /// declared and never used.
+    pub(crate) features_used: Vec<Symbol>,
+    /// The type of each constant written among types that an item of these bodies holds, by the constant's
+    /// name. No query works such a type out: the constant is given it, by side effect, when the path it stands
+    /// in is lowered, which for a path in a body is the body's type-check. A compilation that takes a body's
+    /// types without checking it gives its constants their types from here.
+    pub(crate) constant_types: Vec<(DefPathHash, Ty<'tcx>)>,
+    /// Where the [`Places`] of each body are, by the body's name.
+    pub(crate) bodies: Vec<(DefPathHash, u64)>,
+}
+
+impl<'tcx> Root<'tcx> {
+    fn write(&self, encoder: &mut Encoder<'tcx>) {
+        encoder.emit_bool(self.said_something);
+        self.features_used.encode(encoder);
+        self.constant_types.encode(encoder);
+        self.bodies.encode(encoder);
+    }
+
+    /// The root of what `from` reads.
+    pub(crate) fn read(from: &Relocated<'_, 'tcx>) -> Self {
+        let mut decoder = from.root();
+        let said_something = decoder.read_bool();
+        let features_used = Vec::<Symbol>::decode(&mut decoder);
+        let constant_types = Vec::<(DefPathHash, Ty<'tcx>)>::decode(&mut decoder);
+        let bodies = Vec::<(DefPathHash, u64)>::decode(&mut decoder);
+        Self { said_something, features_used, constant_types, bodies }
+    }
+}
+
+/// The type of each constant written among types that the items of `bodies` hold, as this instance has it once
+/// the bodies are checked, in the order of the constants' names. A constant that was given no type (its path did
+/// not resolve) has an error for one, and is left out.
+fn constant_types<'tcx>(tcx: TyCtxt<'tcx>, bodies: &[LocalDefId]) -> Vec<(DefPathHash, Ty<'tcx>)> {
+    let item_of = |body: LocalDefId| tcx.local_def_id_to_hir_id(body).owner.def_id;
+    let items: Vec<LocalDefId> = bodies.iter().copied().map(item_of).collect();
+
+    let mut types = Vec::new();
+    for constant in tcx.hir_body_owners() {
+        let among_types = tcx.def_kind(constant) == DefKind::AnonConst
+            && tcx.anon_const_kind(constant) != ty::AnonConstKind::NonTypeSystemInline;
+        if !among_types || !items.contains(&item_of(constant)) {
+            continue;
+        }
+        let given = tcx.type_of(constant).skip_binder();
+        if !given.references_error() {
+            types.push((tcx.def_path_hash(constant.to_def_id()), given));
+        }
+    }
+    types.sort_unstable_by_key(|(name, _)| *name);
+    types
 }
 
 /// The stable hash of each value checking a body works out: what [`Checked`] holds, by value.
@@ -159,6 +328,7 @@ impl<'tcx> Checked<'tcx> {
 struct Prints {
     types: Option<Fingerprint>,
     hidden_types: Option<Fingerprint>,
+    effects: Option<Fingerprint>,
     /// The stage the MIR is at, the MIR, and the promoted constants.
     mir: Option<(Stage, Fingerprint, Fingerprint)>,
 }
@@ -173,28 +343,23 @@ impl Prints {
         }
         let types = checked.types.map(|types| print(tcx, types));
         let hidden_types = checked.hidden_types.as_ref().map(|hidden_types| print(tcx, hidden_types));
-        Ok(Self { types, hidden_types, mir })
+        let effects = checked.effects.map(|(unwinds, liveness)| print(tcx, &(unwinds, liveness)));
+        Ok(Self { types, hidden_types, effects, mir })
     }
 
-    /// Of what another instance wrote with [`Checked::write`], and the MIR it wrote, kept to say where a
-    /// difference lies.
-    fn read<'tcx>(tcx: TyCtxt<'tcx>, decoder: &mut Decoder<'_, '_, 'tcx>) -> (Self, Option<Body<'tcx>>) {
-        let types = decoder.read_bool().then(|| print(tcx, &TypeckResults::decode(decoder)));
-        let hidden_types = decoder.read_bool().then(|| print(tcx, &HiddenTypes::decode(decoder)));
-        let mut mir = None;
-        let mut written = None;
-        if decoder.read_bool() {
-            let stage = match decoder.read_u8() {
-                0 => Stage::Elaborated,
-                1 => Stage::Evaluated,
-                stage => panic!("MIR written at the stage {stage}"),
-            };
-            let latest = Body::decode(decoder);
-            let promoted = print(tcx, &IndexVec::<Promoted, Body<'tcx>>::decode(decoder));
-            mir = Some((stage, print(tcx, &latest), promoted));
-            written = Some(latest);
-        }
-        (Self { types, hidden_types, mir }, written)
+    /// Of what another instance wrote at `places`, and the MIR it wrote, kept to say where a difference lies.
+    fn read<'tcx>(tcx: TyCtxt<'tcx>, from: &Relocated<'_, 'tcx>, places: Places) -> (Self, Option<Body<'tcx>>) {
+        let types = places.types(from).map(|types| print(tcx, &types));
+        let hidden_types = places.hidden_types(from).map(|hidden_types| print(tcx, &hidden_types));
+        let effects = places.effects(from).map(|(unwinds, liveness)| print(tcx, &(unwinds, &liveness)));
+        let written = places.mir(from);
+        let latest = written.as_ref().map(|written| print(tcx, written));
+        let promoted = places.promoted(from).map(|promoted| print(tcx, &promoted));
+        let mir = match (places.stage(), latest, promoted) {
+            (Some(stage), Some(latest), Some(promoted)) => Some((stage, latest, promoted)),
+            _ => None,
+        };
+        (Self { types, hidden_types, effects, mir }, written)
     }
 }
 
@@ -233,31 +398,58 @@ fn named(tcx: TyCtxt<'_>, name: DefPathHash) -> Result<LocalDefId, String> {
     Ok(item)
 }
 
-/// Checks each of `bodies` and writes what that worked out: where each body's values are, by its name, is the
-/// root of what is written.
+/// Checks each of `bodies`, as far as `wanted`, and writes what that worked out, behind its [`Root`].
+/// `said_something` is asked once the bodies are checked: whether this instance has emitted a diagnostic since
+/// the caller began to count.
+///
+/// This is for an instance that does nothing else with its compilation: the lints the source expects that were
+/// met before the checks are forgotten, so that the ones the checks meet can be told apart.
 ///
 /// # Errors
 ///
-/// What stops the bodies being written: a name that is no body of this crate, or an error in a body.
-pub(crate) fn write(tcx: TyCtxt<'_>, bodies: &[ItemName]) -> Result<Vec<u8>, String> {
+/// What stops the bodies being written: a name that is no body of this crate, an error in a body, or a report of
+/// its own fault that the compiler holds back to its end.
+pub(crate) fn write(
+    tcx: TyCtxt<'_>,
+    bodies: &[ItemName],
+    wanted: Wanted,
+    said_something: impl FnOnce() -> bool,
+) -> Result<Vec<u8>, String> {
+    drop(tcx.dcx().steal_fulfilled_expectation_ids());
+
     let mut checked = Vec::new();
     for body in bodies {
         let name = DefPathHash(Fingerprint::new(body.crate_id, body.path_hash));
         let body = named(tcx, name)?;
-        checked.push((name, body, check(tcx, body)?));
+        checked.push((name, body, check(tcx, body, wanted)?));
     }
     if tcx.dcx().has_errors().is_some() {
         return Err("the bodies have errors".to_owned());
     }
+    // The compiler holds some reports back to its end: a fault of its own, which it reports only when no error
+    // was, and a diagnostic kept for a later check to finish. Both would be lost with this instance. The first
+    // stops the bodies being written; the second is emitted here, so that it counts as something said.
+    if tcx.dcx().has_errors_or_delayed_bugs().is_some() {
+        return Err("the compiler holds a report of its own fault".to_owned());
+    }
+    tcx.dcx().emit_stashed_diagnostics();
+    let met_an_expected_lint = !tcx.dcx().steal_fulfilled_expectation_ids().is_empty();
+    let said_something = said_something() || met_an_expected_lint;
+
+    // Symbols are numbered by the instance, so the features are put in the order of their names.
+    let mut features_used: Vec<Symbol> = tcx.query_system.used_features.lock().keys().copied().collect();
+    features_used.sort_unstable_by(|first, second| first.as_str().cmp(second.as_str()));
+
+    let checked_bodies: Vec<LocalDefId> = checked.iter().map(|(_, body, _)| *body).collect();
+    let constant_types = constant_types(tcx, &checked_bodies);
 
     let mut encoder = Encoder::new(tcx);
     let mut places: Vec<(DefPathHash, u64)> = Vec::new();
     for (name, body, checked) in &checked {
-        places.push((*name, encoder.position() as u64));
-        checked.write(tcx, *body, &mut encoder)?;
+        places.push((*name, checked.write(tcx, *body, &mut encoder)?));
     }
     let root = encoder.position();
-    places.encode(&mut encoder);
+    Root { said_something, features_used, constant_types, bodies: places }.write(&mut encoder);
     Ok(encoder.finish(root))
 }
 
@@ -267,22 +459,27 @@ pub(crate) fn write(tcx: TyCtxt<'_>, bodies: &[ItemName]) -> Result<Vec<u8>, Str
 ///
 /// # Errors
 ///
-/// The first body whose values differ, and what stops this instance checking a body.
+/// The first body whose values differ, what stops this instance checking a body, and a definition or an expansion
+/// that what was written names and this instance does not have: one that checking the bodies made.
 pub(crate) fn compare(tcx: TyCtxt<'_>, written: &[u8]) -> Result<u64, String> {
-    let relocated = Relocated::open(tcx, written)?;
-    let places = Vec::<(DefPathHash, u64)>::decode(&mut relocated.root());
+    let opened = Opened::open(written.into())?;
+    opened
+        .names_only_what_is_held_by(tcx)
+        .map_err(|unheld| format!("what was written cannot be read here: {unheld}"))?;
+    let relocated = opened.read_by(tcx);
+    let places = Root::read(&relocated).bodies;
 
     let mut read = Vec::new();
     for (name, at) in &places {
         let body = named(tcx, *name)?;
-        read.push((body, Prints::read(tcx, &mut relocated.at(*at as usize))));
+        read.push((body, Prints::read(tcx, &relocated, Places::read(&relocated, *at))));
     }
 
     // Every body is checked before any is looked at, as the writer checked every body before it wrote any: how
     // far a constant's MIR has been taken depends on which bodies have been checked.
     let mut checked = Vec::new();
     for (body, _) in &read {
-        checked.push(check(tcx, *body)?);
+        checked.push(check(tcx, *body, Wanted::Everything)?);
     }
 
     for ((body, (read, written)), checked) in read.iter().zip(&checked) {

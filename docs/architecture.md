@@ -90,9 +90,32 @@ Whether another instance reads the same values is checked by tasks. Setting `WAS
 
 A reader must hold the crate as the writer did, because a definition or an expansion of the crate is looked up by its name. Lowering a crate to HIR makes definitions (a lifetime the source left out) and expansions (the `?` operator's), and two expansions alike in everything, as those in one macro's repeated output are, are told apart only by the order they were made in. Upstream lowers an item when something first asks for it, and its analysis begins by asking for every item in the crate's order. So every task begins by lowering the crate with that same call, in its own instance: every task then holds the same definitions and expansions, and the ones the compilation has once it goes on to analysis. The paused compilation itself is kept as upstream has it at the pause, with nothing lowered. A compilation that is never analysed (`-Zno-analysis`) never lowers its crate, and what upstream does between expansion and analysis (writing the interface of an `sdylib`) reads the crate as it was parsed, which lowering takes away.
 
-Limits that later work lifts: a span keeps its place in its file, so a value does not survive an edit earlier in the file; and an allocation is written by content, so two results that refer to one allocation each bring a copy of it. Nothing reads these results into a compilation that goes on yet.
+Limits that later work lifts: a span keeps its place in its file, so a value does not survive an edit earlier in the file; and an allocation is written by content, so two results that refer to one allocation each bring a copy of it.
 
 A task that has no answer says why: it leaves the reason as text at `/out/fault`, with the end of what the paused compilation's standard error holds, and the runner puts it in the `task-fault` line of the run log. The standard error of an instance that holds a paused compilation is that compilation's own, kept for its result, so nothing a task writes there is seen.
+
+### Bodies Checked by Tasks
+A compilation paused after expansion can have its bodies checked by tasks and take what they worked out. Setting `WASM_RUSTC_PAUSE_TASK=handed` beside `WASM_RUSTC_PAUSES=1` has the runner do so for every crate large enough to gain from it:
+
+1. **The paused program says how large its crate is.** It leaves the number of definitions the crate has at `/out/size` (`CrateSize`). The runner gives a crate one group for every 350 definitions, at most 16, and no tasks at all to a crate that would have fewer than 6: such a run only pauses and goes on.
+2. **Each group is checked by one task.** A `CheckGroupTask` names its group and how many there are; the task orders the crate's bodies by name, splits them, and checks its own run of them. Every task splits them alike, so nothing lists the bodies first. The tasks run side by side on threads, each in an instance given the kept program.
+3. **The run is handed what they wrote** (`/in/checked-0`, `/in/checked-1`, and so on) and goes on. Where upstream would type-check a body, borrow-check it, or check its unsafety, its transmutes, its calls that unwind across a foreign boundary or its liveness, the run takes the answer from what it was handed. The queries are replaced through upstream's own hook (`Config::override_queries`); nothing in the compiler is patched.
+
+The plain compiler is what happens to anything a task did not carry. When any task has no answer the run is handed nothing, and checks every body itself. And it checks every body of a group itself in any of these cases.
+
+- **The task said something.** A diagnostic, or a lint the source expects, went to the task's instance and is lost with it, so the run must say it itself.
+- **The task holds a report back.** The compiler keeps a report of its own fault to its end, and makes it only when no error was reported. A task holding one writes nothing, so the run meets the fault itself and reports it.
+- **What was written names a definition or an expansion the run does not have.** Checking a body can make one (the body a coroutine closure is given when it is called by value).
+
+A compilation that fails says what a whole run says. An error can name something by a number that depends on how much work came before it (`writing to alloc3 which is read-only`), and a run that takes its bodies from tasks does less work before it. So a run that was handed bodies and fails all the same is thrown away, and the runner runs the crate again whole (`whole-again` in the run log). A task without an answer most often met an error, which is why such a run is handed nothing: it goes on as a whole run does, and nothing is run twice.
+
+Two things a body's check does by side effect, and no query answers, are carried with the bodies. A constant written among types in a body (`Wrapper::<false>`) is given its type when the body is type-checked. And the compiler remembers each feature of the language that was used, to report the ones declared and never used.
+
+The run builds its own MIR. MIR refers to allocations, which are written by content, and a compilation tells two allocations of the same bytes apart by where they came from (a literal, a constant that was evaluated) and lists each in the crate's metadata. A run that took MIR from tasks listed them differently from a whole run, with every unit of code the same. Writing an allocation with where it came from lifts that.
+
+The check is the one every run in parts has: the result must be the artifact the whole run gave, or the run faults with `Impure`. `WASM_RUSTC_HANDED_GROUPS=N` gives every crate N groups whatever its size, so that the crates too small to gain are checked too.
+
+A task repeats work a whole compilation does once: it starts an instance, lowers the crate, and works out what it needs about the crate's items before it checks a body. That is why a small crate gets no tasks, and it bounds what a large one gains.
 
 ### Single-Version `main` & Versioned Release Branches
 `main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.

@@ -13,6 +13,10 @@
 //! with a remembered result, and faults with `Impure` when another result is remembered for the same program and
 //! input.
 //!
+//! A run that took anything its tasks worked out and whose compilation failed is thrown away and run again
+//! whole ([`crate::run`]): what a failing compilation says is what a whole run says, whatever the tasks changed
+//! about the order of its work.
+//!
 //! Between two parts the same instance is called again, unless the environment also asks for an instance to each
 //! part (`WASM_RUSTC_PAUSES_FRESH`, set to anything). Then the runner keeps the paused program whole, drops its
 //! instance, and gives what it kept to a fresh one, which goes on ([`crate::snapshot::Paused`]): the same check
@@ -28,7 +32,7 @@ use std::time::Instant;
 
 use wasmtime::{Engine, Instance, Module};
 
-use crate::engine::{Ended, Limits, State, TaskRun};
+use crate::engine::{Ended, Limits, State, TaskRun, Took};
 use crate::snapshot::{Paused, TASK, place_beside_input};
 use crate::task::Lowered;
 use crate::{Fault, task, wasi};
@@ -90,6 +94,9 @@ pub enum Tasks {
     /// they worked out, and a task for each group reads that back against what it works out itself. The run is
     /// handed nothing.
     CheckedAt(i32),
+    /// At this pause, the crate's bodies ([`crate::task::handed`]): tasks check them in groups, as many as the
+    /// crate's size is worth, and the run is handed what each wrote before it goes on.
+    HandedAt(i32),
 }
 
 /// The instances the parts of a run are called in.
@@ -112,7 +119,7 @@ impl Entry {
         match self {
             Self::InParts(
                 Parts { instances: Instances::Fresh, .. }
-                | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_), .. },
+                | Parts { tasks: Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_), .. },
             ) => true,
             Self::Whole | Self::InParts(Parts { instances: Instances::Same, tasks: Tasks::NoTask, .. }) => false,
         }
@@ -236,13 +243,18 @@ fn between(
     let goes_on_fresh = parts.instances == Instances::Fresh;
     let owed = match &parts.tasks {
         Tasks::UnitsAt(pause) if *pause == at => task::owed_units(&mut store.data_mut().wasi),
-        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) => Vec::new(),
+        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => Vec::new(),
+    };
+    let groups = match &parts.tasks {
+        Tasks::HandedAt(pause) if *pause == at => task::groups_for(task::crate_definitions(&mut store.data_mut().wasi)),
+        Tasks::NoTask | Tasks::Each(_) | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => 0,
     };
     let has_task = match &parts.tasks {
         Tasks::NoTask => false,
         Tasks::Each(_) => true,
         Tasks::UnitsAt(_) => owed.len() >= task::FEWEST_UNITS_FOR_TASKS,
         Tasks::CheckedAt(pause) => *pause == at,
+        Tasks::HandedAt(_) => groups > 0,
     };
     let keeps = goes_on_fresh || has_task;
     if !keeps {
@@ -252,6 +264,7 @@ fn between(
     let began = Instant::now();
     let kept = Paused::keep(engine, module, &mut store, &instance, limits)?;
     let mut handed = Lowered::NotEvery;
+    let mut checked: Vec<task::Written> = Vec::new();
     match &parts.tasks {
         Tasks::Each(task) => {
             for _ in 0..TASK_RUNS {
@@ -286,7 +299,20 @@ fn between(
             });
             store.data_mut().tasks.extend(runs);
         }
-        Tasks::NoTask | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) => {}
+        Tasks::HandedAt(_) if has_task => {
+            let error = || store.data().wasi.error_for_session();
+            let (ran, written) = task::handed(engine, module, &kept, groups, limits, error)?;
+            let runs = ran.into_iter().map(|(task, stop, wasi)| TaskRun {
+                pause: at,
+                task,
+                stop,
+                wasi,
+                dependencies: Vec::new(),
+            });
+            store.data_mut().tasks.extend(runs);
+            checked = written;
+        }
+        Tasks::NoTask | Tasks::UnitsAt(_) | Tasks::CheckedAt(_) | Tasks::HandedAt(_) => {}
     }
     if has_task {
         store.data_mut().tasks_millis += u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -298,6 +324,11 @@ fn between(
     };
     if let Lowered::Every(units) = handed {
         place_beside_input(&mut store.data_mut().wasi, "units", &units)?;
+        store.data_mut().took = Took::FromTasks;
+    }
+    for (number, written) in checked.iter().enumerate() {
+        place_beside_input(&mut store.data_mut().wasi, &format!("{}{number}", task::HANDED_CHECKED), written)?;
+        store.data_mut().took = Took::FromTasks;
     }
     Ok((store, instance))
 }

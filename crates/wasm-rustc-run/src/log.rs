@@ -152,6 +152,13 @@ impl RunLog {
         ))
     }
 
+    /// A run that took something its tasks worked out, whose compilation failed, and is run again whole: the event
+    /// that comes before the whole run's own.
+    pub(crate) fn whole_again(&self, request: &Request) -> io::Result<()> {
+        let (program, input) = (request.program, request.input);
+        self.append(&format!(r#"{{"event":"whole-again","program":"{program}","input":"{input}","at":"{}"}}"#, now()))
+    }
+
     pub(crate) fn fault(&self, request: &Request, fault: &Fault, wall_millis: u64) -> io::Result<()> {
         let (program, input, reason) = (request.program, request.input, fault.reason);
         let detail = json_text(&fault.detail);

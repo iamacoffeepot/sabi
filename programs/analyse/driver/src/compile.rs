@@ -237,6 +237,7 @@ impl Callbacks for Hooks {
         config.psess_created = Some(Box::new(move |_| enter(&output_directory)));
         config.file_loader = Some(loader);
         config.make_codegen_backend = Some(Box::new(move |early_sess| make_backend(early_sess, sink)));
+        config.override_queries = Some(crate::handed::answer_from_what_is_handed);
     }
 
     fn after_expansion<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {

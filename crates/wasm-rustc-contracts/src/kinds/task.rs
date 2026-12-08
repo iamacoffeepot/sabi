@@ -145,6 +145,41 @@ impl CheckBodiesTask {
 plain_kind!(CheckBodiesTask, "wasm_rustc.analyse.task.check_bodies.v1", CheckBodiesTask::check);
 
 plain_struct! {
+    /// How large a crate is, as far as the program compiling it has got: what the analyse program leaves at
+    /// `/out/size` when its compilation pauses, and takes away again when it goes on. A runner reads it to decide
+    /// how many tasks the crate is worth, without a task to tell it.
+    pub struct CrateSize {
+        /// How many definitions the crate has so far.
+        pub definitions: u64,
+    }
+}
+
+plain_kind!(CrateSize, "wasm_rustc.analyse.crate_size.v1");
+
+plain_struct! {
+    /// The task that checks one group of the crate's bodies and writes what a compilation that goes on takes from
+    /// a check (the bodies' types and their borrow checks, and no MIR). The crate's bodies, in ascending order of
+    /// name, are split into `groups` runs of equal length, the last one shorter, and the task checks run `group`,
+    /// counted from zero: every task of one crate splits them alike, so nobody has to list them first. A group
+    /// past the crate's last body holds none. The answer is a `CheckedBodies`.
+    pub struct CheckGroupTask {
+        /// Which group: less than `groups`.
+        pub group: u64,
+        /// How many groups the crate's bodies are split into: at least one.
+        pub groups: u64,
+    }
+}
+
+impl CheckGroupTask {
+    /// The task's own rule: the group is one of the groups.
+    fn check(&self) -> Result<(), DecodeError> {
+        require(self.group < self.groups, "the group is one of the groups")
+    }
+}
+
+plain_kind!(CheckGroupTask, "wasm_rustc.analyse.task.check_group.v1", CheckGroupTask::check);
+
+plain_struct! {
     /// The task that reads a `CheckedBodies` another instance wrote, checks the same bodies itself, and compares
     /// the two. The runner gives the `CheckedBodies` at `/in/checked`. The answer is a `ComparedChecked`; a
     /// difference has no answer.

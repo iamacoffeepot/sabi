@@ -4,9 +4,15 @@
 use crate::view::Left;
 use crate::{Fault, FaultReason};
 use std::collections::{BTreeMap, BTreeSet};
-use wasm_rustc_contracts::{Tag, citations, tag_of};
+use wasm_rustc_contracts::{AnalyseOutcome, AnalyseResult, Tag, citations, tag_of, unframe};
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
+
+/// Whether what the program left is the result of a compilation that failed.
+pub fn failed_to_compile(left: &Left) -> bool {
+    let result = left.result.as_deref().and_then(|result| unframe::<AnalyseResult>(result).ok());
+    result.is_some_and(|result| matches!(result.outcome, AnalyseOutcome::Failed { .. }))
+}
 
 /// Checks what the program left and, if it all holds, moves it into the store: the result's digest.
 pub fn accept(store: &Store, left: Left, closure: &BTreeSet<Digest>, result_kind: Tag) -> Result<Digest, Fault> {

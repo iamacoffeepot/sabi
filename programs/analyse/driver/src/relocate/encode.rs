@@ -13,7 +13,7 @@ use rustc_serialize::opaque::MAGIC_END_BYTES;
 use rustc_serialize::opaque::mem_encoder::MemEncoder;
 use rustc_serialize::{Encodable, Encoder as _};
 use rustc_span::def_id::{CrateNum, DefId, DefIndex, DefPathHash, LOCAL_CRATE, StableCrateId};
-use rustc_span::hygiene::{ExpnId, HygieneEncodeContext, SyntaxContext};
+use rustc_span::hygiene::{ExpnHash, ExpnId, HygieneEncodeContext, SyntaxContext};
 use rustc_span::{BytePos, ByteSymbol, SourceFile, Span, SpanEncoder, StableSourceFileId, Symbol};
 
 use super::{SPAN_IN_FILE, SPAN_IN_PARENT, SPAN_NOWHERE, SYMBOL_AT, SYMBOL_PREDEFINED, SYMBOL_WRITTEN};
@@ -34,6 +34,9 @@ pub(crate) struct Encoder<'tcx> {
     last_file: Option<(Arc<SourceFile>, usize)>,
     /// The table of allocations: each one a value has referred to, written after the values.
     allocations: FxIndexSet<AllocId>,
+    /// The table of expansions: each one of this crate a value has referred to. An expansion is written where it
+    /// is referred to; the table is there for a reader to see, before it reads any value, that it has them all.
+    expansions: FxIndexSet<ExpnHash>,
     /// The hygiene contexts met, written after the values. Shared, as upstream's helper asks, because writing a
     /// context meets more of them.
     hygiene: Rc<RefCell<HygieneEncodeContext>>,
@@ -51,6 +54,7 @@ impl<'tcx> Encoder<'tcx> {
             files: FxIndexSet::default(),
             last_file: None,
             allocations: FxIndexSet::default(),
+            expansions: FxIndexSet::default(),
             hygiene: Rc::default(),
         }
     }
@@ -95,6 +99,8 @@ impl<'tcx> Encoder<'tcx> {
         files.encode(&mut self);
         allocation_positions.encode(&mut self);
         context_positions.encode(&mut self);
+        let expansions: Vec<ExpnHash> = self.expansions.iter().copied().collect();
+        expansions.encode(&mut self);
 
         let mut bytes = self.bytes.finish();
         bytes.extend_from_slice(&(tables as u64).to_le_bytes());
@@ -206,11 +212,14 @@ impl SpanEncoder for Encoder<'_> {
     }
 
     fn encode_expn_id(&mut self, expansion: ExpnId) {
-        expansion.expn_hash().encode(self);
+        let hash = expansion.expn_hash();
+        hash.encode(self);
         // An expansion of another crate is found by its hash in that crate's metadata, starting from where this
-        // instance has it.
+        // instance has it. One of this crate must be one the reader has made too.
         if expansion.krate != LOCAL_CRATE {
             self.emit_u32(expansion.local_id.as_u32());
+        } else if !hash.is_root() {
+            self.expansions.insert(hash);
         }
     }
 

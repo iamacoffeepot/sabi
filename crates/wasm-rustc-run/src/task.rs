@@ -17,7 +17,9 @@
 //! the units a program paused with code generation started says it owes, each unit a task, and hands them to the
 //! run, which lists them and lowers none ([`owed_units`], [`units`]). `checked` has tasks check the bodies of a
 //! program paused after expansion and write what they worked out, and more tasks read that back against what
-//! they work out themselves ([`checked`]).
+//! they work out themselves ([`checked`]). `handed` has tasks check the bodies of a crate large enough to be worth
+//! it, once each, and hands what they wrote to the run, which takes from it what it would otherwise work out
+//! ([`handed`]).
 //!
 //! The answers of one task at one pause must be the same artifact, and the same as the one remembered under the
 //! key: a difference is the fault `Impure`. A task that faults has no answer, which is recorded
@@ -41,8 +43,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use wasm_rustc_contracts::{
-    Blob, Bodies, BodiesTask, CheckBodiesTask, CheckedBodies, CompareCheckedTask, ComparedChecked, Kind, LowerUnitTask,
-    LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
+    Blob, Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CheckedBodies, CompareCheckedTask, ComparedChecked,
+    CrateSize, ItemName, Kind, LowerUnitTask, LoweredUnits, Ref, Tag, UnitIr, Units, frame, tag_of, unframe,
 };
 use wasm_rustc_digest::Digest;
 use wasm_rustc_store::Store;
@@ -100,6 +102,7 @@ pub fn asked() -> Result<Tasks, Fault> {
         "bodies" => Ok(Tasks::Each(framed(&BodiesTask)?)),
         "units" => Ok(Tasks::UnitsAt(CODE_STARTED)),
         "checked" => Ok(Tasks::CheckedAt(AFTER_EXPANSION)),
+        "handed" => Ok(Tasks::HandedAt(AFTER_EXPANSION)),
         _ => Err(Fault::runner(format!("{TASK_VARIABLE}={named} names no task"))),
     }
 }
@@ -116,6 +119,7 @@ fn answer_kind(task: &[u8]) -> Option<Tag> {
         (BodiesTask::TAG, Bodies::TAG),
         (LowerUnitTask::TAG, UnitIr::TAG),
         (CheckBodiesTask::TAG, CheckedBodies::TAG),
+        (CheckGroupTask::TAG, CheckedBodies::TAG),
         (CompareCheckedTask::TAG, ComparedChecked::TAG),
     ];
     answers.into_iter().find(|(task, _)| *task == kind).map(|(_, answer)| answer)
@@ -203,11 +207,8 @@ pub fn checked(
     limits: Limits,
     error: impl Fn() -> Box<dyn Write + Send>,
 ) -> Result<Vec<(Ran, Vec<Dependency>)>, Fault> {
-    let listing = framed(&BodiesTask)?;
-    let (stop, mut world) = kept.task(engine, module, &listing, &[], limits, error())?;
-    let listed = answer_written(&stop, &mut world).and_then(|listed| unframe::<Bodies>(&listed).ok());
-    let bodies = listed.map_or_else(Vec::new, |listed| listed.bodies);
-    let mut ran = vec![((listing, stop, world), Vec::new())];
+    let (listing, bodies) = listed_bodies(engine, module, kept, limits, error())?;
+    let mut ran = vec![(listing, Vec::new())];
     if bodies.is_empty() {
         return Ok(ran);
     }
@@ -249,6 +250,99 @@ pub fn checked(
         ran.extend(of_group.map(|((_, checked), comparison)| (comparison, vec![checked])));
     }
     Ok(ran)
+}
+
+/// Lists the bodies of the crate `kept` has paused, by a task: the task as it ended, and the bodies it listed,
+/// none when it listed none.
+fn listed_bodies(
+    engine: &Engine,
+    module: &Module,
+    kept: &Paused,
+    limits: Limits,
+    error: Box<dyn Write + Send>,
+) -> Result<(Ran, Vec<ItemName>), Fault> {
+    let listing = framed(&BodiesTask)?;
+    let (stop, mut world) = kept.task(engine, module, &listing, &[], limits, error)?;
+    let listed = answer_written(&stop, &mut world).and_then(|listed| unframe::<Bodies>(&listed).ok());
+    let bodies = listed.map_or_else(Vec::new, |listed| listed.bodies);
+    Ok(((listing, stop, world), bodies))
+}
+
+/// The framed bytes of an answer a task wrote.
+pub type Written = Arc<[u8]>;
+
+/// What the name, under `/in`, of each group of bodies handed to a run begins with: the group's number among
+/// those handed follows.
+pub const HANDED_CHECKED: &str = "checked-";
+
+/// How many definitions a crate has for each task its bodies are checked by.
+const DEFINITIONS_A_GROUP: u64 = 350;
+
+/// The fewest groups worth checking a crate's bodies in. A task starts an instance, lowers the crate again and
+/// works out for itself what a whole compilation works out once about the crate's items, before it checks one
+/// body: with few groups each task's share of the bodies saves less than that costs.
+const FEWEST_GROUPS: u64 = 6;
+
+/// How many definitions the program of `world` says its crate has so far, having paused (`/out/size`): none
+/// when it left no size.
+pub fn crate_definitions(world: &mut Wasi) -> u64 {
+    let left = written(world, "out/size").and_then(|size| unframe::<CrateSize>(&size).ok());
+    left.map_or(0, |size| size.definitions)
+}
+
+/// The runner's own environment variable giving the number of groups every crate's bodies are checked in, whatever
+/// the crate's size: for checking that crates too small to be worth tasks give the same result with them.
+const GROUPS_VARIABLE: &str = "WASM_RUSTC_HANDED_GROUPS";
+
+/// How many groups the bodies of a crate of `definitions` definitions are checked in by tasks: none for a crate
+/// too small to be worth the fewest, unless the environment says how many.
+pub fn groups_for(definitions: u64) -> u64 {
+    #[allow(clippy::disallowed_methods)] // the runner's own setting, never the program's
+    let said = env::var(GROUPS_VARIABLE).ok().and_then(|said| said.parse::<u64>().ok());
+    if let Some(said) = said {
+        return said;
+    }
+
+    let groups = (definitions / DEFINITIONS_A_GROUP).min(CHECKED_GROUPS as u64);
+    if groups < FEWEST_GROUPS {
+        return 0;
+    }
+    groups
+}
+
+/// Checks the bodies of the crate `kept` has paused, in `groups` groups, for the run that goes on. Each group is
+/// checked by a task, once, which finds its own bodies: whether a run that takes what they wrote gives the result
+/// a whole run gives is the check every run in parts has. Each task's instance gets a standard error from
+/// `error`. Every task as it ended, and what each wrote, in the order of the groups. When any task has no answer
+/// the run is handed nothing, and checks every body itself: a task without an answer most often met an error, and
+/// a compilation that fails is to say what a whole run says.
+///
+/// # Errors
+///
+/// The runner's own [`Fault`] when the kept program could not be given to an instance.
+pub fn handed(
+    engine: &Engine,
+    module: &Module,
+    kept: &Paused,
+    groups: u64,
+    limits: Limits,
+    error: impl Fn() -> Box<dyn Write + Send>,
+) -> Result<(Vec<Ran>, Vec<Written>), Fault> {
+    let mut checks = Vec::new();
+    for group in 0..groups {
+        checks.push((framed(&CheckGroupTask { group, groups })?, Vec::new(), error()));
+    }
+    let with_answer = |(task, stop, mut world): Ran| {
+        let answer = answer_written(&stop, &mut world);
+        ((task, stop, world), answer)
+    };
+    let (ran, written): (Vec<Ran>, Vec<Option<Written>>) =
+        each_on_threads(engine, module, kept, limits, checks, with_answer)?.into_iter().unzip();
+    let every_group_answered = written.iter().all(Option::is_some);
+    if !every_group_answered {
+        return Ok((ran, Vec::new()));
+    }
+    Ok((ran, written.into_iter().flatten().collect()))
 }
 
 /// The framed bytes of the answer a task that stopped as `stop` says wrote in `world`: none when it did not
