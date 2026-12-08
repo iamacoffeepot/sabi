@@ -174,6 +174,12 @@ mod paused {
             rustc_interface::pause::enter(|_, tcx| units::names(tcx))
         }
 
+        /// How many definitions the crate has so far.
+        #[must_use]
+        pub fn definitions(&self) -> u64 {
+            rustc_interface::pause::enter(|_, tcx| tcx.definitions_untracked().num_definitions() as u64)
+        }
+
         /// How many bytes of diagnostics the compilation has emitted so far.
         #[must_use]
         pub fn diagnostics_bytes(&self) -> usize {

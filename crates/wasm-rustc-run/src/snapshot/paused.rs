@@ -144,10 +144,10 @@ impl Paused {
         store: Store<State>,
         limits: Limits,
     ) -> Result<(Store<State>, Instance), Fault> {
-        let State { wasi, memory_refused, tasks, tasks_millis, .. } = store.into_data();
+        let State { wasi, memory_refused, tasks, tasks_millis, took, .. } = store.into_data();
 
         let (mut fresh_store, fresh) = self.give(engine, module, wasi, limits)?;
-        fresh_store.data_mut().carry_on_from(memory_refused, tasks, tasks_millis);
+        fresh_store.data_mut().carry_on_from(memory_refused, tasks, tasks_millis, took);
         Ok((fresh_store, fresh))
     }
 

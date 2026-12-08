@@ -294,6 +294,8 @@ pub struct State {
     pub tasks: Vec<TaskRun>,
     /// How long the run waited at its pauses for its tasks, in all.
     pub tasks_millis: u64,
+    /// Whether the runner gave the program anything its tasks worked out.
+    pub took: Took,
     /// Whether a kept program, or an instance given one, has this program's memory file as its image. The program
     /// is not called while one has.
     #[cfg(target_os = "linux")]
@@ -301,6 +303,15 @@ pub struct State {
     /// The memory files of other programs that this program's memory is mapped from.
     #[cfg(target_os = "linux")]
     pub images: Vec<Lent>,
+}
+
+/// Whether a run's program was given anything its tasks worked out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Took {
+    /// Nothing: what the program did is all its own work.
+    Nothing,
+    /// Something a task wrote, which the program took in place of working it out.
+    FromTasks,
 }
 
 /// A task as it ended: a paused program was kept, and an instance given what was kept did the task and stopped.
@@ -326,6 +337,7 @@ impl State {
             memory_refused: false,
             tasks: Vec::new(),
             tasks_millis: 0,
+            took: Took::Nothing,
             #[cfg(target_os = "linux")]
             lends: Lends::default(),
             #[cfg(target_os = "linux")]
@@ -334,11 +346,12 @@ impl State {
     }
 
     /// Takes on what the instance this program ran in before had come to: a growth of its memory refused there is
-    /// one refused to the program, and the tasks run from it are the run's.
-    pub fn carry_on_from(&mut self, memory_refused: bool, tasks: Vec<TaskRun>, tasks_millis: u64) {
+    /// one refused to the program, and the tasks run from it, and what the program took from them, are the run's.
+    pub fn carry_on_from(&mut self, memory_refused: bool, tasks: Vec<TaskRun>, tasks_millis: u64, took: Took) {
         self.memory_refused = self.memory_refused || memory_refused;
         self.tasks = tasks;
         self.tasks_millis = tasks_millis;
+        self.took = took;
     }
 }
 
@@ -354,6 +367,8 @@ pub struct Finished {
     pub tasks: Vec<TaskRun>,
     /// How long the run waited at its pauses for its tasks, in all.
     pub tasks_millis: u64,
+    /// Whether the program was given anything its tasks worked out.
+    pub took: Took,
 }
 
 impl AsMut<Wasi> for State {
@@ -419,9 +434,9 @@ fn instance(engine: &Engine, module: &Module, wasi: Wasi, limits: Limits, entry:
     store.limiter(|state| state as &mut dyn ResourceLimiter);
 
     let (started, store) = start(engine, module, store, limits, entry)?;
-    let State { mut wasi, memory_bytes, tasks, tasks_millis, .. } = store.into_data();
+    let State { mut wasi, memory_bytes, tasks, tasks_millis, took, .. } = store.into_data();
     let stop = stopped(started, &mut wasi);
-    Ok(Finished { stop, wasi, memory_bytes, tasks, tasks_millis })
+    Ok(Finished { stop, wasi, memory_bytes, tasks, tasks_millis, took })
 }
 
 /// How an entry's call ended, as the run's stop.

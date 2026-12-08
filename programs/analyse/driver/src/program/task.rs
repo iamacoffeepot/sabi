@@ -16,13 +16,14 @@ use rustc_span::def_id::DefId;
 use wasm_rustc_analyse_lower::facts::CrateFacts;
 use wasm_rustc_analyse_lower::units;
 use wasm_rustc_contracts::{
-    Bodies, BodiesTask, CheckBodiesTask, CheckedBodies, CompareCheckedTask, ComparedChecked, ItemName, Kind,
-    LowerUnitTask, tag_of, unframe,
+    Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CheckedBodies, CompareCheckedTask, ComparedChecked, ItemName,
+    Kind, LowerUnitTask, tag_of, unframe,
 };
 use wasm_rustc_program::{ProgramError, Run};
 
 use super::{Fault, paused};
-use crate::{checked, pause};
+use crate::checked::{self, Wanted};
+use crate::pause;
 
 /// Does the task the run was given on the compilation this program has paused, and writes its answer.
 ///
@@ -62,7 +63,25 @@ pub fn task(run: &Run) -> Result<(), Fault> {
     }
     if kind == CheckBodiesTask::TAG {
         let CheckBodiesTask { bodies } = unframe(&framed).map_err(undecoded)?;
-        let written = looking(|tcx| checked::write(tcx, &bodies))?.map_err(Fault::NotCarried)?;
+        // What the task says from here on is lost with its instance, so what it writes says whether it said
+        // anything. Lowering the crate is done by then: the compilation that goes on says that itself.
+        let written = looking(|tcx| {
+            let said_before = diagnostics_bytes();
+            checked::write(tcx, &bodies, Wanted::Everything, || diagnostics_bytes() != said_before)
+        })?;
+        let written = written.map_err(Fault::NotCarried)?;
+        run.finish(&CheckedBodies(written))?;
+        return Ok(());
+    }
+    if kind == CheckGroupTask::TAG {
+        let CheckGroupTask { group, groups } = unframe(&framed).map_err(undecoded)?;
+        let written = looking(|tcx| {
+            let every_body = bodies(tcx);
+            let said_before = diagnostics_bytes();
+            let of_group = group_of(&every_body, group, groups);
+            checked::write(tcx, of_group, Wanted::WhatARunTakes, || diagnostics_bytes() != said_before)
+        })?;
+        let written = written.map_err(Fault::NotCarried)?;
         run.finish(&CheckedBodies(written))?;
         return Ok(());
     }
@@ -111,6 +130,14 @@ fn bodies(tcx: TyCtxt<'_>) -> Vec<ItemName> {
     let mut names: Vec<ItemName> = tcx.hir_body_owners().map(|owner| item_name(tcx, owner.to_def_id())).collect();
     names.sort_unstable_by_key(|name| (name.crate_id, name.path_hash));
     names
+}
+
+/// Run `group` of `bodies` split into `groups` runs of equal length, the last one shorter: none of them when the
+/// group is past the last body.
+fn group_of(bodies: &[ItemName], group: u64, groups: u64) -> &[ItemName] {
+    let (group, groups) = (usize::try_from(group).unwrap_or(usize::MAX), usize::try_from(groups).unwrap_or(usize::MAX));
+    let length = bodies.len().div_ceil(groups.max(1)).max(1);
+    bodies.chunks(length).nth(group).unwrap_or_default()
 }
 
 /// How many bytes of diagnostics the paused compilation has emitted so far.

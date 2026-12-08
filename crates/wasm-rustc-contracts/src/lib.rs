@@ -39,8 +39,8 @@ pub use kinds::link::{
 pub use kinds::options::{EnvironmentVariable, LintFlag, LintLevel, Options, UnstableFeatures};
 pub use kinds::source::{Diagnostics, SourceTree};
 pub use kinds::task::{
-    Bodies, BodiesTask, CheckBodiesTask, CompareCheckedTask, ComparedChecked, ItemName, LowerUnitTask, LoweredUnits,
-    Units,
+    Bodies, BodiesTask, CheckBodiesTask, CheckGroupTask, CompareCheckedTask, ComparedChecked, CrateSize, ItemName,
+    LowerUnitTask, LoweredUnits, Units,
 };
 pub use kinds::tokens::{MACRO_FRAME_MARKER, MacroStep, TokensReply, TokensRequest, macro_frame};
 pub use kinds::unit::{
