@@ -44,6 +44,8 @@ pub struct GraphArgs {
     pub opt_level: String,
     pub panic: Option<String>,
     pub codegen_units: Option<u32>,
+    /// `-C` and `-Z` flags given to every crate of the graph after the graph's own, each as its two words.
+    pub crate_flags: Vec<String>,
     pub jobs: Option<usize>,
     pub fresh: bool,
     pub twice: bool,
@@ -74,6 +76,7 @@ impl GraphArgs {
         let mut opt_level = "3".to_owned();
         let mut panic = None;
         let mut codegen_units = None;
+        let mut crate_flags = Vec::new();
         let mut jobs = None;
         let mut fresh = false;
         let mut twice = false;
@@ -100,6 +103,7 @@ impl GraphArgs {
                 "--codegen-units" => {
                     codegen_units = Some(parse_positive("--codegen-units", &value("--codegen-units")?)?);
                 }
+                "-C" | "-Z" => crate_flags.extend([word.clone(), value(word)?]),
                 "--jobs" | "-j" => jobs = Some(parse_positive("--jobs", &value(word)?)?),
                 "--fresh" => fresh = true,
                 "--twice" => twice = true,
@@ -134,6 +138,7 @@ impl GraphArgs {
             opt_level,
             panic,
             codegen_units,
+            crate_flags,
             jobs,
             fresh,
             twice,
@@ -230,6 +235,7 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
         opt_level: &arguments.opt_level,
         panic: arguments.panic.as_deref(),
         codegen_units: arguments.codegen_units,
+        crate_flags: &arguments.crate_flags,
         sysroot_libraries: sysroot_libraries.as_deref(),
         work_dir: &work_dir,
         out_dir: Some(&out_dir),
@@ -284,4 +290,29 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
         return Err(format!("wasm-rustc-pipe graph exited with {status}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GraphArgs;
+
+    /// Catches a `-C` or `-Z` flag for the crates being dropped, reordered or handed to cargo: a build that asked
+    /// for a pass off would then compile every crate with it on.
+    #[test]
+    fn crate_flags_are_kept_in_order_as_two_words_each() {
+        let words = [
+            "--manifest-path",
+            "Cargo.toml",
+            "-C",
+            "llvm-args=emit.inline=off",
+            "--work",
+            "out",
+            "-Z",
+            "inline-mir=no",
+        ];
+        let arguments = GraphArgs::parse(&words.map(str::to_owned)).expect("a graph command line");
+
+        assert_eq!(arguments.crate_flags, ["-C", "llvm-args=emit.inline=off", "-Z", "inline-mir=no"]);
+        assert_eq!(arguments.cargo_args, Vec::<String>::new());
+    }
 }

@@ -1,0 +1,10 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/compile.rs:185-210"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lib.rs:90-115",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/merge_jumps.rs",
+]
+hole = "A logic patch, not a hole; size (round cg, seat lowering). One switch, a field of `Optimizations`: `merge_jumps`, a CLIF rewrite run in `compile_function` after `unreachable_edges`. A block (not the entry) whose one incoming edge is a `jump` with plain value arguments is merged into the block holding the `jump`: its parameters become aliases of the arguments, its instructions move to the end of that block. Cranelift keeps such blocks apart until it lays out machine code; the structuring here writes them inline already, but expression trees and live ranges are built per block, so a value read once across the edge went through a local and each parameter was a `local.set` (`program`'s size audit: `local.set` at 2.1 times LLVM's rate on jaq)."
+filled_by = "patches/clif-to-wasm/0032-merge-jumps.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (a jump with an argument into a block of one predecessor equal to the one block written by hand, and smaller than with the switch off; a block of two predecessors left alone), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

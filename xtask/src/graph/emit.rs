@@ -20,6 +20,10 @@ pub struct EmitOptions<'a> {
     pub opt_level: &'a str,
     pub panic: Option<&'a str>,
     pub codegen_units: Option<u32>,
+    /// `-C` and `-Z` flags for every crate, after the graph's own so that rustc and the link program take them
+    /// over an earlier flag of the same name. A `-Z` flag is refused unless the crate may use unstable features,
+    /// so any among them allows those for every crate.
+    pub crate_flags: &'a [String],
     pub sysroot_libraries: Option<&'a str>,
     pub work_dir: &'a Path,
     pub out_dir: Option<&'a Path>,
@@ -78,6 +82,19 @@ fn topo_target_units(graph: &CargoGraph, target: &str) -> Vec<usize> {
     order
 }
 
+/// Computes a checkout-independent identity for `-C metadata`: registry/git packages use Cargo's
+/// `pkg_id` verbatim, while local path packages hash their workspace-relative manifest directory
+/// plus package name and version so two checkouts of the same commit produce identical modules.
+fn metadata_identity(unit: &super::cargo::CargoUnit, pkg: &super::cargo::PackageInfo, workspace_root: &Path) -> String {
+    if pkg.source.is_some() {
+        return unit.pkg_id.clone();
+    }
+    let manifest_dir = pkg.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let rel_dir =
+        manifest_dir.strip_prefix(workspace_root).unwrap_or(manifest_dir).to_string_lossy().replace('\\', "/");
+    format!("path:{rel_dir}#{}@{}", pkg.name, pkg.version)
+}
+
 fn relative_root(src_dir: &Path, src_path: &Path) -> Result<String, String> {
     let real_dir = fs::canonicalize(src_dir).unwrap_or_else(|_| src_dir.to_path_buf());
     let real_file = fs::canonicalize(src_path).unwrap_or_else(|_| src_path.to_path_buf());
@@ -117,6 +134,7 @@ pub fn build_graph_json(
         Vec::new()
     };
 
+    let allows_unstable = opts.crate_flags.iter().any(|word| word == "-Z");
     let stage_root = opts.work_dir.join("stage");
     fs::create_dir_all(&stage_root).map_err(|error| format!("cannot create {}: {error}", stage_root.display()))?;
 
@@ -170,7 +188,9 @@ pub fn build_graph_json(
             flags.push("-C".to_string());
             flags.push(format!("codegen-units={cgus}"));
         }
-        let meta_hash = Digest::of(unit.pkg_id.as_bytes()).to_string();
+        flags.extend(opts.crate_flags.iter().cloned());
+        let meta_id = metadata_identity(unit, pkg, &graph.workspace_root);
+        let meta_hash = Digest::of(meta_id.as_bytes()).to_string();
         flags.push("-C".to_string());
         flags.push(format!("metadata={}", &meta_hash[..16]));
 
@@ -240,7 +260,7 @@ pub fn build_graph_json(
             ("root".to_string(), Value::Text(root)),
             ("flags".to_string(), Value::List(flags.into_iter().map(Value::Text).collect())),
             ("env".to_string(), Value::Object(env_map.into_iter().map(|(k, v)| (k, Value::Text(v))).collect())),
-            ("allow_unstable_features".to_string(), Value::Bool(false)),
+            ("allow_unstable_features".to_string(), Value::Bool(allows_unstable)),
             ("deps".to_string(), Value::List(deps_json)),
             ("proc_macro_deps".to_string(), Value::List(pm_deps_json)),
         ];
@@ -279,4 +299,62 @@ pub fn build_graph_json(
     root_fields.push(("crates".to_string(), Value::List(crate_values)));
 
     Ok((Value::Object(root_fields), order.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::cargo::{CargoUnit, PackageInfo};
+
+    fn dummy_unit(pkg_id: &str) -> CargoUnit {
+        CargoUnit {
+            pkg_id: pkg_id.to_owned(),
+            target_name: "demo".to_owned(),
+            target_kinds: vec!["bin".to_owned()],
+            crate_types: vec!["bin".to_owned()],
+            edition: "2024".to_owned(),
+            src_path: PathBuf::from("/tmp/a/app/src/main.rs"),
+            platform: None,
+            mode: "build".to_owned(),
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    fn dummy_pkg(manifest: &str, source: Option<&str>) -> PackageInfo {
+        PackageInfo {
+            name: "demo".to_owned(),
+            version: "0.1.0".to_owned(),
+            source: source.map(str::to_owned),
+            manifest_path: PathBuf::from(manifest),
+            authors: Vec::new(),
+            description: String::new(),
+            homepage: String::new(),
+            repository: String::new(),
+            license: String::new(),
+            license_file: String::new(),
+            rust_version: String::new(),
+            readme: String::new(),
+            links: None,
+            features: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn path_package_metadata_identity_is_checkout_independent() {
+        let unit_a = dummy_unit("path+file:///tmp/checkout-a/crates/app#demo@0.1.0");
+        let pkg_a = dummy_pkg("/tmp/checkout-a/crates/app/Cargo.toml", None);
+        let unit_b = dummy_unit("path+file:///var/other-path/crates/app#demo@0.1.0");
+        let pkg_b = dummy_pkg("/var/other-path/crates/app/Cargo.toml", None);
+
+        let id_a = metadata_identity(&unit_a, &pkg_a, Path::new("/tmp/checkout-a"));
+        let id_b = metadata_identity(&unit_b, &pkg_b, Path::new("/var/other-path"));
+        assert_eq!(id_a, "path:crates/app#demo@0.1.0");
+        assert_eq!(id_a, id_b);
+
+        let reg_unit = dummy_unit("registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.0");
+        let reg_pkg =
+            dummy_pkg("/cargo/memchr-2.8.0/Cargo.toml", Some("registry+https://github.com/rust-lang/crates.io-index"));
+        assert_eq!(metadata_identity(&reg_unit, &reg_pkg, Path::new("/tmp/checkout-a")), reg_unit.pkg_id);
+    }
 }

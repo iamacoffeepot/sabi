@@ -1,0 +1,8 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:85-160"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+]
+hole = "A logic patch, not a hole; run time (round cg, seat lowering). One switch, a field of `Optimizations`, on by default. `short_copies`: a `memcpy` or `memmove` whose length is not a constant (memory32) is written as a test of the length: at most 16 bytes are copied by loads and then stores of pieces at the range's two ends (two 8-byte, two 4-byte, or the first, last and middle byte), more by `memory.copy`. Wasmtime runs a `memory.copy` whose length is not a constant as a call into the host; counted at run time, 88% of those copies on rp_tree_large and 89 to 99.9% on jaq's workloads are 16 bytes or fewer (`String::clone`, `extend_from_slice`, `fmt::Write::write_str`, serde_json's string pieces)."
+filled_by = "patches/clif-to-wasm/0027-short-copies.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (on and off, and a constant length left alone), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

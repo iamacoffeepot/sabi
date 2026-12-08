@@ -2,6 +2,8 @@
 
 use std::any::Any;
 
+#[cfg(not(rp_rust_before_1_100))]
+use rustc_codegen_cranelift::BackendConfig;
 use rustc_codegen_cranelift::CraneliftCodegenBackend;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
@@ -18,6 +20,8 @@ use rustc_span::Symbol;
 
 use wasm_rustc_contracts::UnitIr;
 
+#[cfg(not(rp_rust_before_1_100))]
+use crate::program_settings;
 use crate::{target_features, units};
 
 /// The session a backend is made from and told the target in (the `make_codegen_backend` socket, `init`,
@@ -79,13 +83,23 @@ impl<D: Deliver> CodegenBackend for LowerBackend<D> {
         self.deliver.metadata_loader()
     }
 
+    /// Upstream's `init` reads every word of `-C llvm-args` as an option of its own, and refuses the rest, unless
+    /// its configuration is already made. It is made here from the words that are upstream's, so that the words
+    /// that are settings of the emit and link programs (`program_settings.rs`) are accepted; a malformed one of
+    /// those is refused here, for every kind of compilation, as upstream refuses a word it does not know.
     #[cfg(not(rp_rust_before_1_100))]
     fn init(&mut self, sess: &BackendSession) -> CodegenBackendInit {
+        let words =
+            program_settings::read(&sess.opts.cg.llvm_args).unwrap_or_else(|refusal| sess.dcx().fatal(refusal));
+        let config = BackendConfig::from_opts(&words.upstream).unwrap_or_else(|refusal| sess.dcx().fatal(refusal));
+        self.upstream.config = Some(config);
+
         self.upstream.init(sess)
     }
 
     /// Before Rust 1.100 a backend is initialised in place, and what 1.100's `CodegenBackendInit` holds is three
-    /// methods of its own: Cranelift's answers, as from 1.100.
+    /// methods of its own: Cranelift's answers, as from 1.100. Upstream reads every word of `-C llvm-args` there, so
+    /// a setting of the emit or link program is refused as a word it does not know.
     #[cfg(rp_rust_before_1_100)]
     fn init(&self, sess: &Session) {
         self.upstream.init(sess)

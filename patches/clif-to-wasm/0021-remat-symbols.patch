@@ -1,0 +1,152 @@
+diff --git a/src/analysis.rs b/src/analysis.rs
+index 4424305..ab4e01d 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -237,8 +237,21 @@ pub(crate) fn same_call(func: &Function, a: &BlockCall, b: &BlockCall) -> bool {
+ 
+ /// Whether `inst` is a constant rematerialized at each use rather than stored
+ /// in a local.
++#[cfg(test)]
+ pub(crate) fn is_remat(func: &Function, inst: Inst) -> bool {
++    is_remat_with(func, inst, false)
++}
++
++/// Whether `inst` is written at each use instead of once into a local; with
++/// `symbols`, a data symbol's address (`symbol_value`, never `tls_value`) is
++/// too: one `i32.const` (relocated) or `global.get` at each use costs no more
++/// than the `local.get` it replaces, and frees the local.
++pub(crate) fn is_remat_with(func: &Function, inst: Inst, symbols: bool) -> bool {
+     match func.dfg.insts[inst] {
++        InstructionData::UnaryGlobalValue {
++            opcode: Opcode::SymbolValue,
++            ..
++        } => symbols,
+         InstructionData::UnaryImm {
+             opcode: Opcode::Iconst,
+             ..
+diff --git a/src/compile.rs b/src/compile.rs
+index 7f7e454..70943a0 100644
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -195,7 +195,12 @@ pub fn compile_function(
+ ) -> Result<CompiledFunction> {
+     let func = legalize_i128::prepare(func, &config.module)?;
+     let info = analysis::FuncInfo::compute(&func)?;
+-    let trees = expr_trees::build(&func, &info, config.opts.stack_values);
++    let trees = expr_trees::build(
++        &func,
++        &info,
++        config.opts.stack_values,
++        config.opts.remat_symbols,
++    );
+     let locals = locals::allocate(&func, &info, &trees, config.opts.coalesce)?;
+     structure::emit_function(&func, config, env, &info, &trees, locals)
+ }
+diff --git a/src/config.rs b/src/config.rs
+index d3f8fb7..5a6036c 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -162,6 +162,9 @@ pub struct Optimizations {
+     /// Point a `br_table` entry whose edge is only a `br` at the `br`'s own
+     /// label, with no `block` of its own to land in first.
+     pub br_table_direct: bool,
++    /// Write a data symbol's address (`symbol_value`) at each use, as a
++    /// constant is, instead of holding it in a local.
++    pub remat_symbols: bool,
+ }
+ 
+ impl Optimizations {
+@@ -180,6 +183,7 @@ impl Optimizations {
+             branch_if: false,
+             exit_then_arm: false,
+             br_table_direct: false,
++            remat_symbols: false,
+         }
+     }
+ }
+@@ -199,6 +203,7 @@ impl Default for Optimizations {
+             branch_if: true,
+             exit_then_arm: true,
+             br_table_direct: true,
++            remat_symbols: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 4fa0d70..8ca06ec 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -717,10 +717,11 @@ impl<'ctx> Emitter<'ctx> {
+     /// Push the value `v` onto the wasm operand stack.
+     pub fn value(&mut self, v: Value) -> Result<()> {
+         match self.func.dfg.value_def(v) {
+-            ValueDef::Result(d, _) if analysis::is_remat(self.func, d) => match self.func.dfg.insts[d] {
++            ValueDef::Result(d, _) if self.is_remat(d) => match self.func.dfg.insts[d] {
+                 D::StackAddr {
+                     stack_slot, offset, ..
+                 } => self.stack_addr(stack_slot, offset.into(), self.ty(v)),
++                D::UnaryGlobalValue { .. } => self.inst(d),
+                 _ => self.constant(d),
+             },
+             ValueDef::Result(d, _) if self.trees.is_inlined(d) => self.inst(d),
+@@ -731,6 +732,11 @@ impl<'ctx> Emitter<'ctx> {
+         }
+     }
+ 
++    /// Whether `inst` is written at each use (see [`analysis::is_remat_with`]).
++    fn is_remat(&self, inst: Inst) -> bool {
++        analysis::is_remat_with(self.func, inst, self.config.opts.remat_symbols)
++    }
++
+     /// Push the next operand of the instruction being lowered, in the order
+     /// given by [`operands`], and return it.
+     pub(crate) fn operand(&mut self) -> Result<Value> {
+diff --git a/src/expr_trees.rs b/src/expr_trees.rs
+index 53a15ad..cecf652 100644
+--- a/src/expr_trees.rs
++++ b/src/expr_trees.rs
+@@ -141,7 +141,12 @@ pub(crate) fn operands(func: &Function, info: &FuncInfo, inst: Inst, out: &mut V
+ 
+ /// Build the expression trees of every reachable block. When `stack_values` is false,
+ /// every live non-constant instruction remains its own root.
+-pub(crate) fn build(func: &Function, info: &FuncInfo, stack_values: bool) -> ExprTrees {
++pub(crate) fn build(
++    func: &Function,
++    info: &FuncInfo,
++    stack_values: bool,
++    remat_symbols: bool,
++) -> ExprTrees {
+     let mut s = ExprTrees {
+         root_of: SecondaryMap::new(),
+     };
+@@ -154,7 +159,7 @@ pub(crate) fn build(func: &Function, info: &FuncInfo, stack_values: bool) -> Exp
+     for &block in &info.rpo {
+         let mut c = 0;
+         for inst in func.layout.block_insts(block) {
+-            if !info.live_inst[inst] || analysis::is_remat(func, inst) {
++            if !info.live_inst[inst] || analysis::is_remat_with(func, inst, remat_symbols) {
+                 continue;
+             }
+             s.root_of[inst] = Some(inst);
+diff --git a/src/locals.rs b/src/locals.rs
+index 7103d81..5964b64 100644
+--- a/src/locals.rs
++++ b/src/locals.rs
+@@ -660,7 +660,7 @@ mod tests {
+             stack_values in any::<bool>(),
+         ) {
+             let info = FuncInfo::compute(&func).unwrap();
+-            let trees = crate::expr_trees::build(&func, &info, stack_values);
++            let trees = crate::expr_trees::build(&func, &info, stack_values, false);
+             let ranges = compute_live_ranges(&func, &info, &trees);
+ 
+             // 1. Every value's segment list is non-empty, sorted, and non-overlapping.
+@@ -852,7 +852,7 @@ mod tests {
+                 .current();
+             let info = FuncInfo::compute(&func).unwrap();
+             for stack_values in [false, true] {
+-                let trees = crate::expr_trees::build(&func, &info, stack_values);
++                let trees = crate::expr_trees::build(&func, &info, stack_values, false);
+                 let alloc = |coalesce| allocate(&func, &info, &trees, coalesce).unwrap();
+                 with += count_moves(&func, &info, &alloc(true));
+                 without += count_moves(&func, &info, &alloc(false));

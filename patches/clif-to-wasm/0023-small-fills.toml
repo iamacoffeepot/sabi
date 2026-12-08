@@ -1,0 +1,9 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:85-160"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/lower.rs:750-780",
+]
+hole = "A logic patch, not a hole; run time and output size (round cg, seat lowering). One switch, a field of `Optimizations`, on by default. `small_fills`: a call of `memset` whose byte and length are constants, the length 1 to 16, and whose returned destination is dead is written as stores of the byte repeated (8, 4, 2 and 1 bytes, widest first, the destination's constant addend in the memarg) instead of `memory.fill`. Wasmtime runs every `memory.fill` as a call into the host (it expands only constant `memory.copy` of up to 128 bytes inline), so the stores skip a host transition; the body is also smaller for lengths of 1, 2, 4 and 8. A store traps only on the bytes past the end of memory, where `memory.fill` traps before writing; a Rust program never fills a range it does not own, and LLVM writes these calls as stores too."
+filled_by = "patches/clif-to-wasm/0023-small-fills.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (on and off, six bytes in two pieces, and the neighbours of an unknown length and a used result), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

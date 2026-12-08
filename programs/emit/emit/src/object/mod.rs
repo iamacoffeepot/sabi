@@ -2,38 +2,50 @@
 //!
 //! The unit is replayed, in the order a Cranelift frontend would produce it, into `clif-to-wasm`'s implementation of
 //! `cranelift_module::Module`: every symbol is declared, then data objects and functions are defined. That module
-//! runs Cranelift's verifier and mid-end as the unit's flags ask, lowers each function to WASM and writes the object.
-//! When the flags ask for optimisation, each function first takes in the bodies of the small functions of the unit
-//! it calls directly (`inline.rs`), so that the mid-end works across those calls, and then its confined frame slots
-//! become SSA values (`promote.rs`), which the mid-end has no pass for.
+//! runs Cranelift's verifier when the unit's flags ask, lowers each function to WASM and writes the object.
+//! When the flags ask for optimisation, each function first goes through the steps of `pipeline.rs`, in its order:
+//! this program's own passes and Cranelift's mid-end, each of which the unit's flags can turn off alone
+//! (`switches.rs`).
 
 mod bounds_fold;
+mod counted_fill;
 mod custom_section;
 mod data;
 mod debug;
 mod error;
 mod function;
+mod hoist;
 mod initialisers;
 mod inline;
 mod leb;
+mod left;
 mod loop_idiom;
+mod pipeline;
 mod promote;
 mod sections;
 mod settings;
+mod switches;
 mod symbols;
+mod thread;
+mod unroll;
+mod wide_compare;
 
 pub use error::EmitError;
+pub use left::{After, SlotLeft, bodies, slots_left};
 
 use crate::result::Refusal;
 use crate::unit_ir::{SymbolKind, UnitIr};
 use clif_to_wasm::AddressType;
 use clif_to_wasm::object_module::{ObjectOptions, WasmObjectModule, frontend_isa};
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::OptLevel;
-use cranelift_module::Module;
 use data::Placed;
 use function::Optimisation;
 use inline::Inlinable;
-use std::collections::BTreeMap;
+use pipeline::Unit;
+use std::collections::{BTreeMap, BTreeSet};
+use switches::{Switch, Switches};
+use symbols::{Declared, Symbols};
 
 /// The WASM features the object declares in its `target_features` section: the ones the lowering may use, which
 /// are also the ones LLVM declares for the generic WASM processor.
@@ -60,10 +72,12 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
         return Err(whole_unit(EmitError::CraneliftVersion { unit: unit.cranelift_version.clone() }));
     }
     let address_type = address_type(&unit.target).map_err(whole_unit)?;
-    let flags = settings::flags(&unit.flags).map_err(whole_unit)?;
-    let optimising = flags.opt_level() != OptLevel::None;
-    let isa = frontend_isa(flags, address_type).map_err(|error| whole_unit(EmitError::Isa(error.to_string())))?;
-    let mut module = WasmObjectModule::new(isa, options(address_type, unit));
+    let settings = settings::read(&unit.flags).map_err(whole_unit)?;
+    let optimising = settings.shared.opt_level() != OptLevel::None;
+    let no_isa = |error: cranelift_codegen::CodegenError| whole_unit(EmitError::Isa(error.to_string()));
+    let pass_isa = frontend_isa(settings.shared, address_type).map_err(no_isa)?;
+    let lowering_isa = frontend_isa(settings.lowering, address_type).map_err(no_isa)?;
+    let mut module = WasmObjectModule::new(lowering_isa, options(address_type, unit, settings.switches));
     let symbols = symbols::declare(&mut module, unit).map_err(whole_unit)?;
 
     let mut refusals = Vec::new();
@@ -85,16 +99,34 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
         AddressType::I32 => cranelift_codegen::ir::types::I32,
         AddressType::I64 => cranelift_codegen::ir::types::I64,
     };
+    let addressed = addressed_in_data(unit, &symbols);
     let optimisation = match optimising {
-        true => Optimisation::On {
-            inlinable: Inlinable::of(prepared.iter().map(|(_, one)| one), module.isa().flags()),
+        true => Optimisation::On(Box::new(Unit {
+            isa: &*pass_isa,
+            switches: settings.switches,
+            inlinable: inlinable(&prepared, &addressed, &*pass_isa, settings.switches),
             pointer_type,
             memset_id: symbols.global_function_id("memset"),
-        },
+            memcmp_id: symbols.global_function_id("memcmp"),
+        })),
         false => Optimisation::Off,
     };
+    // Every body goes through the inlining step before any is compiled, so that a local function whose every call
+    // was taken in is not compiled at all.
+    let mut taken_in = Vec::with_capacity(prepared.len());
     for (symbol, one) in prepared {
-        if let Err(error) = function::define(&mut module, one, &optimisation) {
+        match function::take_in(one, &optimisation) {
+            Ok(one) => taken_in.push((symbol, one)),
+            Err(error) => refusals.push(refusal(Some(symbol), &error)),
+        }
+    }
+    let uncalled = function::uncalled(&taken_in, &addressed, &optimisation);
+    for (symbol, one) in taken_in {
+        let defined = match uncalled.contains(&one.id()) {
+            true => function::define_uncalled(&mut module, one),
+            false => function::define(&mut module, one, &optimisation),
+        };
+        if let Err(error) = defined {
             refusals.push(refusal(Some(symbol), &error));
         }
     }
@@ -109,6 +141,31 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
     }
     refusals.sort_by_key(|refusal| refusal.symbol);
     Err(refusals)
+}
+
+/// The unit's functions that may be taken into their callers: none when the unit turned inlining off, so that
+/// no body is read and cleaned for a step that will not run.
+fn inlinable(
+    prepared: &[(u32, function::Prepared)],
+    addressed: &BTreeSet<u32>,
+    isa: &dyn TargetIsa,
+    switches: Switches,
+) -> Inlinable {
+    let candidates = prepared.iter().map(|(_, one)| one).filter(|_| switches.on(Switch::Inline));
+    Inlinable::of(candidates, addressed, isa.flags(), switches)
+}
+
+/// The module ids of the functions whose address some data object of the unit holds (a vtable, a function
+/// pointer in a static): such a function is reached by more than its direct calls.
+fn addressed_in_data(unit: &UnitIr, symbols: &Symbols<'_>) -> BTreeSet<u32> {
+    let relocations = unit.data.iter().flat_map(|object| &object.relocations);
+    let targets = relocations.filter_map(|relocation| symbols.get(relocation.symbol, String::new).ok());
+    targets
+        .filter_map(|(_, declared)| match declared {
+            Declared::Function { id, .. } => Some(id.as_u32()),
+            Declared::Data { .. } => None,
+        })
+        .collect()
 }
 
 /// One refusal, its message on one line as the contract asks.
@@ -128,13 +185,16 @@ fn address_type(target: &str) -> Result<AddressType, EmitError> {
 
 /// How functions are lowered and what the object declares.
 ///
+/// Each optional part of the lowering is on unless the unit's switches turn it off; a part added to the lowering
+/// gets a switch (`switches.rs`) and a line here.
+///
 /// Multiple results go through a hidden return pointer, as LLVM's C convention for WASM does, so that an object
 /// links with library code whichever compiler produced it. A function the lowering cannot compile is an error:
 /// it is never replaced by a trap. An imported function whose symbol names a module is imported from that module
 /// under that field name; every other import comes from `env` under its symbol name. The module has one thread
 /// (threads inside a program are outside the experiment's scope, and neither the program runner nor the owner's
 /// runtime has the threads proposal), so an atomic operation is written as the plain load and store it then is.
-fn options(address_type: AddressType, unit: &UnitIr) -> ObjectOptions {
+fn options(address_type: AddressType, unit: &UnitIr, switches: Switches) -> ObjectOptions {
     let mut imports = BTreeMap::new();
     for symbol in &unit.symbols {
         if let SymbolKind::Function { import: Some(import), .. } = &symbol.kind {
@@ -147,6 +207,33 @@ fn options(address_type: AddressType, unit: &UnitIr) -> ObjectOptions {
     options.config.module.address_type = address_type;
     options.config.module.demote_multi_results = true;
     options.config.engine.threads = false;
+    options.config.opts.stack_values = switches.on(Switch::LowerStackValues);
+    options.config.opts.coalesce = switches.on(Switch::LowerCoalesce);
+    options.config.opts.use_tee = switches.on(Switch::LowerTee);
+    options.config.opts.fold_offsets = switches.on(Switch::LowerFoldOffsets);
+    options.config.opts.fall_through = switches.on(Switch::LowerFallThrough);
+    options.config.opts.skip_empty_else = switches.on(Switch::LowerSkipEmptyElse);
+    options.config.opts.trailing_return = switches.on(Switch::LowerTrailingReturn);
+    options.config.opts.frame_by_reference = switches.on(Switch::LowerFrameByReference);
+    options.config.opts.leaf_frames = switches.on(Switch::LowerLeafFrames);
+    options.config.opts.br_table_direct = switches.on(Switch::LowerBrTableDirect);
+    options.config.opts.drop_empty_if = switches.on(Switch::LowerDropEmptyIf);
+    options.config.opts.small_fills = switches.on(Switch::LowerSmallFills);
+    options.config.opts.const_slots = switches.on(Switch::LowerConstSlots);
+    options.config.opts.splat_fills = switches.on(Switch::LowerSplatFills);
+    options.config.opts.short_copies = switches.on(Switch::LowerShortCopies);
+    options.config.opts.short_copies_helper = switches.on(Switch::LowerShortCopiesHelper);
+    options.config.opts.short_fills = switches.on(Switch::LowerShortFills);
+    options.config.opts.const_loads = switches.on(Switch::LowerConstLoads);
+    options.config.opts.unreachable_edges = switches.on(Switch::LowerUnreachableEdges);
+    options.config.opts.unreachable_chains = switches.on(Switch::LowerUnreachableChains);
+    options.config.opts.merge_jumps = switches.on(Switch::LowerMergeJumps);
+    options.config.opts.loads_pass_loads = switches.on(Switch::LowerLoadsPassLoads);
+    // Each of these three is off unless a unit names it on: it costs the machine's instructions for size or fuel
+    // alone.
+    options.config.opts.branch_if = switches.on(Switch::LowerBranchIf);
+    options.config.opts.exit_then_arm = switches.on(Switch::LowerExitThenArm);
+    options.config.opts.remat_symbols = switches.on(Switch::LowerRematSymbols);
     options.features = DECLARED_FEATURES.iter().map(|&feature| feature.to_owned()).collect();
     options.stub_unsupported = false;
     options

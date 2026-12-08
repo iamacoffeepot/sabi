@@ -9,7 +9,8 @@
 //! The linking itself is the pinned Wild linker, called as a library. What this crate adds is the
 //! part of rustc that decides *what to ask the linker for* (the `rp-link-arguments` crate), and the adapter that
 //! lets the linker read artifacts instead of files (`files`, `archive`). The module the linker writes then has its
-//! identical functions folded and its numbers written at their shortest (`rp-link-fold`).
+//! identical functions folded and its numbers written at their shortest (`rp-link-fold`), as the link's own settings
+//! among the crate's options say (`settings`).
 
 mod archive;
 mod diagnostics;
@@ -18,6 +19,7 @@ mod files;
 mod link;
 mod lint;
 mod run;
+mod settings;
 
 use std::process::ExitCode;
 

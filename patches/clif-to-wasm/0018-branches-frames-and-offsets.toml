@@ -1,0 +1,13 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:121-145"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:547-591",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:166-283",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:562-585",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:786-856",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/emit.rs:1082-1207",
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+]
+hole = "A logic patch (CHARTER decisions, 'Local patches close gaps'), not a hole; output size and fuel only (round cg, seat lowering). Six parts, each a field of `Optimizations`, all on by default. `fall_through`: a `br` to a merge block that the code reaches by running on (every task before the block's tree only closes labels; a then-arm runs on past its else-arm) is not written; upstream wrote one at the end of nearly every arm. `skip_empty_else`: the `else` of an `if` is written only when its arm writes something. `trailing_return`: a `return` that is the body's last instruction, and the `unreachable` after it, are not written; the function's `end` returns the same values. `fold_offsets`: a load or store whose address is `iadd x, K` (a constant `K`, either order, of the address type, folded into the access's expression tree) writes `x` and puts `K` in the memarg, and a slot address under the add folds into the frame pointer and the slot's offset; the memarg's add does not wrap where CLIF's does, so the two differ only when `x + K` passes the top of the address space, where the folded access traps and CLIF's would reach the lowest bytes of memory, an address a Rust program reaches only by wrapping pointer arithmetic across address 0. `frame_by_reference`: only slots a live `stack_addr` names are laid out, and a function whose slots are all unnamed gets no frame. `leaf_frames`: a function with a frame and no call (a call written as a memory instruction does not count; a throw does) sets its frame pointer below the stack pointer without moving the stack pointer global, and its returns restore nothing; no other code runs while it does."
+filled_by = "patches/clif-to-wasm/0018-branches-frames-and-offsets.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (each part on and off, and its neighbour that must stay), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

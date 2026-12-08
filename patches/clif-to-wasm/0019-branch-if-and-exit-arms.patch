@@ -1,0 +1,124 @@
+diff --git a/src/config.rs b/src/config.rs
+index f047aa1..cd923f2 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -154,6 +154,11 @@ pub struct Optimizations {
+     /// Keep the frame of a function that calls nothing below the stack
+     /// pointer without moving the stack pointer global.
+     pub leaf_frames: bool,
++    /// Write a two-way branch whose taken edge is only a `br` as `br_if`.
++    pub branch_if: bool,
++    /// Write the else-edge of a two-way branch after the `if`'s `end`, with
++    /// no `else`, when its then-arm ends in a `trap` or a `return`.
++    pub exit_then_arm: bool,
+ }
+ 
+ impl Optimizations {
+@@ -169,6 +174,8 @@ impl Optimizations {
+             trailing_return: false,
+             frame_by_reference: false,
+             leaf_frames: false,
++            branch_if: false,
++            exit_then_arm: false,
+         }
+     }
+ }
+@@ -185,6 +192,8 @@ impl Default for Optimizations {
+             trailing_return: true,
+             frame_by_reference: true,
+             leaf_frames: true,
++            branch_if: true,
++            exit_then_arm: true,
+         }
+     }
+ }
+diff --git a/src/structure.rs b/src/structure.rs
+index cdb3cc3..6d7f62f 100644
+--- a/src/structure.rs
++++ b/src/structure.rs
+@@ -25,7 +25,7 @@ use core::cmp::Reverse;
+ use cranelift_codegen::entity::SecondaryMap;
+ use cranelift_codegen::ir::{
+     ArgumentPurpose, Block, BlockArg, BlockCall, ExceptionTable, ExceptionTableItem, ExceptionTag,
+-    FuncRef, Function, Inst, InstructionData, JumpTable, Value, types,
++    FuncRef, Function, Inst, InstructionData, JumpTable, Opcode, Value, types,
+ };
+ use wasm_encoder::{BlockType, Catch, Instruction as I, ValType};
+ 
+@@ -256,8 +256,25 @@ impl Structurer<'_> {
+                     self.e.ins(I::I64Eqz);
+                     core::mem::swap(&mut then, &mut els);
+                 }
++                let opts = self.e.config.opts;
++                if opts.branch_if && self.is_lone_branch(b, then) {
++                    let t = then.block(&func.dfg.value_lists);
++                    let label = match info.is_backward(b, t) {
++                        true => Label::Loop(t),
++                        false => Label::BlockFollowedBy(t),
++                    };
++                    self.e.ins(I::BrIf(self.br_depth(label)));
++                    self.tasks.push(Task::Branch { src: b, call: els });
++                    return Ok(());
++                }
+                 self.e.ins(I::If(BlockType::Empty));
+                 self.labels.push(Label::If);
++                if opts.exit_then_arm && self.never_runs_on(b, then) {
++                    self.tasks.push(Task::Branch { src: b, call: els });
++                    self.tasks.push(Task::End);
++                    self.tasks.push(Task::Branch { src: b, call: then });
++                    return Ok(());
++                }
+                 self.tasks.push(Task::End);
+                 self.tasks.push(Task::Branch { src: b, call: els });
+                 self.tasks.push(Task::Else);
+@@ -583,6 +600,50 @@ impl Structurer<'_> {
+         false
+     }
+ 
++    /// Whether the edge from `src` along `call` is written as a `br` alone: it
++    /// goes back to a loop header or forward to a merge block, and no block
++    /// argument needs a move. Never in the dispatch loop.
++    fn is_lone_branch(&self, src: Block, call: BlockCall) -> bool {
++        if self.dispatch_label.is_some() {
++            return false;
++        }
++        let func = self.e.func;
++        let info = self.e.info;
++        let pool = &func.dfg.value_lists;
++        let t = call.block(pool);
++        let branches = info.is_backward(src, t) || info.is_merge(t);
++        if !branches {
++            return false;
++        }
++        let params = func.dfg.block_params(t);
++        call.args(pool).zip(params).all(|(a, &p)| match a {
++            _ if !info.is_live(p) => true,
++            BlockArg::Value(a) => !self.e.locals.move_needed(a, p),
++            BlockArg::TryCallRet(_) | BlockArg::TryCallExn(_) => false,
++        })
++    }
++
++    /// Whether the code for the edge from `src` along `call` never reaches
++    /// its end: the target is emitted in place (one forward predecessor) and
++    /// ends in a `trap` or a `return`.
++    fn never_runs_on(&self, src: Block, call: BlockCall) -> bool {
++        if self.dispatch_label.is_some() {
++            return false;
++        }
++        let func = self.e.func;
++        let info = self.e.info;
++        let t = call.block(&func.dfg.value_lists);
++        let in_place = !info.is_backward(src, t) && !info.is_merge(t);
++        if !in_place {
++            return false;
++        }
++        let term = func.layout.last_inst(t).expect("block has a terminator");
++        matches!(
++            func.dfg.insts[term].opcode(),
++            Opcode::Trap | Opcode::Return | Opcode::ReturnCall | Opcode::ReturnCallIndirect
++        )
++    }
++
+     /// Move the block arguments into the target's parameters and transfer
+     /// control.
+     fn branch(&mut self, src: Block, call: BlockCall) -> Result<()> {

@@ -9,20 +9,25 @@ use std::collections::HashMap;
 pub struct Candidate<'a> {
     pub type_index: u32,
     pub template: &'a Template,
-    /// Its address is taken, it is exported or it is the start function: it stays in a class of its own.
-    pub pinned: bool,
+    /// Its identity can be seen besides through a table slot (exported, the start function, `ref.func`): it is kept
+    /// as itself, and only functions that are not kept as themselves fold into it.
+    pub kept_as_itself: bool,
 }
 
 /// The partition found.
 pub struct Partition {
-    /// For each defined function, the defined function it folds into: the lowest-indexed member of its class, which
-    /// is itself when it is kept.
+    /// For each defined function, the defined function it folds into, which is itself when it is kept. A function
+    /// kept as itself is always kept. Any other folds into the lowest-indexed member of its class kept as itself,
+    /// or into the lowest-indexed member when no member is.
     pub survivors: Vec<usize>,
     /// How many times the partition was refined before it stopped changing.
     pub rounds: usize,
 }
 
 /// Partitions the defined functions. `imported` functions come first in the index space; each is its own class.
+///
+/// Functions kept as themselves take part in the classes like any other: two of them in one class have the same
+/// code, so a call to either does the same. Only the choice of survivors keeps them apart.
 pub fn partition(imported: usize, functions: &[Candidate<'_>]) -> Partition {
     let (mut classes, mut count) = first_classes(imported, functions);
     let mut rounds = 0;
@@ -37,16 +42,30 @@ pub fn partition(imported: usize, functions: &[Candidate<'_>]) -> Partition {
         }
     }
 
+    let class_of = |index: usize| classes[imported + index];
+    let mut first_kept = HashMap::new();
+    let kept = functions.iter().enumerate().filter(|(_, function)| function.kept_as_itself);
+    for (index, _) in kept {
+        first_kept.entry(class_of(index)).or_insert(index);
+    }
     let mut first_member = HashMap::new();
-    let survivors = (0..functions.len()).map(|index| *first_member.entry(classes[imported + index]).or_insert(index));
+    let survivors = functions.iter().enumerate().map(|(index, function)| {
+        let class = class_of(index);
+        match (function.kept_as_itself, first_kept.get(&class)) {
+            (true, _) => index,
+            (false, Some(kept)) => *kept,
+            (false, None) => *first_member.entry(class).or_insert(index),
+        }
+    });
     Partition { survivors: survivors.collect(), rounds }
 }
 
 /// What a body looks like with its callees cut out.
 #[derive(PartialEq, Eq, Hash)]
-enum Shape<'a> {
-    Pinned(usize),
-    Body { type_index: u32, bytes: &'a [u8], cuts: Vec<usize> },
+struct Shape<'a> {
+    type_index: u32,
+    bytes: &'a [u8],
+    cuts: Vec<usize>,
 }
 
 /// Class numbers for every function: imports keep their index, defined functions are numbered by shape in index
@@ -54,14 +73,11 @@ enum Shape<'a> {
 fn first_classes(imported: usize, functions: &[Candidate<'_>]) -> (Vec<u32>, usize) {
     let mut numbers = HashMap::new();
     let mut classes: Vec<u32> = (0..imported as u32).collect();
-    for (index, function) in functions.iter().enumerate() {
-        let shape = match function.pinned {
-            true => Shape::Pinned(index),
-            false => Shape::Body {
-                type_index: function.type_index,
-                bytes: &function.template.bytes,
-                cuts: function.template.cut_positions(),
-            },
+    for function in functions {
+        let shape = Shape {
+            type_index: function.type_index,
+            bytes: &function.template.bytes,
+            cuts: function.template.cut_positions(),
         };
         let next = (imported + numbers.len()) as u32;
         classes.push(*numbers.entry(shape).or_insert(next));
@@ -90,11 +106,11 @@ mod tests {
     fn calling(bytes: &[u8], callees: &[u32]) -> Template {
         // Every cut sits at the end of the bytes given: the shape is the same whatever the callees.
         let cuts = callees.iter().map(|&function| Cut { at: bytes.len(), function, reference: Reference::Call });
-        Template { bytes: bytes.to_vec(), cuts: cuts.collect() }
+        Template { bytes: bytes.to_vec(), cuts: cuts.collect(), indirect: Vec::new(), writes_table: false, control: Vec::new() }
     }
 
     fn candidates(templates: &[Template]) -> Vec<Candidate<'_>> {
-        templates.iter().map(|template| Candidate { type_index: 0, template, pinned: false }).collect()
+        templates.iter().map(|template| Candidate { type_index: 0, template, kept_as_itself: false }).collect()
     }
 
     // Two pairs of functions that call each other are one class only if the congruence is taken from the top (all

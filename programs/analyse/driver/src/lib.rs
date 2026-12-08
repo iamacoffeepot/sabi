@@ -37,6 +37,7 @@ extern crate rustc_driver;
 
 pub mod backend;
 mod checked;
+mod copies;
 mod handed;
 pub mod compile;
 pub mod diagnostics;

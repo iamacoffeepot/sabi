@@ -6,9 +6,13 @@
 //! bodies of the same type, once each direct callee is compared by its class in turn: a fixed-point congruence, as
 //! lld's `--icf`), sends their callers to one copy, and writes every body again with its numbers at their shortest.
 //!
-//! - **No function pointer changes.** A function whose address is taken (in an element segment, by `ref.func`), an
-//!   exported function and the start function are never folded and never folded into. Two functions with equal code
-//!   may compare unequal as pointers, as they did before.
+//! - **No function pointer changes.** A function pointer is a slot of the table, not a function: the element
+//!   segments fill the slots and code names a slot by its number. Folding keeps every slot where it was and only
+//!   writes the survivor into the slots of the functions folded into it, so two pointers compare as they did before,
+//!   and a call through either runs the same code. A function whose identity can be seen another way is kept as
+//!   itself: an exported function, the start function, a function named by `ref.func`, and every function of an
+//!   element segment that is not active or of a table the module imports or exports. Such a function takes the
+//!   copies of its class that are not kept as themselves.
 //! - **No pass over debug information.** Folding and shorter numbers move code, and DWARF records code offsets, so a
 //!   module with any `.debug_*` section is handed on as it came.
 //! - **The `name` section stays consistent.** Callers of a folded function now call the one kept, the kept function
@@ -18,16 +22,34 @@
 //!
 //! Anything the pass does not know how to read (an opcode, a custom section, an element segment of expressions) makes
 //! it hand the module on as it came.
+//!
+//! Before the first fold, a call through a table slot that is a constant is made direct (`direct.rs`). Last, blocks
+//! nothing branches to are unwrapped (`blocks.rs`).
+//!
+//! Between the fold and step 11's rounds the module is carried as its read templates (`module.rs`): its bodies are
+//! read once and it is written once, with the bytes it had when each pass wrote it and the next read it again.
+//!
+//! Each pass here, and each separable part of one, has a switch a link can turn off alone (`switches.rs`).
 
+mod blocks;
 mod body;
 mod classes;
+mod direct;
 mod inline;
 mod leb;
+mod module;
 mod sections;
+mod switches;
+
+pub use switches::Limit;
+pub use switches::Switch;
+pub use switches::Switches;
 
 use body::Reference;
 use body::Template;
 use classes::Candidate;
+use inline::Validation;
+use module::Module;
 use sections::Section;
 use std::fmt;
 use wasmparser::BinaryReader;
@@ -35,6 +57,8 @@ use wasmparser::GlobalSectionReader;
 use wasmparser::ImportSectionReader;
 use wasmparser::Operator;
 use wasmparser::TypeRef;
+use wasmparser::Validator;
+use wasmparser::WasmFeatures;
 
 /// What the pass did with one module.
 pub enum Folded {
@@ -93,26 +117,94 @@ pub struct Report {
 }
 
 /// The module with its identical functions folded and its numbers at their shortest, or the module as it came when
-/// the pass does not apply.
+/// the pass does not apply. `switches` are the link's: a pass or a part it turned off does not run.
 #[must_use]
-pub fn folded(module: Vec<u8>) -> Vec<u8> {
-    let mut current = match fold(&module) {
-        Folded::Rewritten { module, .. } => module,
-        Folded::Kept(_) => return module,
+pub fn folded(module: Vec<u8>, switches: Switches) -> Vec<u8> {
+    let Ok(passed) = fold_and_inline(&module, switches, Validation::Rewritten) else {
+        return module;
     };
-    if let Ok(Some(inlined)) = inline::optimize(&current) {
-        current = match fold(&inlined) {
-            Folded::Rewritten { module, .. } => module,
-            Folded::Kept(_) => inlined,
-        };
+    let unwrap = switches.on(Switch::UnwrapBlocks);
+
+    // Written once with its blocks unwrapped as each body is written, and checked once: the bytes the steps below
+    // give whenever the module written without unwrapping is valid, for one write and one check fewer.
+    if unwrap {
+        if let Ok(written) = passed.carried.emitted_through(Through::Unwrapped) {
+            let unchecked = !passed.inlined && written.removed_blocks == 0;
+            if unchecked || valid(&written.module) {
+                return written.module;
+            }
+        }
+    }
+
+    let Ok(written) = passed.carried.emitted_through(Through::Module) else {
+        return module;
+    };
+    let checked = !passed.inlined || valid(&written.module);
+    let mut current = match checked {
+        true => written.module,
+        // The rounds checked each body they rewrote and left the module invalid all the same: run them again, each
+        // checking its whole module as written, as they did before the module was carried between them.
+        false => match fold_and_inline(&module, switches, Validation::Every) {
+            Ok(passed) => match passed.carried.emitted_through(Through::Module) {
+                Ok(written) => written.module,
+                Err(_) => return module,
+            },
+            Err(_) => return module,
+        },
+    };
+    if unwrap {
+        current = blocks::unwrapped(&current).ok().flatten().unwrap_or(current);
     }
     current
 }
 
-/// Runs the pass on one module.
+/// The module after the fold and step 11's rounds, carried and not yet written, and whether a round took anything.
+struct Passed<'a> {
+    carried: Module<'a>,
+    inlined: bool,
+}
+
+/// The module read once, folded, then with small callees taken into their callers and folded again, round after
+/// round until a round takes nothing or the rounds (`inline_rounds`) are spent.
+fn fold_and_inline(module: &[u8], switches: Switches, validation: Validation) -> Result<Passed<'_>, Refusal> {
+    let mut carried = Module::read(module)?;
+    if switches.on(Switch::DirectCalls) {
+        carried.direct_calls()?;
+    }
+    carried.fold(switches);
+
+    let rounds = match switches.on(Switch::Inline) {
+        true => switches.limit(Limit::InlineRounds),
+        false => 0,
+    };
+    let mut inlined = false;
+    for round in 0..rounds {
+        let limits = inline::Limits::of_round(switches, round);
+        let Ok(Some(taken)) = inline::optimize(&carried, limits, validation) else {
+            break;
+        };
+        carried.take(taken);
+        carried.fold(switches);
+        inlined = true;
+    }
+    Ok(Passed { carried, inlined })
+}
+
+/// Whether the module is valid WASM.
+fn valid(module: &[u8]) -> bool {
+    Validator::new_with_features(WasmFeatures::default()).validate_all(module).is_ok()
+}
+
+/// Runs the pass on one module, with every switch on.
 #[must_use]
 pub fn fold(module: &[u8]) -> Folded {
-    match rewrite(module) {
+    fold_with(module, Switches::default())
+}
+
+/// Runs the pass on one module as the link's switches say.
+#[must_use]
+pub fn fold_with(module: &[u8], switches: Switches) -> Folded {
+    match rewrite(module, switches) {
         Ok((module, report)) => Folded::Rewritten { module, report },
         Err(refusal) => Folded::Kept(refusal),
     }
@@ -126,23 +218,70 @@ pub(crate) struct Read<'a> {
     pub(crate) types: Vec<u32>,
     /// Each defined function's body, written again.
     pub(crate) templates: Vec<Template>,
-    /// Each defined function's body with its size prefix, in bytes, as the linker wrote it.
-    pub(crate) written_bytes: Vec<usize>,
-    /// For every function, imports first: whether it may never be folded or folded into.
+    /// For every function, imports first: whether something besides a direct call reaches it (an export, the start
+    /// function, an element segment, `ref.func`), so it is not removed when no call is left.
     pub(crate) pinned: Vec<bool>,
+    /// For every function, imports first: whether its identity can be seen besides through a table slot, so it is
+    /// kept as itself and never folded into another.
+    pub(crate) kept_as_itself: Vec<bool>,
 }
 
-fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
-    let read = read(module)?;
+/// What names a function outside the code: in the numbering of the module the sections were read from.
+pub(crate) struct Roots {
+    /// Exports, the start function, the functions of segments that are not active, and every segment's when a table
+    /// is imported or exported: each is kept as itself.
+    identities: Vec<u32>,
+    /// The functions of the other segments: a table slot is all that names them.
+    slotted: Vec<u32>,
+}
 
+impl Roots {
+    /// The roots with each function at the number `number` gives it.
+    pub(crate) fn renumbered(&self, number: impl Fn(u32) -> u32) -> Roots {
+        Roots {
+            identities: self.identities.iter().map(|function| number(*function)).collect(),
+            slotted: self.slotted.iter().map(|function| number(*function)).collect(),
+        }
+    }
+}
+
+/// For every one of `total` functions: whether something besides a direct call reaches it, and whether its identity
+/// can be seen besides through a table slot (`Read::pinned`, `Read::kept_as_itself`).
+pub(crate) fn pins(total: usize, roots: &Roots, templates: &[Template]) -> (Vec<bool>, Vec<bool>) {
+    let cuts = templates.iter().flat_map(|template| &template.cuts);
+    let addresses = cuts.filter(|cut| cut.reference == Reference::Address).map(|cut| cut.function);
+    let mut pinned = vec![false; total];
+    let mut kept_as_itself = vec![false; total];
+    for function in roots.identities.iter().copied().chain(addresses) {
+        pinned[function as usize] = true;
+        kept_as_itself[function as usize] = true;
+    }
+    for function in &roots.slotted {
+        pinned[*function as usize] = true;
+    }
+    (pinned, kept_as_itself)
+}
+
+/// The fold's numbering of a module (each function folded into another takes its survivor's number), and the
+/// partition it came from.
+pub(crate) fn folding(read: &Read<'_>, switches: Switches) -> (Numbering, classes::Partition) {
+    // With slots not folding, every function something other than a call reaches is kept as itself.
+    let kept_as_itself = match switches.on(Switch::FoldSlots) {
+        true => &read.kept_as_itself,
+        false => &read.pinned,
+    };
     let candidates: Vec<Candidate<'_>> = (0..read.types.len())
         .map(|index| Candidate {
             type_index: read.types[index],
             template: &read.templates[index],
-            pinned: read.pinned[read.imported + index],
+            kept_as_itself: kept_as_itself[read.imported + index],
         })
         .collect();
-    let partition = classes::partition(read.imported, &candidates);
+    // With the fold off every function is a class of its own: all are kept, and the bodies are still written again.
+    let partition = match switches.on(Switch::Fold) {
+        true => classes::partition(read.imported, &candidates),
+        false => classes::Partition { survivors: (0..candidates.len()).collect(), rounds: 0 },
+    };
     let survivors = &partition.survivors;
 
     // Imports keep their numbers; kept functions are numbered in their old order; a folded one takes its survivor's.
@@ -160,11 +299,20 @@ fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
     for (index, survivor) in survivors.iter().enumerate() {
         renumbered[read.imported + index] = renumbered[read.imported + survivor];
     }
+    (Numbering { kept, renumbered }, partition)
+}
 
-    let (rewritten, code_bytes_before, code_bytes_after) = emit_sections_measured(&read, &kept, &renumbered)?;
+fn rewrite(module: &[u8], switches: Switches) -> Result<(Vec<u8>, Report), Refusal> {
+    let (read, _, written_bytes) = read_measured(module)?;
+    let (numbering, partition) = folding(&read, switches);
+    let survivors = &partition.survivors;
+    let kept = &numbering.kept;
+
+    let Written { module: rewritten, code_bytes_before, code_bytes_after, .. } =
+        emit(&read.parts(), &numbering, &numbering, Through::Module)?;
 
     let removed: Vec<usize> = (0..survivors.len()).filter(|index| !kept[read.imported + index]).collect();
-    let removed_code_bytes: usize = removed.iter().map(|index| read.written_bytes[*index]).sum();
+    let removed_code_bytes: usize = removed.iter().map(|index| written_bytes[*index]).sum();
     let mut members = vec![0usize; survivors.len()];
     for survivor in survivors {
         members[*survivor] += 1;
@@ -180,30 +328,46 @@ fn rewrite(module: &[u8]) -> Result<(Vec<u8>, Report), Refusal> {
     Ok((rewritten, report))
 }
 
+#[cfg(test)]
 pub(crate) fn read(module: &[u8]) -> Result<Read<'_>, Refusal> {
+    read_measured(module).map(|(read, _, _)| read)
+}
+
+/// The module read, what names its functions outside the code, and each body's size with its size prefix as the
+/// linker wrote it.
+pub(crate) fn read_measured(module: &[u8]) -> Result<(Read<'_>, Roots, Vec<usize>), Refusal> {
     let sections = sections::sections(module)?;
     let mut imported = 0;
     let mut types = Vec::new();
     let mut templates = Vec::new();
     let mut written_bytes = Vec::new();
     // Every function index outside a call, and every index the `name` section names, to check against the count.
-    let mut pins = Vec::new();
+    // Those in a table slot are kept apart: they are kept as themselves only when the slot is not all that names them.
+    let mut identities = Vec::new();
+    let mut slotted = Vec::new();
+    let mut unslotted = Vec::new();
+    let mut tables_shared = false;
     let mut named = Vec::new();
     for section in &sections {
         match section.id {
             sections::CUSTOM => named.extend(custom_section_names(section.payload)?),
-            sections::IMPORT => imported = imported_functions(section)?,
+            sections::IMPORT => (imported, tables_shared) = imports(section)?,
             sections::FUNCTION => types = sections::function_types(section.payload)?,
             sections::GLOBAL => no_function_in_globals(section)?,
-            sections::EXPORT => pins.extend(
-                sections::exports(section.payload)?
-                    .iter()
-                    .filter(|export| export.kind == sections::Export::FUNCTION)
-                    .map(|export| export.index),
-            ),
-            sections::START => pins.push(sections::start(section.payload)?),
+            sections::EXPORT => {
+                let exports = sections::exports(section.payload)?;
+                tables_shared |= exports.iter().any(|export| export.kind == sections::Export::TABLE);
+                let functions = exports.iter().filter(|export| export.kind == sections::Export::FUNCTION);
+                identities.extend(functions.map(|export| export.index));
+            }
+            sections::START => identities.push(sections::start(section.payload)?),
             sections::ELEMENT => {
-                pins.extend(sections::elements(section.payload)?.into_iter().flat_map(|segment| segment.functions));
+                for segment in sections::elements(section.payload)? {
+                    match segment.active {
+                        true => slotted.extend(segment.functions),
+                        false => unslotted.extend(segment.functions),
+                    }
+                }
             }
             sections::CODE => (templates, written_bytes) = code(section.payload)?,
             id if sections::COPIED.contains(&id) => {}
@@ -215,20 +379,21 @@ pub(crate) fn read(module: &[u8]) -> Result<Read<'_>, Refusal> {
     if templates.len() != types.len() {
         return Err(Refusal::unsupported("the function and code sections differ in length"));
     }
-    let addresses =
-        templates.iter().flat_map(|template| &template.cuts).filter(|cut| cut.reference == Reference::Address);
-    pins.extend(addresses.map(|cut| cut.function));
+    identities.extend(unslotted);
+    if tables_shared {
+        identities.append(&mut slotted);
+    }
+    // Every index a cut holds, the addresses taken included.
     let callees = templates.iter().flat_map(|template| &template.cuts).map(|cut| cut.function);
-    let every_index_in_range = pins.iter().copied().chain(named).chain(callees).all(|index| (index as usize) < total);
+    let every_index_in_range =
+        identities.iter().chain(&slotted).copied().chain(named).chain(callees).all(|index| (index as usize) < total);
     if !every_index_in_range {
         return Err(Refusal::unsupported("a function index past the last function"));
     }
 
-    let mut pinned = vec![false; total];
-    for function in pins {
-        pinned[function as usize] = true;
-    }
-    Ok(Read { sections, imported, types, templates, written_bytes, pinned })
+    let roots = Roots { identities, slotted };
+    let (pinned, kept_as_itself) = pins(total, &roots, &templates);
+    Ok((Read { sections, imported, types, templates, pinned, kept_as_itself }, roots, written_bytes))
 }
 
 /// Checks a custom section is one the pass may rewrite or copy, and returns the function indices it names.
@@ -252,14 +417,17 @@ fn custom_section_names(payload: &[u8]) -> Result<Vec<u32>, Refusal> {
     Ok(Vec::new())
 }
 
-fn imported_functions(section: &Section<'_>) -> Result<usize, Refusal> {
+/// How many functions the module imports, and whether it imports a table.
+fn imports(section: &Section<'_>) -> Result<(usize, bool), Refusal> {
     let reader = ImportSectionReader::new(BinaryReader::new(section.payload, section.offset as u64))?;
     let mut functions = 0;
+    let mut table = false;
     for import in reader.into_imports() {
-        let is_function = matches!(import?.ty, TypeRef::Func(_) | TypeRef::FuncExact(_));
-        functions += usize::from(is_function);
+        let ty = import?.ty;
+        functions += usize::from(matches!(ty, TypeRef::Func(_) | TypeRef::FuncExact(_)));
+        table |= matches!(ty, TypeRef::Table(_));
     }
-    Ok(functions)
+    Ok((functions, table))
 }
 
 /// A global initialised with `ref.func` takes a function's address where the pass does not rewrite it.
@@ -296,9 +464,36 @@ fn code(payload: &[u8]) -> Result<(Vec<Template>, Vec<usize>), Refusal> {
     Ok((templates, written_bytes))
 }
 
-fn kept_types(read: &Read<'_>, kept: &[bool]) -> Vec<u8> {
-    let types: Vec<u32> =
-        read.types.iter().enumerate().filter(|(index, _)| kept[read.imported + index]).map(|(_, ty)| *ty).collect();
+/// What a module is written from: its sections as read, and the functions it defines with their bodies.
+pub(crate) struct Parts<'p, 'a> {
+    pub(crate) sections: &'p [Section<'a>],
+    pub(crate) imported: usize,
+    /// Each defined function's type index.
+    pub(crate) types: &'p [u32],
+    /// Each defined function's body.
+    pub(crate) templates: Vec<&'p Template>,
+}
+
+/// For every function, imports first: whether it is kept as itself, and the number it is written with (a function
+/// folded into another takes its survivor's).
+pub(crate) struct Numbering {
+    pub(crate) kept: Vec<bool>,
+    pub(crate) renumbered: Vec<u32>,
+}
+
+/// How much of a module is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Through {
+    /// Every section before the code section.
+    Header,
+    Module,
+    /// The whole module, each body with its blocks nothing branches to unwrapped (`blocks.rs`) as it is written.
+    Unwrapped,
+}
+
+fn kept_types(parts: &Parts<'_, '_>, kept: &[bool]) -> Vec<u8> {
+    let types = parts.types.iter().enumerate();
+    let types: Vec<u32> = types.filter(|(index, _)| kept[parts.imported + index]).map(|(_, ty)| *ty).collect();
     let mut out = Vec::new();
     leb::write_unsigned(&mut out, types.len() as u64);
     for type_index in types {
@@ -307,47 +502,70 @@ fn kept_types(read: &Read<'_>, kept: &[bool]) -> Vec<u8> {
     out
 }
 
-fn kept_code(read: &Read<'_>, kept: &[bool], renumbered: &[u32]) -> Vec<u8> {
+/// The code section of the kept bodies, and how many blocks went: with `through` at [`Through::Unwrapped`] each body
+/// with a block nothing branches to is unwrapped as `blocks.rs` would unwrap the written module.
+fn kept_code(parts: &Parts<'_, '_>, bodies: &Numbering, through: Through) -> (Vec<u8>, usize) {
+    let templates = parts.templates.iter().enumerate();
     let templates: Vec<&Template> =
-        read.templates.iter().enumerate().filter(|(index, _)| kept[read.imported + index]).map(|(_, t)| t).collect();
+        templates.filter(|(index, _)| bodies.kept[parts.imported + index]).map(|(_, template)| *template).collect();
     let mut out = Vec::new();
     leb::write_unsigned(&mut out, templates.len() as u64);
     let mut body = Vec::new();
+    let mut removed_blocks = 0;
     for template in templates {
         body.clear();
-        template.write(renumbered, &mut body);
+        let unwraps = through == Through::Unwrapped && !template.control.is_empty();
+        match unwraps {
+            true => removed_blocks += blocks::write_unwrapped(template, &bodies.renumbered, &mut body),
+            false => template.write(&bodies.renumbered, &mut body),
+        }
         leb::write_sized(&mut out, &body);
     }
-    out
+    (out, removed_blocks)
 }
 
-fn written_custom(payload: &[u8], kept: &[bool], renumbered: &[u32]) -> Result<Vec<u8>, Refusal> {
+fn written_custom(payload: &[u8], references: &Numbering) -> Result<Vec<u8>, Refusal> {
     let (name, contents) = sections::custom(payload)?;
     if name != b"name" {
         return Ok(payload.to_vec());
     }
     let mut out = Vec::new();
     leb::write_sized(&mut out, name);
-    out.extend(sections::write_names(&sections::names(contents)?, kept, renumbered));
+    out.extend(sections::write_names(&sections::names(contents)?, &references.kept, &references.renumbered));
     Ok(out)
 }
 
-pub(crate) fn emit_sections(read: &Read<'_>, kept: &[bool], renumbered: &[u32]) -> Result<Vec<u8>, Refusal> {
-    let (module, _, _) = emit_sections_measured(read, kept, renumbered)?;
-    Ok(module)
+/// A module written, with what the code section's writing measured.
+pub(crate) struct Written {
+    pub(crate) module: Vec<u8>,
+    /// The code section's payload as read, and as written.
+    code_bytes_before: usize,
+    code_bytes_after: usize,
+    /// How many blocks nothing branches to went ([`Through::Unwrapped`]).
+    pub(crate) removed_blocks: usize,
 }
 
-fn emit_sections_measured(
-    read: &Read<'_>,
-    kept: &[bool],
-    renumbered: &[u32],
-) -> Result<(Vec<u8>, usize, usize), Refusal> {
+/// The module written from `parts`: the function and code sections through `bodies`, a numbering of the functions
+/// the parts define, and the sections that name functions (exports, start, elements, `name`) through `references`,
+/// a numbering of the functions the sections were read with.
+pub(crate) fn emit(
+    parts: &Parts<'_, '_>,
+    bodies: &Numbering,
+    references: &Numbering,
+    through: Through,
+) -> Result<Written, Refusal> {
     let mut written = Vec::new();
     let mut code_bytes_before = 0;
     let mut code_bytes_after = 0;
-    for section in &read.sections {
+    let mut removed_blocks = 0;
+    for section in parts.sections {
+        let header_ends = through == Through::Header && section.id == sections::CODE;
+        if header_ends {
+            break;
+        }
+        let renumbered = &references.renumbered;
         let payload = match section.id {
-            sections::FUNCTION => kept_types(read, kept),
+            sections::FUNCTION => kept_types(parts, &bodies.kept),
             sections::EXPORT => sections::write_exports(&sections::exports(section.payload)?, renumbered),
             sections::START => {
                 let mut out = Vec::new();
@@ -356,17 +574,24 @@ fn emit_sections_measured(
             }
             sections::ELEMENT => sections::write_elements(&sections::elements(section.payload)?, renumbered),
             sections::CODE => {
-                let code = kept_code(read, kept, renumbered);
+                let code;
+                (code, removed_blocks) = kept_code(parts, bodies, through);
                 code_bytes_before = section.payload.len();
                 code_bytes_after = code.len();
                 code
             }
-            sections::CUSTOM => written_custom(section.payload, kept, renumbered)?,
+            sections::CUSTOM => {
+                if through == Through::Unwrapped {
+                    blocks::no_label_names(section.payload)?;
+                }
+                written_custom(section.payload, references)?
+            }
             _ => section.payload.to_vec(),
         };
         written.push((section.id, payload));
     }
-    Ok((sections::write_module(&written), code_bytes_before, code_bytes_after))
+    let module = sections::write_module(&written);
+    Ok(Written { module, code_bytes_before, code_bytes_after, removed_blocks })
 }
 
 #[cfg(test)]

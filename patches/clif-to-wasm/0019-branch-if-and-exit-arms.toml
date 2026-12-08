@@ -1,0 +1,9 @@
+upstream = "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:121-145"
+also = [
+    "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/structure.rs:547-591",
+        "clif-to-wasm@e836802a7363a2d3b75cffd954527267eda8389b:src/config.rs:131-163",
+]
+hole = "A logic patch, not a hole; output size and fuel only (round cg, seat lowering). Two parts, fields of `Optimizations`, on by default. `branch_if`: a two-way branch whose then-edge is only a `br` (back to a loop header or forward to a merge block, no block argument to move) is written `br_if` and the else-edge follows in place, instead of `if; br; else; ...; end`. `exit_then_arm`: when the then-edge goes to a block emitted in place that ends in `trap` or `return`, the else-edge is written after the `if`'s `end` with no `else`."
+filled_by = "patches/clif-to-wasm/0019-branch-if-and-exit-arms.patch"
+guarded_by = "programs/emit/emit/tests/lowering.rs (each part on and off, and its neighbour that must stay), every corpus case and the 17-crate tree (verify corpus, verify tree), and verify ui run-pass"
+upstream_candidate = true

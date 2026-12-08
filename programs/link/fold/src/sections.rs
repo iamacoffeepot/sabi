@@ -93,6 +93,7 @@ pub struct Export<'a> {
 
 impl Export<'_> {
     pub const FUNCTION: u8 = 0;
+    pub const TABLE: u8 = 1;
 }
 
 /// The export section.
@@ -142,6 +143,8 @@ pub fn start(payload: &[u8]) -> Result<u32, Refusal> {
 /// shortest length) and the functions.
 pub struct Segment {
     pub head: Vec<u8>,
+    /// Active: placed in a table at a fixed slot when the module starts (flags 0 and 2).
+    pub active: bool,
     pub functions: Vec<u32>,
 }
 
@@ -183,7 +186,7 @@ pub fn elements(payload: &[u8]) -> Result<Vec<Segment>, Refusal> {
         }
         let listed = count(payload, &mut at)?;
         let functions = (0..listed).map(|_| leb::read_index(payload, &mut at)).collect::<Result<Vec<_>, _>>()?;
-        segments.push(Segment { head, functions });
+        segments.push(Segment { head, active, functions });
     }
     finished(payload, at, "element")?;
     Ok(segments)

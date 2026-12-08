@@ -5,6 +5,7 @@ use wasm_rustc_link_arguments::OUTPUT_NAME;
 use crate::files::ArtifactFiles;
 use std::sync::Arc;
 use std::sync::Mutex;
+use wasm_rustc_link_fold::Switches;
 
 /// What the linker said besides its output.
 pub struct Linked {
@@ -18,8 +19,9 @@ pub struct Refused {
     pub warnings: Vec<String>,
 }
 
-/// Links with the arguments given, which follow the linker's name and flavour.
-pub fn link(files: &ArtifactFiles, arguments: &[String]) -> Result<Linked, Refused> {
+/// Links with the arguments given, which follow the linker's name and flavour. `switches` are the link's own: the
+/// passes over the linked module that it left on.
+pub fn link(files: &ArtifactFiles, arguments: &[String], switches: Switches) -> Result<Linked, Refused> {
     // Wild falls back to running on the calling thread when it is told there are none to start.
     let command: Vec<&str> = LINKER_WORDS.into_iter().chain(arguments.iter().map(String::as_str)).collect();
 
@@ -33,7 +35,7 @@ pub fn link(files: &ArtifactFiles, arguments: &[String]) -> Result<Linked, Refus
     let mut outputs = files.take_finished_outputs();
     match (outputs.pop(), outputs.is_empty()) {
         // What the linker wrote, with identical functions folded and its numbers at their shortest.
-        (Some(module), true) => Ok(Linked { module: wasm_rustc_link_fold::folded(module), warnings }),
+        (Some(module), true) => Ok(Linked { module: wasm_rustc_link_fold::folded(module, switches), warnings }),
         _ => Err(Refused { message: format!("the linker did not write exactly one `{OUTPUT_NAME}`"), warnings }),
     }
 }

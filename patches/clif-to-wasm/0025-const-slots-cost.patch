@@ -1,0 +1,73 @@
+diff --git a/src/const_slots.rs b/src/const_slots.rs
+index 4b29bf8..0f0eef2 100644
+--- a/src/const_slots.rs
++++ b/src/const_slots.rs
+@@ -10,7 +10,7 @@
+ //! data symbol's address at the same offset, and the copies are dead.
+ 
+ use alloc::borrow::Cow;
+-use alloc::collections::BTreeMap;
++use alloc::collections::{BTreeMap, BTreeSet};
+ use alloc::vec;
+ use alloc::vec::Vec;
+ 
+@@ -42,15 +42,25 @@ struct Source {
+ /// and only loads read, read from the data instead. Borrowed when no slot
+ /// qualifies.
+ pub(crate) fn rewrite<'a>(func: Cow<'a, Function>, env: &mut dyn Env) -> Result<Cow<'a, Function>> {
+-    let users = users(&func);
++    if func.sized_stack_slots.is_empty() {
++        return Ok(func);
++    }
+     let mut slots: BTreeMap<StackSlot, Uses> = BTreeMap::new();
++    let mut filled: BTreeSet<StackSlot> = BTreeSet::new();
+     for block in func.layout.blocks() {
+         for inst in func.layout.block_insts(block) {
+-            if let D::StackAddr { stack_slot, .. } = func.dfg.insts[inst] {
+-                slots.entry(stack_slot).or_default().addresses.push(inst);
++            match func.dfg.insts[inst] {
++                D::StackAddr { stack_slot, .. } => slots.entry(stack_slot).or_default().addresses.push(inst),
++                D::Call { .. } => filled.extend(filled_slot(&func, inst)),
++                _ => {}
+             }
+         }
+     }
++    slots.retain(|slot, _| filled.contains(slot));
++    if slots.is_empty() {
++        return Ok(func);
++    }
++    let users = users(&func);
+     let mut sources: Vec<(StackSlot, Source)> = Vec::new();
+     for (&slot, uses) in &mut slots {
+         if let Some(source) = only_read(&func, env, &users, slot, uses)? {
+@@ -79,6 +89,30 @@ pub(crate) fn rewrite<'a>(func: Cow<'a, Function>, env: &mut dyn Env) -> Result<
+     Ok(func)
+ }
+ 
++/// The slot `call` may fill whole from a symbol, judged by its operands
++/// alone: three of them, the first a `stack_addr` of the slot at offset 0, the
++/// second a symbol's address, the third the slot's size. What is called, and
++/// whether the symbol is read-only, [`copy_source`] asks the environment for
++/// the slots that pass this.
++fn filled_slot(func: &Function, call: Inst) -> Option<StackSlot> {
++    let args = func.dfg.inst_args(call);
++    let [destination, source, length] = args else {
++        return None;
++    };
++    let ValueDef::Result(address, 0) = func.dfg.value_def(func.dfg.resolve_aliases(*destination)) else {
++        return None;
++    };
++    let D::StackAddr { stack_slot, offset, .. } = func.dfg.insts[address] else {
++        return None;
++    };
++    let size = i64::from(func.sized_stack_slots[stack_slot].size);
++    let at_start = i64::from(offset) == 0;
++    let whole = constant(func, *length) == Some(size);
++    let from_symbol = symbol_of(func, *source).is_some();
++    let fills = at_start && whole && from_symbol;
++    fills.then_some(stack_slot)
++}
++
+ /// Every instruction that uses each value, block arguments included.
+ fn users(func: &Function) -> BTreeMap<Value, Vec<Inst>> {
+     let mut users: BTreeMap<Value, Vec<Inst>> = BTreeMap::new();

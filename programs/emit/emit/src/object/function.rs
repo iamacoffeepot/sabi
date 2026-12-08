@@ -1,19 +1,18 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
-use super::bounds_fold;
-use super::inline::Inlinable;
-use super::loop_idiom;
-use super::promote;
+use super::inline;
+use super::pipeline::{self, Body, Unit};
+use super::switches::Switch;
 use super::symbols::{Declared, Symbols};
 use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
 use clif_to_wasm::object_module::WasmObjectModule;
 use cranelift_codegen::Context;
-use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{self, ExternalName, LibCall, Type, UserExternalName, UserFuncName};
+use cranelift_codegen::cursor::{Cursor, FuncCursor};
+use cranelift_codegen::ir::{self, ExternalName, InstBuilder, UserExternalName, UserFuncName};
 use cranelift_module::{FuncId, Module};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The namespaces `cranelift_module` gives a function body's names: functions in 0, data objects in 1.
 const FUNCTION_NAMESPACE: u32 = 0;
@@ -64,73 +63,96 @@ pub(super) fn prepare(unit: &UnitIr, symbols: &Symbols<'_>, function: &Function)
 }
 
 /// Whether the unit's functions are rewritten before the lowering.
-pub(super) enum Optimisation {
-    /// The unit is compiled without optimisation: every body is compiled as read.
+pub(super) enum Optimisation<'a> {
+    /// The unit is compiled without optimisation: every body is lowered as read.
     Off,
-    /// The unit is optimised: each body takes in its small callees (`inline.rs`), promotes confined frame slots
-    /// (`promote.rs`), runs Cranelift's mid-end, then recognises loop idioms (`loop_idiom.rs`).
-    On { inlinable: Inlinable, pointer_type: Type, memset_id: Option<FuncId> },
+    /// The unit is optimised: each body goes through the steps of `pipeline.rs` that the unit left on. Boxed
+    /// because the unit's settings make it far larger than the other case.
+    On(Box<Unit<'a>>),
 }
 
-/// Compiles one prepared function, rewritten first as `optimisation` says.
+/// One function of the unit after the inlining step, or as read when the unit is not optimised.
+pub(super) struct TakenIn {
+    name: String,
+    /// Whether the symbol is local to this unit, as [`Prepared::local`].
+    local: bool,
+    body: Body,
+}
+
+impl TakenIn {
+    /// The function's id in the module.
+    pub(super) fn id(&self) -> u32 {
+        self.body.id.as_u32()
+    }
+}
+
+/// Takes one prepared function through the inlining step, when `optimisation` runs it.
+pub(super) fn take_in(prepared: Prepared, optimisation: &Optimisation<'_>) -> Result<TakenIn, EmitError> {
+    let Prepared { name, id, local, body, .. } = prepared;
+
+    let mut body = Body::new(id, body);
+    if let Optimisation::On(unit) = optimisation {
+        pipeline::take_in(unit, &mut body).map_err(|reason| EmitError::Function { symbol: name.clone(), reason })?;
+    }
+    Ok(TakenIn { name, local, body })
+}
+
+/// The unit-local functions that nothing in the unit reaches once every body has been through the inlining step:
+/// no body that is compiled calls them, tail-calls them or takes their address, and no data object of the unit
+/// holds their address (`addressed`). Their callers took every call in, so compiling them is work the linker
+/// throws away. Empty when the unit is not optimised or turns `drop_uncalled` off.
+pub(super) fn uncalled(
+    functions: &[(u32, TakenIn)],
+    addressed: &BTreeSet<u32>,
+    optimisation: &Optimisation<'_>,
+) -> BTreeSet<u32> {
+    let dropping = match optimisation {
+        Optimisation::On(unit) => unit.switches.on(Switch::DropUncalled),
+        Optimisation::Off => false,
+    };
+    if !dropping {
+        return BTreeSet::new();
+    }
+    let bodies = functions.iter().map(|(_, function)| (function.id(), function.local, function.body.function()));
+    inline::uncalled(bodies, addressed)
+}
+
+/// Compiles one function after the inlining step, through the steps after it as `optimisation` says.
 ///
-/// A body this program rewrote is checked by Cranelift's verifier before it is compiled, whatever the unit's flags say,
-/// so that a fault in the rewriting is a refusal and never a wrong module.
+/// The module only lowers: its flags have no optimisation level (`settings.rs`), so the mid-end runs where
+/// `pipeline.rs` places it and nowhere else.
 pub(super) fn define(
     module: &mut WasmObjectModule,
-    prepared: Prepared,
-    optimisation: &Optimisation,
+    taken_in: TakenIn,
+    optimisation: &Optimisation<'_>,
 ) -> Result<(), EmitError> {
-    let Prepared { name, id, body, .. } = prepared;
+    let TakenIn { name, mut body, .. } = taken_in;
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
-    let mut context = Context::for_function(body);
-    if let Optimisation::On { inlinable, pointer_type, memset_id } = optimisation {
-        let inlined =
-            inlinable.inline_into(id.as_u32(), &mut context).map_err(|error| failed(format!("inlining: {error}")))?;
-        let promoted = promote::promote(&mut context.func);
-        let pre_folded = bounds_fold::fold(&mut context.func);
-        if pre_folded.branches > 0 {
-            context.compute_cfg();
-            context.compute_domtree();
-            context
-                .eliminate_unreachable_code(module.isa().flags())
-                .map_err(|error| failed(format!("dead-block cleanup after bounds fold: {error}")))?;
-        }
-        if inlined || promoted.slots > 0 || pre_folded.any() {
-            cranelift_codegen::verify_function(&context.func, module.isa())
-                .map_err(|errors| failed(format!("pre-mid-end rewrites left an invalid function: {errors}")))?;
-        }
-        context
-            .optimize(module.isa(), &mut ControlPlane::default())
-            .map_err(|error| failed(format!("mid-end before loop idioms: {error}")))?;
-        let post_folded = bounds_fold::fold(&mut context.func);
-        if post_folded.branches > 0 {
-            context.compute_cfg();
-            context.compute_domtree();
-            context
-                .eliminate_unreachable_code(module.isa().flags())
-                .map_err(|error| failed(format!("dead-block cleanup after post-mid-end bounds fold: {error}")))?;
-        }
-        if post_folded.any() {
-            cranelift_codegen::verify_function(&context.func, module.isa())
-                .map_err(|errors| failed(format!("post-mid-end bounds fold left an invalid function: {errors}")))?;
-        }
-        let memset_name = match memset_id {
-            Some(func_id) => {
-                let reference = context
-                    .func
-                    .declare_imported_user_function(UserExternalName::new(FUNCTION_NAMESPACE, func_id.as_u32()));
-                ExternalName::user(reference)
-            }
-            None => ExternalName::LibCall(LibCall::Memset),
-        };
-        let loops = loop_idiom::rewrite(&mut context.func, *pointer_type, &memset_name);
-        if loops.any() {
-            cranelift_codegen::verify_function(&context.func, module.isa())
-                .map_err(|errors| failed(format!("loop idiom rewrite left an invalid function: {errors}")))?;
-        }
+
+    if let Optimisation::On(unit) = optimisation {
+        pipeline::after_take_in(unit, &mut body).map_err(failed)?;
     }
-    module.define_function(id, &mut context).map_err(|error| failed(describe(&error)))
+    let id = body.id;
+    module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))
+}
+
+/// Defines a function [`uncalled`] found as one trap, so that its symbol stays defined for the object's symbol
+/// table and its debug information while none of its body is compiled. Nothing calls it and the linker drops it.
+pub(super) fn define_uncalled(module: &mut WasmObjectModule, taken_in: TakenIn) -> Result<(), EmitError> {
+    let TakenIn { name, body, .. } = taken_in;
+    let function = body.function();
+    let mut trap = ir::Function::with_name_signature(function.name.clone(), function.signature.clone());
+    let entry = trap.dfg.make_block();
+    for parameter in &function.signature.params {
+        trap.dfg.append_block_param(entry, parameter.value_type);
+    }
+    trap.layout.append_block(entry);
+    FuncCursor::new(&mut trap).at_bottom(entry).ins().trap(ir::TrapCode::unwrap_user(1));
+
+    let id = body.id;
+    let mut context = Context::for_function(trap);
+    let failed = |error| EmitError::Function { symbol: name.clone(), reason: describe(&error) };
+    module.define_function(id, &mut context).map_err(failed)
 }
 
 /// A run of one function's code, and the unit's source location of the instruction it was lowered from.

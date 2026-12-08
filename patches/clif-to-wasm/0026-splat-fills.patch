@@ -1,0 +1,204 @@
+diff --git a/src/config.rs b/src/config.rs
+index 7d3eab7..9074f0e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -174,6 +174,9 @@ pub struct Optimizations {
+     /// Read a frame slot that only copies of one read-only data object fill
+     /// and only loads read from the data itself, and leave the copies out.
+     pub const_slots: bool,
++    /// Write a `memset` like [`Optimizations::small_fills`] does when its
++    /// byte is not a constant: the byte is repeated by a multiplication.
++    pub splat_fills: bool,
+ }
+ 
+ impl Optimizations {
+@@ -196,6 +199,7 @@ impl Optimizations {
+             drop_empty_if: false,
+             small_fills: false,
+             const_slots: false,
++            splat_fills: false,
+         }
+     }
+ }
+@@ -219,6 +223,7 @@ impl Default for Optimizations {
+             drop_empty_if: true,
+             small_fills: true,
+             const_slots: true,
++            splat_fills: true,
+         }
+     }
+ }
+diff --git a/src/emit.rs b/src/emit.rs
+index 7958935..9207a1e 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -116,6 +116,14 @@ pub(crate) fn is64(ty: Type) -> bool {
+ /// 8-byte stores and three narrower ones.
+ const SMALL_FILL_BYTES: i64 = 16;
+ 
++/// What a small fill stores: the byte repeated, known here, or computed on
++/// the stack into a value of the type given.
++#[derive(Clone, Copy)]
++enum Splat {
++    Constant(u64),
++    Computed(ValType),
++}
++
+ /// The stores that cover `length` bytes, widest first: each piece's offset
+ /// from the start and its width in bytes.
+ fn fill_pieces(length: u64) -> Vec<(u64, u64)> {
+@@ -556,14 +564,17 @@ impl<'ctx> Emitter<'ctx> {
+         Ok(())
+     }
+ 
+-    /// A call of `memset` whose byte and length are constants, the length 1
+-    /// to [`SMALL_FILL_BYTES`], and whose returned destination is dead,
+-    /// written as stores of the byte repeated, widest first: `memory.fill`
+-    /// runs as a call into the host in an engine, which costs more than the
+-    /// stores. Takes the call's three operands and returns `true`; returns
+-    /// `false` with nothing taken for any other call. A store traps only on
+-    /// the bytes past the end of memory where `memory.fill` traps before it
+-    /// writes any; a Rust program never fills a range it does not own.
++    /// A call of `memset` whose length is a constant 1 to
++    /// [`SMALL_FILL_BYTES`] and whose returned destination is dead, written as
++    /// stores of the byte repeated, widest first: `memory.fill` runs as a call
++    /// into the host in an engine, which costs more than the stores. A
++    /// constant byte is repeated here (`small_fills`); any other byte is
++    /// repeated by multiplying its low eight bits by `0x0101...01`
++    /// (`splat_fills`). Takes the call's three operands and returns `true`;
++    /// returns `false` with nothing taken for any other call. A store traps
++    /// only on the bytes past the end of memory where `memory.fill` traps
++    /// before it writes any; a Rust program never fills a range it does not
++    /// own.
+     pub(crate) fn small_fill(&mut self, which: crate::MemoryInstruction, sig: &Signature, inst: Inst) -> Result<bool> {
+         let args = self.func.dfg.inst_args(inst);
+         let filled = which == crate::MemoryInstruction::Fill;
+@@ -576,11 +587,16 @@ impl<'ctx> Emitter<'ctx> {
+         let shaped = params == [address, ValType::I32, address] && results == [address];
+         let destination = self.func.dfg.first_result(inst);
+         let dead = !self.info.is_live(destination);
+-        let (Some(byte), Some(length)) = (self.constant_value(args[1]), self.constant_value(args[2])) else {
++        let Some(length) = self.constant_value(args[2]) else {
+             return Ok(false);
+         };
++        let byte = self.constant_value(args[1]);
+         let small = (1..=SMALL_FILL_BYTES).contains(&length);
+-        if !shaped || !dead || !small {
++        let allowed = match byte {
++            Some(_) => self.config.opts.small_fills,
++            None => self.config.opts.splat_fills,
++        };
++        if !shaped || !dead || !small || !allowed {
+             return Ok(false);
+         }
+         let pieces = fill_pieces(length as u64);
+@@ -591,14 +607,31 @@ impl<'ctx> Emitter<'ctx> {
+             self.ptr_add();
+             offset = 0;
+         }
++        let wide = length >= 8;
++        let splat = match byte {
++            Some(byte) => Splat::Constant(u64::from(byte as u8) * 0x0101_0101_0101_0101),
++            None => {
++                self.operand()?;
++                Splat::Computed(self.splat_byte(wide))
++            }
++        };
+         let one_piece = pieces.len() == 1;
+         let base = if one_piece { None } else { Some(self.scratch(address)) };
++        let held = match splat {
++            Splat::Computed(ty) if !one_piece => {
++                let held = self.scratch(ty);
++                self.local_set(held);
++                Some(held)
++            }
++            _ => None,
++        };
+         if let Some(base) = base {
+             self.local_set(base);
+         }
++        // The length, and a constant byte, are written into the stores.
++        let unwritten = if byte.is_some() { 2 } else { 1 };
+         let cursor = self.cursors.last_mut().expect("small_fill() outside inst()");
+-        cursor.0 += 2;
+-        let splat = u64::from(byte as u8) * 0x0101_0101_0101_0101;
++        cursor.0 += unwritten;
+         let mem = self.config.module.memory_index.0;
+         for (at, width) in pieces {
+             if let Some(base) = base {
+@@ -610,29 +643,57 @@ impl<'ctx> Emitter<'ctx> {
+                 target: MemArgTarget::Memory(mem),
+                 ordering: None,
+             };
+-            match width {
+-                8 => {
++            if let Some(held) = held {
++                self.local_get(held);
++            }
++            match (splat, width) {
++                (Splat::Constant(splat), 8) => {
+                     self.ins(I::I64Const(splat as i64));
+                     self.ins(I::I64Store(memarg));
+                 }
+-                4 => {
++                (Splat::Constant(splat), 4) => {
+                     self.ins(I::I32Const(splat as u32 as i32));
+                     self.ins(I::I32Store(memarg));
+                 }
+-                2 => {
++                (Splat::Constant(splat), 2) => {
+                     self.ins(I::I32Const(splat as u16 as i32));
+                     self.ins(I::I32Store16(memarg));
+                 }
+-                _ => {
++                (Splat::Constant(splat), _) => {
+                     self.ins(I::I32Const(splat as u8 as i32));
+                     self.ins(I::I32Store8(memarg));
+                 }
++                (Splat::Computed(_), 8) => self.ins(I::I64Store(memarg)),
++                (Splat::Computed(ValType::I64), 4) => self.ins(I::I64Store32(memarg)),
++                (Splat::Computed(ValType::I64), 2) => self.ins(I::I64Store16(memarg)),
++                (Splat::Computed(ValType::I64), _) => self.ins(I::I64Store8(memarg)),
++                (Splat::Computed(_), 4) => self.ins(I::I32Store(memarg)),
++                (Splat::Computed(_), 2) => self.ins(I::I32Store16(memarg)),
++                (Splat::Computed(_), _) => self.ins(I::I32Store8(memarg)),
+             }
+         }
+         self.result_left_off = true;
+         Ok(true)
+     }
+ 
++    /// The `i32` byte on the stack, its low eight bits repeated over an
++    /// `i64` when `wide`, else over an `i32`; returns the type left.
++    fn splat_byte(&mut self, wide: bool) -> ValType {
++        if wide {
++            self.ins(I::I64ExtendI32U);
++            self.ins(I::I64Const(0xff));
++            self.ins(I::I64And);
++            self.ins(I::I64Const(0x0101_0101_0101_0101));
++            self.ins(I::I64Mul);
++            return ValType::I64;
++        }
++        self.ins(I::I32Const(0xff));
++        self.ins(I::I32And);
++        self.ins(I::I32Const(0x0101_0101));
++        self.ins(I::I32Mul);
++        ValType::I32
++    }
++
+     /// A call that is a memory instruction on memory 0: of the callee's
+     /// arguments, already on the stack, the first is the memory index and is
+     /// dropped.
+diff --git a/src/lower.rs b/src/lower.rs
+index a0f20cc..eedded0 100644
+--- a/src/lower.rs
++++ b/src/lower.rs
+@@ -757,7 +757,7 @@ impl Emitter<'_> {
+                 let sig = &dfg.signatures[dfg.ext_funcs[func_ref].signature];
+                 let tail = op == Opcode::ReturnCall;
+                 let name = Name::resolve(func, &dfg.ext_funcs[func_ref].name);
+-                let small_fills = self.config.opts.small_fills && !tail;
++                let small_fills = (self.config.opts.small_fills || self.config.opts.splat_fills) && !tail;
+                 if small_fills {
+                     if let Some(which) = self.env.memory_instruction(name)? {
+                         if self.small_fill(which, sig, inst)? {

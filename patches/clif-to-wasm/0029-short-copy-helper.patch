@@ -1,0 +1,418 @@
+diff --git a/src/config.rs b/src/config.rs
+index c46e669..ab7b764 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -181,6 +181,11 @@ pub struct Optimizations {
+     /// of the length: loads and stores for at most 16 bytes, `memory.copy`
+     /// for more, which engines run as a call into the host.
+     pub short_copies: bool,
++    /// With [`Optimizations::short_copies`], each site calls one helper the
++    /// object defines (when the environment defines one), which the link's
++    /// fold merges across objects. Off, the short copy is written at each
++    /// site.
++    pub short_copies_helper: bool,
+     /// Write a load of read-only data the unit defines, at an address known
+     /// when compiled, as the value it reads: an engine cannot prove linear
+     /// memory constant, so the load would run every time.
+@@ -209,6 +214,7 @@ impl Optimizations {
+             const_slots: false,
+             splat_fills: false,
+             short_copies: false,
++            short_copies_helper: false,
+             const_loads: false,
+         }
+     }
+@@ -235,6 +241,7 @@ impl Default for Optimizations {
+             const_slots: true,
+             splat_fills: true,
+             short_copies: true,
++            short_copies_helper: true,
+             const_loads: true,
+         }
+     }
+diff --git a/src/emit.rs b/src/emit.rs
+index 4291cbf..3bb2e05 100644
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -30,6 +30,7 @@ use crate::{
+ };
+ use alloc::borrow::Cow;
+ use alloc::format;
++use alloc::vec;
+ use alloc::vec::Vec;
+ use cranelift_codegen::entity::{EntitySet, SecondaryMap};
+ use cranelift_codegen::ir::{
+@@ -116,16 +117,12 @@ pub(crate) fn is64(ty: Type) -> bool {
+ /// 8-byte stores and three narrower ones.
+ const SMALL_FILL_BYTES: i64 = 16;
+ 
+-/// The longest copy of a length not known when compiled that
+-/// [`Emitter::short_copy`] writes as loads and stores: two 8-byte pieces.
+-const SHORT_COPY_BYTES: i32 = 16;
+-
+-/// A piece of a short copy: the bytes at its start, at its end, or the one
+-/// in its middle.
++/// A piece of a short copy: the bytes at an offset from its start, at an
++/// offset back from its end, or the one in its middle.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Piece {
+-    Start,
+-    End,
++    Start(u64),
++    End(i32),
+     Middle,
+ }
+ 
+@@ -566,8 +563,7 @@ impl<'ctx> Emitter<'ctx> {
+         let unknown = self.constant_value(length).is_none();
+         let short = copies && narrow && unknown && self.config.opts.short_copies;
+         if short {
+-            self.short_copy(inst);
+-            return Ok(());
++            return self.short_copy(inst);
+         }
+         let destination = self.func.dfg.first_result(inst);
+         if !self.info.is_live(destination) {
+@@ -587,118 +583,39 @@ impl<'ctx> Emitter<'ctx> {
+     }
+ 
+     /// A `memcpy` or `memmove` whose length is not a constant, its three
+-    /// operands on the stack, written as a test of the length: a copy of at
+-    /// most [`SHORT_COPY_BYTES`] is loads and then stores of pieces that start
+-    /// or end at an end of the range (two pieces overlap when the length is
+-    /// not twice a width), and a longer one is `memory.copy`. An engine runs a
+-    /// `memory.copy` whose length is not a constant as a call into the host,
+-    /// and most such copies are a few bytes (a piece of a string, a short
+-    /// slice). Every load is before every store, so ranges that overlap copy
+-    /// as `memmove` does. A load or store traps only on the bytes past the end
+-    /// of memory where `memory.copy` traps before it writes any; a Rust
+-    /// program never copies a range it does not own.
+-    fn short_copy(&mut self, inst: Inst) {
++    /// operands on the stack, written as [`short_copy_instructions`] inline,
++    /// or as a call of the object's helper that runs them when the
++    /// environment defines one and `short_copies_helper` is on.
++    fn short_copy(&mut self, inst: Inst) -> Result<()> {
++        let result = self.func.dfg.first_result(inst);
++        let live = self.info.is_live(result);
++        let helper = match self.config.opts.short_copies_helper {
++            true => self.env.short_copy_helper()?,
++            false => None,
++        };
++        if let Some(helper) = helper {
++            self.call(helper, CallKind::Normal);
++            if !live {
++                self.ins(I::Drop);
++                self.result_left_off = true;
++            }
++            return Ok(());
++        }
+         let mem = self.config.module.memory_index.0;
+         let locals = self.scratches::<4>(ValType::I32);
+         let [destination, source, length, _] = locals;
+         self.local_set(length);
+         self.local_set(source);
+         self.local_set(destination);
+-
+-        self.local_get(length);
+-        self.ins(I::I32Const(SHORT_COPY_BYTES));
+-        self.ins(I::I32GtU);
+-        self.ins(I::If(BlockType::Empty));
+-        self.local_get(destination);
+-        self.local_get(source);
+-        self.local_get(length);
+-        self.ins(I::MemoryCopy {
+-            src_mem: mem,
+-            dst_mem: mem,
+-        });
+-        self.ins(I::Else);
+-        for width in [8, 4] {
+-            self.local_get(length);
+-            self.ins(I::I32Const(width));
+-            self.ins(I::I32GeU);
+-            self.ins(I::If(BlockType::Empty));
+-            self.copy_piece(locals, Piece::Start, width);
+-            self.copy_piece(locals, Piece::End, width);
+-            self.store_pieces(width, 2);
+-            self.ins(I::Else);
+-        }
+-        // One to three bytes: the first, the last and the middle one.
+-        self.local_get(length);
+-        self.ins(I::If(BlockType::Empty));
+-        self.copy_piece(locals, Piece::Start, 1);
+-        self.copy_piece(locals, Piece::End, 1);
+-        self.copy_piece(locals, Piece::Middle, 1);
+-        self.store_pieces(1, 3);
+-        for _ in 0..4 {
+-            self.ins(I::End);
++        for instruction in short_copy_instructions(locals.map(|local| local.0), mem) {
++            self.ins(instruction);
+         }
+-
+-        let result = self.func.dfg.first_result(inst);
+-        if self.info.is_live(result) {
++        if live {
+             self.local_get(destination);
+         } else {
+             self.result_left_off = true;
+         }
+-    }
+-
+-    /// Pushes the address a piece of a short copy is stored to, then the
+-    /// piece, loaded from the source.
+-    fn copy_piece(&mut self, [destination, source, length, at]: [Local; 4], piece: Piece, width: i32) {
+-        let memarg = MemArg {
+-            offset: 0,
+-            align: 0,
+-            target: MemArgTarget::Memory(self.config.module.memory_index.0),
+-            ordering: None,
+-        };
+-        let load = match width {
+-            8 => I::I64Load(memarg),
+-            4 => I::I32Load(memarg),
+-            _ => I::I32Load8U(memarg),
+-        };
+-        if piece == Piece::Start {
+-            self.local_get(destination);
+-            self.local_get(source);
+-            self.ins(load);
+-            return;
+-        }
+-        let (amount, operation) = match piece {
+-            Piece::End => (width, I::I32Sub),
+-            _ => (1, I::I32ShrU),
+-        };
+-        self.local_get(length);
+-        self.ins(I::I32Const(amount));
+-        self.ins(operation);
+-        self.local_tee(at);
+-        self.local_get(destination);
+-        self.ins(I::I32Add);
+-        self.local_get(source);
+-        self.local_get(at);
+-        self.ins(I::I32Add);
+-        self.ins(load);
+-    }
+-
+-    /// Stores the `count` pieces of `width` bytes on the stack, the last
+-    /// loaded first.
+-    fn store_pieces(&mut self, width: i32, count: usize) {
+-        for _ in 0..count {
+-            let memarg = MemArg {
+-                offset: 0,
+-                align: 0,
+-                target: MemArgTarget::Memory(self.config.module.memory_index.0),
+-                ordering: None,
+-            };
+-            let store = match width {
+-                8 => I::I64Store(memarg),
+-                4 => I::I32Store(memarg),
+-                _ => I::I32Store8(memarg),
+-            };
+-            self.ins(store);
+-        }
++        Ok(())
+     }
+ 
+     /// A call of `memset` whose length is a constant 1 to
+@@ -2207,3 +2124,107 @@ mod tests {
+         }
+     }
+ }
++
++/// The longest short copy written as loads and stores. Measured against 8 and
++/// 32 (round cg): 8 costs instructions, and 32 gains none once each site calls
++/// the helper.
++const SHORT_COPY_BYTES: i32 = 16;
++
++/// A copy of a length not known when compiled, with the destination, source
++/// and length in the first three of `locals` and the fourth free, written as
++/// a test of the length: a copy of at most [`SHORT_COPY_BYTES`] is
++/// loads and then stores of pieces that start or end at an end of the range
++/// (pieces overlap when the length is not a multiple of their width), and a
++/// longer one is `memory.copy`. An engine runs a `memory.copy` whose length is
++/// not a constant as a call into the host, and most such copies are a few
++/// bytes (a piece of a string, a short slice). Every load is before every
++/// store, so ranges that overlap copy as `memmove` does. A load or store traps
++/// only on the bytes past the end of memory where `memory.copy` traps before
++/// it writes any; a Rust program never copies a range it does not own.
++pub(crate) fn short_copy_instructions(locals: [u32; 4], mem: u32) -> Vec<I<'static>> {
++    let [destination, source, length, _] = locals;
++    let mut out = vec![
++        I::LocalGet(length),
++        I::I32Const(SHORT_COPY_BYTES),
++        I::I32GtU,
++        I::If(BlockType::Empty),
++        I::LocalGet(destination),
++        I::LocalGet(source),
++        I::LocalGet(length),
++        I::MemoryCopy { src_mem: mem, dst_mem: mem },
++        I::Else,
++    ];
++    // Each arm takes lengths from its least to twice that: 8 to 16 bytes as
++    // two 8-byte pieces, 4 to 8 as two of 4.
++    let arms: &[(i32, i32, &[Piece])] = &[
++        (8, 8, &[Piece::Start(0), Piece::End(8)]),
++        (4, 4, &[Piece::Start(0), Piece::End(4)]),
++    ];
++    let mut opened = 1;
++    for &(least, width, pieces) in arms {
++        out.extend([I::LocalGet(length), I::I32Const(least), I::I32GeU, I::If(BlockType::Empty)]);
++        write_pieces(&mut out, locals, mem, width, pieces);
++        out.push(I::Else);
++        opened += 1;
++    }
++    // One to three bytes: the first, the last and the middle one.
++    out.extend([I::LocalGet(length), I::If(BlockType::Empty)]);
++    write_pieces(&mut out, locals, mem, 1, &[Piece::Start(0), Piece::End(1), Piece::Middle]);
++    out.extend(core::iter::repeat_n(I::End, opened + 1));
++    out
++}
++
++/// The memory argument of a piece of a short copy.
++fn piece_memarg(mem: u32, offset: u64) -> MemArg {
++    MemArg { offset, align: 0, target: MemArgTarget::Memory(mem), ordering: None }
++}
++
++/// Loads every piece of `width` bytes, each with the address it is stored
++/// to beneath it, then stores them, the last loaded first.
++fn write_pieces(out: &mut Vec<I<'static>>, locals: [u32; 4], mem: u32, width: i32, pieces: &[Piece]) {
++    for &piece in pieces {
++        copy_piece(out, locals, mem, piece, width);
++    }
++    for &piece in pieces.iter().rev() {
++        let offset = match piece {
++            Piece::Start(offset) => offset,
++            _ => 0,
++        };
++        let store = match width {
++            8 => I::I64Store(piece_memarg(mem, offset)),
++            4 => I::I32Store(piece_memarg(mem, offset)),
++            _ => I::I32Store8(piece_memarg(mem, offset)),
++        };
++        out.push(store);
++    }
++}
++
++/// Pushes the address a piece of a short copy is stored to, then the piece,
++/// loaded from the source.
++fn copy_piece(out: &mut Vec<I<'static>>, [destination, source, length, at]: [u32; 4], mem: u32, piece: Piece, width: i32) {
++    let load = |offset| match width {
++        8 => I::I64Load(piece_memarg(mem, offset)),
++        4 => I::I32Load(piece_memarg(mem, offset)),
++        _ => I::I32Load8U(piece_memarg(mem, offset)),
++    };
++    let (amount, operation) = match piece {
++        Piece::Start(offset) => {
++            out.extend([I::LocalGet(destination), I::LocalGet(source), load(offset)]);
++            return;
++        }
++        Piece::End(back) => (back, I::I32Sub),
++        Piece::Middle => (1, I::I32ShrU),
++    };
++    out.extend([
++        I::LocalGet(length),
++        I::I32Const(amount),
++        operation,
++        I::LocalTee(at),
++        I::LocalGet(destination),
++        I::I32Add,
++        I::LocalGet(source),
++        I::LocalGet(at),
++        I::I32Add,
++        load(0),
++    ]);
++}
+diff --git a/src/env.rs b/src/env.rs
+index fa8f237..24cee9b 100644
+--- a/src/env.rs
++++ b/src/env.rs
+@@ -208,4 +208,17 @@ pub trait Env {
+         let _ = (name, offset, width);
+         Ok(None)
+     }
++
++    /// A function of type `[i32 i32 i32] -> [i32]` that copies as `memmove`
++    /// does and returns its destination, written as the lowering writes a
++    /// short copy, which the environment defines on the first ask. The
++    /// default implementation defines none and answers `None`, and the
++    /// lowering then writes the copy inline.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if the environment cannot define the function.
++    fn short_copy_helper(&mut self) -> Result<Option<FuncIndex>> {
++        Ok(None)
++    }
+ }
+diff --git a/src/object_module.rs b/src/object_module.rs
+index f527e1f..dcaf107 100644
+--- a/src/object_module.rs
++++ b/src/object_module.rs
+@@ -199,6 +199,20 @@ pub struct WasmObjectModule {
+     memory_instruction_names: Vec<(String, MemoryInstruction)>,
+     /// The symbol of the exception tag, once something names it.
+     tag: Option<SymbolId>,
++    /// Whether the object defines the short-copy helper yet.
++    short_copy: ShortCopyHelper,
++}
++
++/// The name of the helper a short copy calls; local to each object.
++const SHORT_COPY_HELPER: &str = "__clif_to_wasm_short_copy";
++
++/// Whether an object defines the helper a short copy calls.
++#[derive(Clone, Copy)]
++enum ShortCopyHelper {
++    /// Nothing has asked for it.
++    Undefined,
++    /// Defined, under this local symbol.
++    Defined(SymbolId),
+ }
+ 
+ impl core::fmt::Debug for WasmObjectModule {
+@@ -344,6 +358,7 @@ impl WasmObjectModule {
+             throw_names: options.throw_names,
+             memory_instruction_names: options.memory_instruction_names,
+             tag: None,
++            short_copy: ShortCopyHelper::Undefined,
+         }
+     }
+ 
+@@ -620,6 +635,38 @@ impl Env for ObjEnv<'_> {
+         let ptr_size = self.m.config.module.address_type.bytes();
+         Ok(self.m.obj.read_only_bytes(symbol, offset, width, ptr_size))
+     }
++
++    fn short_copy_helper(&mut self) -> Result<Option<FuncIndex>> {
++        if let ShortCopyHelper::Defined(symbol) = self.m.short_copy {
++            return Ok(Some(symbol.into()));
++        }
++        let local = SymbolFlags {
++            binding: Binding::Local,
++            ..SymbolFlags::default()
++        };
++        let i32s = [ValType::I32; 3];
++        let symbol = self.m.obj.declare_function(SHORT_COPY_HELPER, local, &i32s, &[ValType::I32]);
++        // The parameters are the destination, source and length; one more
++        // local holds a piece's place. The helper returns the destination,
++        // as `memmove` does.
++        let mem = self.m.config.module.memory_index.0;
++        let mut body = Vec::new();
++        let returned = [wasm_encoder::Instruction::LocalGet(0), wasm_encoder::Instruction::End];
++        for instruction in crate::emit::short_copy_instructions([0, 1, 2, 3], mem).iter().chain(&returned) {
++            wasm_encoder::Encode::encode(instruction, &mut body);
++        }
++        let helper = CompiledFunction {
++            params: i32s.to_vec(),
++            results: vec![ValType::I32],
++            locals: vec![(1, ValType::I32)],
++            body,
++            relocs: Vec::new(),
++            srclocs: Vec::new(),
++        };
++        self.m.obj.define_function(symbol, helper);
++        self.m.short_copy = ShortCopyHelper::Defined(symbol);
++        Ok(Some(symbol.into()))
++    }
+ }
+ 
+ impl Module for WasmObjectModule {

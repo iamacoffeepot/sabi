@@ -12,6 +12,15 @@
 //! `loaded from=compile|cache load_millis=<n>`: how long the engine took to compile the module, or to open the
 //! compilation it kept. `--forget` removes the kept compilation first.
 //!
+//! `wasm-rustc-run fuel [--stdin <file>] [--stdout <file>] <module.wasm> [--] [args...]` runs a command module with its
+//! fuel counted and prints one line, the ending first: `exited status=<n> fuel=<n> stdout_bytes=<n> stderr_bytes=<n>`
+//! or `trapped fuel=<n> ...` (the trap's reason on standard error). `--stdout` keeps what the module wrote.
+//!
+//! `wasm-rustc-run profile [--stdin <file>] --out <file> <module.wasm> [--] [args...]` counts that fuel by function
+//! and writes one tab-separated line per function to `--out`, most fuel first: fuel, entries, instructions, body
+//! bytes, index, name. It prints `exact fuel=<n> counted=<n> functions=<n>` when the counts add up to the run's fuel
+//! and the counting run wrote what the plain run wrote, and `inexact ...` when they do not.
+//!
 //! `wasm-rustc-run settings` prints the engine's settings, one line each with the status first (`on setting=<name>`,
 //! `size setting=<name> bytes=<n>`, `refused proposal=<name>`), and `wasm-rustc-run settings --command-flags` prints, one
 //! word to a line, the flags that make the Wasmtime command of the same release run a module under those settings.
@@ -24,12 +33,16 @@
 #![allow(clippy::print_stdout, clippy::print_stderr, reason = "CLI binary prints to stdout/stderr")]
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use wasm_rustc_contracts::{Module, Tag};
 use wasm_rustc_digest::Digest;
-use wasm_rustc_run::{CommandEnd, Mode, Outcome, Request, command_flags, engine_settings, exec_command, load, run};
+use wasm_rustc_run::{
+    CommandEnd, Mode, Outcome, Request, Window, command_flags, engine_settings, exec_command, load, measure_command,
+    profile_command, run, time_command,
+};
 use wasm_rustc_store::Store;
 
 /// The exit status of `exec` for a module that trapped: the Wasmtime command's, so that results recorded with it
@@ -44,6 +57,22 @@ fn main() -> ExitCode {
 
     if arguments.first().is_some_and(|first| first == "exec") {
         return exec(&arguments[1..]);
+    }
+
+    if arguments.first().is_some_and(|first| first == "fuel") {
+        return fuel(&arguments[1..]);
+    }
+
+    if arguments.first().is_some_and(|first| first == "profile") {
+        return profiling(&arguments[1..]);
+    }
+
+    if arguments.first().is_some_and(|first| first == "key") {
+        return keying();
+    }
+
+    if arguments.first().is_some_and(|first| first == "time") {
+        return timing(&arguments[1..]);
     }
 
     if arguments.first().is_some_and(|first| first == "load") {
@@ -255,4 +284,231 @@ fn exec(arguments: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// What `fuel` and `profile` take: their flags, then the module and its arguments.
+struct Measuring {
+    input: Vec<u8>,
+    stdout_path: Option<String>,
+    out_path: Option<String>,
+    watched: Vec<String>,
+    runs: usize,
+    perf: PerfFifos,
+    module: Vec<u8>,
+    guest_args: Vec<String>,
+}
+
+/// `time`'s outside counter: none, or the control and acknowledgement fifos of a `perf stat --control ... -D -1`.
+enum PerfFifos {
+    Absent,
+    Given { control: String, ack: String },
+}
+
+fn measuring(arguments: &[String]) -> Result<Measuring, String> {
+    let mut input = Vec::new();
+    let mut stdout_path = None;
+    let mut out_path = None;
+    let mut watched = Vec::new();
+    let mut runs = 5;
+    let mut perf_control = None;
+    let mut perf_ack = None;
+    let mut rest = arguments;
+    while let [flag, value, after @ ..] = rest
+        && flag.starts_with("--")
+        && flag != "--"
+    {
+        match flag.as_str() {
+            "--stdin" => input = fs::read(value).map_err(|error| format!("{value}: {error}"))?,
+            "--stdout" => stdout_path = Some(value.clone()),
+            "--out" => out_path = Some(value.clone()),
+            "--watch" => watched.push(value.clone()),
+            "--runs" => runs = value.parse().ok().filter(|count| *count > 0).ok_or("--runs takes a count above 0")?,
+            "--perf-control" => perf_control = Some(value.clone()),
+            "--perf-ack" => perf_ack = Some(value.clone()),
+            _ => return Err(format!("unknown flag {flag}")),
+        }
+        rest = after;
+    }
+    let (path, rest) = rest.split_first().ok_or("no module given")?;
+    let module = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    let guest_args = rest.strip_prefix(&["--".to_owned()]).unwrap_or(rest).to_vec();
+    let perf = match (perf_control, perf_ack) {
+        (None, None) => PerfFifos::Absent,
+        (Some(control), Some(ack)) => PerfFifos::Given { control, ack },
+        _ => return Err("--perf-control and --perf-ack go together".to_owned()),
+    };
+    Ok(Measuring { input, stdout_path, out_path, watched, runs, perf, module, guest_args })
+}
+
+/// `wasm-rustc-run fuel`: one run with its fuel counted.
+fn fuel(arguments: &[String]) -> ExitCode {
+    let usage = "usage: wasm-rustc-run fuel [--stdin <file>] [--stdout <file>] <module.wasm> [--] [args...]";
+    let given = match measuring(arguments) {
+        Ok(given) => given,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}\n{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let measured = match measure_command(&given.module, &given.guest_args, given.input) {
+        Ok(measured) => measured,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(path) = &given.stdout_path
+        && let Err(error) = fs::write(path, &measured.outcome.stdout)
+    {
+        eprintln!("wasm-rustc-run: {path}: {error}");
+        return ExitCode::FAILURE;
+    }
+    let outcome = &measured.outcome;
+    let streams = format!("stdout_bytes={} stderr_bytes={}", outcome.stdout.len(), outcome.stderr.len());
+    match &outcome.end {
+        CommandEnd::Exited(code) => println!("exited status={code} fuel={} {streams}", measured.fuel),
+        CommandEnd::Trapped { reason } => {
+            println!("trapped fuel={} {streams}", measured.fuel);
+            eprintln!("wasm-rustc-run: trapped reason={reason}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `wasm-rustc-run key`: for each symbol name on standard input, one a line, the key a limited switch
+/// (`emit.<name>=below:<N>`) compares it by: the first four bytes of the name's digest, big-endian, as 8 hex digits,
+/// then the name.
+fn keying() -> ExitCode {
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let Ok(name) = line else {
+            eprintln!("wasm-rustc-run: standard input is not lines of text");
+            return ExitCode::FAILURE;
+        };
+        let hex = Digest::of(name.as_bytes()).hex();
+        let key = String::from_utf8_lossy(&hex[..8]);
+        if writeln!(out, "{key} {name}").is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `wasm-rustc-run time`: runs without fuel, each `_start` call's processor time; the least and the middle one.
+fn timing(arguments: &[String]) -> ExitCode {
+    let usage = "usage: wasm-rustc-run time [--stdin <file>] [--stdout <file>] [--runs N] \
+                 [--perf-control <fifo> --perf-ack <fifo>] <module.wasm> [--] [args...]";
+    let given = match measuring(arguments) {
+        Ok(given) => given,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}\n{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let window = match &given.perf {
+        PerfFifos::Absent => Ok(Window::Unmarked),
+        PerfFifos::Given { control, ack } => Window::perf(control, ack),
+    };
+    let window = match window {
+        Ok(window) => window,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let timed = match time_command(&given.module, &given.guest_args, &given.input, given.runs, window) {
+        Ok(timed) => timed,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(path) = &given.stdout_path
+        && let Err(error) = fs::write(path, &timed.outcome.stdout)
+    {
+        eprintln!("wasm-rustc-run: {path}: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut sorted = timed.cpu_nanos.clone();
+    sorted.sort_unstable();
+    let least = sorted.first().copied().unwrap_or_default();
+    let middle = sorted.get(sorted.len() / 2).copied().unwrap_or_default();
+    let all = timed.cpu_nanos.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let same_runs = if timed.same_runs {
+        "yes"
+    } else {
+        "no"
+    };
+    let report = format!("cpu_nanos_min={least} cpu_nanos_median={middle} cpu_nanos={all} same_runs={same_runs}");
+    match &timed.outcome.end {
+        CommandEnd::Exited(code) => println!("exited status={code} {report}"),
+        CommandEnd::Trapped { reason } => {
+            println!("trapped {report}");
+            eprintln!("wasm-rustc-run: trapped reason={reason}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `wasm-rustc-run profile`: one run's fuel by function.
+fn profiling(arguments: &[String]) -> ExitCode {
+    let usage = "usage: wasm-rustc-run profile [--stdin <file>] [--watch <function name>]... --out <file> \
+                 <module.wasm> [--] [args...]";
+    let given = match measuring(arguments) {
+        Ok(given) => given,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}\n{usage}");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(out_path) = given.out_path else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    let profiled = match profile_command(&given.module, &given.guest_args, &given.input, &given.watched) {
+        Ok(profiled) => profiled,
+        Err(error) => {
+            eprintln!("wasm-rustc-run: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut functions = profiled.functions;
+    functions.sort_by(|left, right| right.fuel.cmp(&left.fuel).then(left.function.index.cmp(&right.function.index)));
+    let mut table = String::new();
+    for counted in &functions {
+        let function = &counted.function;
+        let _ = writeln!(
+            table,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            counted.fuel,
+            counted.calls,
+            function.operators,
+            function.body_bytes,
+            function.index,
+            function.name,
+            counted.watched_calls
+        );
+    }
+    if let Err(error) = fs::write(&out_path, table) {
+        eprintln!("wasm-rustc-run: {out_path}: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    let counted: u64 = functions.iter().map(|counted| counted.fuel).sum();
+    let fuel = profiled.measured.fuel;
+    let exact = counted == fuel && profiled.same_run;
+    let status = if exact {
+        "exact"
+    } else {
+        "inexact"
+    };
+    let same_run = if profiled.same_run {
+        "yes"
+    } else {
+        "no"
+    };
+    println!("{status} fuel={fuel} counted={counted} functions={} same_run={same_run}", functions.len());
+    ExitCode::SUCCESS
 }

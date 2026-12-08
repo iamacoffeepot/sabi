@@ -12,6 +12,7 @@ use crate::fault::Fault;
 use crate::files::ArtifactFiles;
 use crate::link;
 use crate::lint::LinkerMessages;
+use crate::settings;
 use wasm_rustc_contracts::Blob;
 use wasm_rustc_contracts::Diagnostics;
 use wasm_rustc_contracts::LinkInput;
@@ -21,6 +22,7 @@ use wasm_rustc_contracts::LinkResult;
 use wasm_rustc_contracts::Module;
 use wasm_rustc_contracts::Object;
 use wasm_rustc_contracts::Ref;
+use wasm_rustc_link_fold::Switches;
 use wasm_rustc_program::ProgramError;
 use wasm_rustc_program::Run;
 use std::collections::BTreeMap;
@@ -40,14 +42,16 @@ pub fn run(run: &Run) -> Result<(), Fault> {
     let prints_command = options.prints.iter().any(|print| print == "link-args");
     let mut printed = String::new();
 
-    let attempt = match SessionOptions::of(&options, input.output) {
+    let asked = SessionOptions::of(&options, input.output)
+        .and_then(|session| Ok((session, settings::switches(&options)?)));
+    let attempt = match asked {
         Err(message) => Attempt { module: Err(message), warnings: Vec::new() },
-        Ok(session) => {
+        Ok((session, switches)) => {
             let question = lay_out(run, &input, &libraries, &session)?;
             if prints_command {
                 printed = printed_command(&question.arguments);
             }
-            ask(&input, question)
+            ask(&input, question, switches)
         }
     };
 
@@ -109,12 +113,12 @@ struct Question {
 
 /// Asks the linker, unless a name stands for no library: that fails the link before the linker is asked anything,
 /// with one error for every such name, as native rustc's one failed link holds a linker line for each.
-fn ask(input: &LinkInput, question: Question) -> Attempt {
+fn ask(input: &LinkInput, question: Question, switches: Switches) -> Attempt {
     if !input.missing_native.is_empty() {
         return Attempt { module: Err(diagnostics::libraries_not_found(&input.missing_native)), warnings: Vec::new() };
     }
 
-    match link::link(&ArtifactFiles::new(question.files), &question.arguments) {
+    match link::link(&ArtifactFiles::new(question.files), &question.arguments, switches) {
         Ok(linked) => Attempt { module: Ok(linked.module), warnings: linked.warnings },
         Err(refused) => Attempt { module: Err(refused.message), warnings: refused.warnings },
     }
