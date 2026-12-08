@@ -10,7 +10,8 @@
 //! order the program meets them, separated by commas). A program without the two entries runs whole, whatever the
 //! environment names. A run in parts that gives another result than the whole run shows a program that does not
 //! pause and go on cleanly. The runner checks that for itself ([`crate::run`]): a run in parts is never answered
-//! from the run log, and faults with `Impure` when the log holds another result for the same program and input.
+//! with a remembered result, and faults with `Impure` when another result is remembered for the same program and
+//! input.
 //!
 //! Between two parts the same instance is called again, unless the environment also asks for an instance to each
 //! part (`WASM_RUSTC_PAUSES_FRESH`, set to anything). Then the runner keeps the paused program whole, drops its
