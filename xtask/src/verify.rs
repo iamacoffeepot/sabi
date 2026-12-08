@@ -353,6 +353,7 @@ pub fn prepare_programs_file(
         .find_map(|word| word.strip_prefix("library_set="))
         .ok_or_else(|| format!("sabi-sysroot output missing library_set=: {stdout}"))?;
 
+    fs::create_dir_all(verify_dir).map_err(|error| format!("cannot create {}: {error}", verify_dir.display()))?;
     let programs_file = verify_dir.join(format!("programs-{target}.txt"));
     let mut content = String::new();
     for (name, digest) in digests {

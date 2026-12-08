@@ -51,11 +51,12 @@ def parse_arguments():
 
 def compilations(arguments, target_dir):
     """The rustc command lines cargo ran for the target, in the order it ran them, as (variables, words)."""
-    command = ["cargo", "build", "-vv", "--release", "--target", "wasm32-wasip1",
+    command = ["cargo", "build", "-vv", "--color", "never", "--release", "--target", "wasm32-wasip1",
                "--target-dir", target_dir]
     for package in arguments.package:
         command += ["-p", package]
     environment = dict(os.environ)
+    environment["CARGO_TERM_COLOR"] = "never"
     environment["CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS"] = f"-Cpanic={arguments.panic}"
     finished = subprocess.run(command, cwd=arguments.workspace, env=environment, capture_output=True, text=True)
     if finished.returncode != 0:
