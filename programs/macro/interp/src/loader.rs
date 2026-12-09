@@ -10,6 +10,7 @@ use sabi_digest::Digest;
 use sabi_macro_abi::mirror::RunClient;
 use sabi_macro_relay::slots;
 
+use crate::host_device::{self, HostDeviceProgram};
 use crate::session::InterpretedProgram;
 use crate::stored;
 
@@ -37,9 +38,13 @@ pub fn load_beside(library: &Path, macro_count: usize) -> Result<&'static [RunCl
 
 /// Loads `macro_count` client entrypoints for the stored macro `Module` at `program`.
 pub fn load(program: Digest, macro_count: usize) -> Result<&'static [RunClient], String> {
-    let module = stored::module(program)?;
     let macro_count = u32::try_from(macro_count).map_err(|error| error.to_string())?;
+    if host_device::is_available() {
+        return slots::clients_for(Arc::new(HostDeviceProgram::new(program)), macro_count)
+            .map_err(|full| full.to_string());
+    }
 
+    let module = stored::module(program)?;
     let interpreted = InterpretedProgram::new(&module)?;
     slots::clients_for(Arc::new(interpreted), macro_count).map_err(|full| full.to_string())
 }

@@ -15,16 +15,22 @@
 //! (including `proc_exit`) on a Wasmtime linker.
 
 pub mod calls;
+mod device;
 mod errno;
 mod files;
 mod fixed;
+#[cfg(feature = "wasmtime")]
+mod macro_host;
 mod memory;
 #[cfg(feature = "wasmtime")]
 mod wasmtime_link;
 
+pub use device::{HostStream, MACRO_HOST_PATH, StreamFactory};
 pub use errno::{Errno, Outcome};
 pub use files::{Content, Directory, File, Files, Node, Reading};
 pub use fixed::{Clock, Random, STEP_NANOS};
+#[cfg(feature = "wasmtime")]
+pub use macro_host::{MacroHostConfig, ModuleLoader, StderrFactory, WasmtimeMacroHost};
 pub use memory::{Memory, SliceMemory};
 #[cfg(feature = "wasmtime")]
 pub use wasmtime_link::{Exit, link};
@@ -52,6 +58,8 @@ pub enum Descriptor {
     Artifact { node: usize, reading: Box<dyn Reading>, position: u64 },
     /// A file the program wrote, open for reading and writing.
     Written { node: usize, position: u64, append: bool },
+    /// A host-backed virtual stream device opened via `path_open`.
+    Device { node: usize, stream: Box<dyn HostStream> },
 }
 
 impl Descriptor {
@@ -73,6 +81,7 @@ impl Descriptor {
             Self::Written { node, position, append } => {
                 Self::Written { node: *node, position: *position, append: *append }
             }
+            Self::Device { .. } => return Err(Errno::BADF),
         };
         Ok(copy)
     }
