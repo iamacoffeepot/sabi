@@ -9,20 +9,25 @@
 //! the owner's runtime, which allows a module no imports: there the memory is the module's own ([`Memory`]) and an
 //! artifact is bytes in memory ([`Content`]).
 //!
-//! The crate depends on nothing and uses the standard library only for collections, `Arc` and the `Read` and `Write`
-//! traits: nothing here calls the operating system, so it can be linked into the module whose calls it answers.
-//! `proc_exit` is the one call not here, because how a run ends belongs to whoever runs it.
+//! By default the crate depends on nothing and uses the standard library only for collections, `Arc` and the `Read`
+//! and `Write` traits: nothing here calls the operating system, so it can be linked into the module whose calls it
+//! answers. Enabling the optional `wasmtime` feature exports `link` and `Exit` to register all 46 preview 1 calls
+//! (including `proc_exit`) on a Wasmtime linker.
 
 pub mod calls;
 mod errno;
 mod files;
 mod fixed;
 mod memory;
+#[cfg(feature = "wasmtime")]
+mod wasmtime_link;
 
 pub use errno::{Errno, Outcome};
 pub use files::{Content, Directory, File, Files, Node, Reading};
 pub use fixed::{Clock, Random, STEP_NANOS};
 pub use memory::{Memory, SliceMemory};
+#[cfg(feature = "wasmtime")]
+pub use wasmtime_link::{Exit, link};
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -136,18 +141,17 @@ struct Trace {
 const TRACE_REFUSED_LISTED: usize = 400;
 
 /// Everything one program instance sees through preview 1.
-pub struct Wasi {
+pub struct Wasi<I = Box<dyn Read + Send>, O = Box<dyn Write + Send>, E = Box<dyn Write + Send>> {
     files: Files,
     descriptors: Vec<Descriptor>,
     arguments: Vec<Vec<u8>>,
-    /// Each variable as `name=value`, in the order given. Empty for every program but a proc macro program, which
-    /// natively shares the compiler's process and so is handed the environment its request carries.
+    /// Each variable as `name=value`, in the order given. Empty for every program unless variables are added.
     environment: Vec<Vec<u8>>,
     clock: Clock,
     random: Random,
-    input: Box<dyn Read + Send>,
-    output: Box<dyn Write + Send>,
-    error: Box<dyn Write + Send>,
+    input: I,
+    output: O,
+    error: E,
     session_error: Box<dyn Fn() -> Box<dyn Write + Send> + Send>,
     /// The trace of this run's calls, when one was asked for with [`Wasi::trace_calls`] before the program ran:
     /// none means the run is not traced, and it never becomes traced later.
@@ -156,7 +160,7 @@ pub struct Wasi {
 
 impl Wasi {
     /// A program's world: `files`, of which it reaches only what [`Wasi::preopen`] hands it, the one argument
-    /// `program`, and the three standard streams.
+    /// `program`, and the three standard streams as boxed trait objects.
     #[must_use]
     pub fn new(
         files: Files,
@@ -164,6 +168,15 @@ impl Wasi {
         output: Box<dyn Write + Send>,
         error: Box<dyn Write + Send>,
     ) -> Self {
+        Self::with_streams(files, input, output, error)
+    }
+}
+
+impl<I, O, E> Wasi<I, O, E> {
+    /// A program's world with caller-owned standard streams (no boxing or interior mutability required); retrieve
+    /// the tree and output streams on teardown with [`Wasi::into_parts`].
+    #[must_use]
+    pub fn with_streams(files: Files, input: I, output: O, error: E) -> Self {
         Self {
             files,
             descriptors: vec![Descriptor::Input, Descriptor::Output, Descriptor::Error],
@@ -203,30 +216,26 @@ impl Wasi {
         }
     }
 
-    /// Writes the trace, if the run was traced, to the run's standard error.
-    pub fn note_trace(&mut self) {
-        let Some(trace) = self.trace.take() else {
-            return;
-        };
-        let mut text = String::from("\nsabi-run: preview 1 calls of this run (errno 0 is success)\n");
-        for ((name, errno), count) in &trace.counts {
-            let _ = writeln!(text, "sabi-run: called name={name} errno={errno} count={count}");
-        }
-        for refused in &trace.refused {
-            let _ = writeln!(text, "sabi-run: refused {refused}");
-        }
-        self.note(&text);
-    }
-
     /// Adds an argument after those the program already has.
     pub fn argument(&mut self, argument: &str) {
         self.arguments.push(argument.as_bytes().to_vec());
+    }
+
+    /// Replaces the program's command-line arguments (including `argv[0]`).
+    pub fn set_args<S: AsRef<str>>(&mut self, args: impl IntoIterator<Item = S>) {
+        self.arguments = args.into_iter().map(|arg| arg.as_ref().as_bytes().to_vec()).collect();
     }
 
     /// Sets one variable of the program's environment, after those it already has. The caller gives no name twice
     /// and no name or value that an environment cannot hold.
     pub fn variable(&mut self, name: &str, value: &str) {
         self.environment.push(format!("{name}={value}").into_bytes());
+    }
+
+    /// Replaces the program's environment variables with `(name, value)` pairs.
+    pub fn set_env<K: AsRef<str>, V: AsRef<str>>(&mut self, env: impl IntoIterator<Item = (K, V)>) {
+        self.environment =
+            env.into_iter().map(|(name, value)| format!("{}={}", name.as_ref(), value.as_ref()).into_bytes()).collect();
     }
 
     /// A copy of this world as it is now, which shares nothing with it that the program can change: its own
@@ -260,19 +269,6 @@ impl Wasi {
     /// Hands the program the directory `node` under `name`, such as `/`.
     pub fn preopen(&mut self, name: &str, node: usize) {
         self.descriptors.push(Descriptor::Preopened { node, name: name.to_string() });
-    }
-
-    /// The tree as the program left it.
-    #[must_use]
-    pub fn into_files(mut self) -> Files {
-        let _ = self.output.flush();
-        let _ = self.error.flush();
-        self.files
-    }
-
-    /// Writes to the run's standard error from the runner's side.
-    pub fn note(&mut self, text: &str) {
-        let _ = self.error.write_all(text.as_bytes());
     }
 
     /// Makes `error` the source of the standard error stream of each macro session this program starts: called
@@ -312,6 +308,44 @@ impl Wasi {
             self.descriptors[number] = descriptor;
         }
         u32::try_from(number).unwrap_or(u32::MAX)
+    }
+}
+
+impl<I, O, E: Write> Wasi<I, O, E> {
+    /// Writes to the run's standard error from the runner's side.
+    pub fn note(&mut self, text: &str) {
+        let _ = self.error.write_all(text.as_bytes());
+    }
+
+    /// Writes the trace, if the run was traced, to the run's standard error.
+    pub fn note_trace(&mut self) {
+        let Some(trace) = self.trace.take() else {
+            return;
+        };
+        let mut text = String::from("\nsabi-run: preview 1 calls of this run (errno 0 is success)\n");
+        for ((name, errno), count) in &trace.counts {
+            let _ = writeln!(text, "sabi-run: called name={name} errno={errno} count={count}");
+        }
+        for refused in &trace.refused {
+            let _ = writeln!(text, "sabi-run: refused {refused}");
+        }
+        self.note(&text);
+    }
+}
+
+impl<I, O: Write, E: Write> Wasi<I, O, E> {
+    /// Flushes standard output and standard error and returns the tree and both output streams.
+    #[must_use]
+    pub fn into_parts(mut self) -> (Files, O, E) {
+        let _ = self.output.flush();
+        let _ = self.error.flush();
+        (self.files, self.output, self.error)
+    }
+
+    /// The tree as the program left it.
+    #[must_use]
+    pub fn into_files(self) -> Files {
+        self.into_parts().0
     }
 }
 
@@ -407,5 +441,97 @@ mod tests {
         assert!(fd_renumber(&mut guest, &mut wasi, aside, 1).is_ok());
         assert!(matches!(wasi.descriptors[1], Descriptor::Output));
         assert!(matches!(wasi.descriptors[aside as usize], Descriptor::Closed));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn with_streams_returns_unboxed_outputs_and_replaces_args_and_env() {
+        use crate::calls::{args_get, args_sizes_get, environ_get, environ_sizes_get, fd_write};
+
+        let mut wasi = Wasi::with_streams(Files::new(), io::empty(), Vec::<u8>::new(), Vec::<u8>::new());
+        wasi.set_args(["rustfmt.wasm", "--edition", "2024"]);
+        wasi.set_env([("RUST_BACKTRACE", "1"), ("COLOR", "never")]);
+
+        let mut mem = [0_u8; 256];
+        let mut guest = SliceMemory::new(&mut mem);
+
+        args_sizes_get(&mut guest, &mut wasi, 0, 4).unwrap();
+        assert_eq!(u32::from_le_bytes(mem[0..4].try_into().unwrap()), 3);
+        let args_buf_size = u32::from_le_bytes(mem[4..8].try_into().unwrap());
+        assert_eq!(args_buf_size as usize, "rustfmt.wasm\0--edition\x002024\0".len());
+        let mut guest = SliceMemory::new(&mut mem);
+        args_get(&mut guest, &mut wasi, 16, 48).unwrap();
+        assert_eq!(&mem[48..48 + args_buf_size as usize], b"rustfmt.wasm\0--edition\x002024\0");
+
+        let mut guest = SliceMemory::new(&mut mem);
+        environ_sizes_get(&mut guest, &mut wasi, 0, 4).unwrap();
+        assert_eq!(u32::from_le_bytes(mem[0..4].try_into().unwrap()), 2);
+        let env_buf_size = u32::from_le_bytes(mem[4..8].try_into().unwrap());
+        assert_eq!(env_buf_size as usize, "RUST_BACKTRACE=1\0COLOR=never\0".len());
+        let mut guest = SliceMemory::new(&mut mem);
+        environ_get(&mut guest, &mut wasi, 16, 128).unwrap();
+        assert_eq!(&mem[128..128 + env_buf_size as usize], b"RUST_BACKTRACE=1\0COLOR=never\0");
+
+        // Write to stdout (fd 1) and stderr (fd 2), then recover both Vec<u8> directly via into_parts.
+        mem[200..205].copy_from_slice(b"hello");
+        mem[208..213].copy_from_slice(b"err!!");
+        mem[0..4].copy_from_slice(&200_u32.to_le_bytes());
+        mem[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        let mut guest = SliceMemory::new(&mut mem);
+        fd_write(&mut guest, &mut wasi, 1, 0, 1, 8).unwrap();
+
+        mem[0..4].copy_from_slice(&208_u32.to_le_bytes());
+        mem[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        let mut guest = SliceMemory::new(&mut mem);
+        fd_write(&mut guest, &mut wasi, 2, 0, 1, 8).unwrap();
+
+        let (_files, stdout, stderr) = wasi.into_parts();
+        assert_eq!(stdout, b"hello");
+        assert_eq!(stderr, b"err!!");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn fd_write_pwrite_and_allocate_return_nospc_at_write_limit() {
+        use crate::Errno;
+        use crate::calls::{fd_allocate, fd_pwrite, fd_write};
+
+        let mut files = Files::with_write_limit(8);
+        let out = files.place_directory(Files::ROOT, "out", true);
+        let node = files.create_file(out, "artifact").unwrap();
+        let mut wasi = Wasi::with_streams(files, io::empty(), io::sink(), io::sink());
+        let fd = wasi.open(Descriptor::Written { node, position: 0, append: false });
+
+        let mut mem = [0_u8; 64];
+        mem[32..37].copy_from_slice(b"12345");
+        mem[0..4].copy_from_slice(&32_u32.to_le_bytes());
+        mem[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        let mut guest = SliceMemory::new(&mut mem);
+        assert_eq!(fd_write(&mut guest, &mut wasi, fd, 0, 1, 16), Ok(()));
+        assert_eq!(fd_write(&mut guest, &mut wasi, fd, 0, 1, 16), Err(Errno::NOSPC));
+        assert_eq!(fd_pwrite(&mut guest, &mut wasi, fd, 0, 1, 4, 16), Err(Errno::NOSPC));
+        assert_eq!(fd_allocate(&mut guest, &mut wasi, fd, 0, 9), Err(Errno::NOSPC));
+        assert_eq!(fd_allocate(&mut guest, &mut wasi, fd, 0, 8), Ok(()));
+        assert_eq!(wasi.files.size_bytes(node), 8);
+    }
+
+    #[cfg(feature = "wasmtime")]
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn wasmtime_link_supports_generic_wasi_and_exit() {
+        struct State {
+            wasi: Wasi<io::Empty, Vec<u8>, Vec<u8>>,
+        }
+        impl AsMut<Wasi<io::Empty, Vec<u8>, Vec<u8>>> for State {
+            fn as_mut(&mut self) -> &mut Wasi<io::Empty, Vec<u8>, Vec<u8>> {
+                &mut self.wasi
+            }
+        }
+
+        let engine = wasmtime::Engine::default();
+        let mut linker = wasmtime::Linker::<State>::new(&engine);
+        crate::link(&mut linker).unwrap();
+        assert_eq!(crate::Exit(7).0, 7);
+        assert_eq!(crate::Exit(7).to_string(), "the program exited with status 7");
     }
 }

@@ -1,9 +1,10 @@
-//! Registers every `wasi_snapshot_preview1` function on a linker. All 46 are defined, so a module that imports any
-//! of them instantiates; the ones with no meaning in a program answer with an error number.
+//! Registers every `wasi_snapshot_preview1` function on a Wasmtime linker. All 46 are defined, so a module that
+//! imports any of them instantiates; the ones with no meaning in a program answer with an error number.
 
-use sabi_wasi::{SliceMemory, Wasi, calls};
+use crate::{SliceMemory, Wasi, calls};
 use std::error::Error;
 use std::fmt;
+use std::io::{Read, Write};
 use wasmtime::{Caller, Extern, Linker};
 
 const MODULE: &str = "wasi_snapshot_preview1";
@@ -21,9 +22,12 @@ impl fmt::Display for Exit {
 impl Error for Exit {}
 
 /// The program's memory and its world, borrowed together for one call.
-fn split<'call, T: AsMut<Wasi> + 'static>(
+fn split<'call, T, I, O, E>(
     caller: &'call mut Caller<'_, T>,
-) -> wasmtime::Result<(SliceMemory<'call>, &'call mut Wasi)> {
+) -> wasmtime::Result<(SliceMemory<'call>, &'call mut Wasi<I, O, E>)>
+where
+    T: AsMut<Wasi<I, O, E>> + 'static,
+{
     let memory = caller.get_export("memory").and_then(Extern::into_memory);
     let memory = memory.ok_or_else(|| wasmtime::Error::msg("the program calls preview 1 and exports no memory"))?;
     let (bytes, state) = memory.data_and_store_mut(caller);
@@ -35,7 +39,7 @@ fn split<'call, T: AsMut<Wasi> + 'static>(
 macro_rules! serve {
     ($linker:expr, $($name:ident($($argument:ident: $shape:ty),*);)*) => {$(
         $linker.func_wrap(MODULE, stringify!($name), |mut caller: Caller<'_, T>, $($argument: $shape),*| -> wasmtime::Result<i32> {
-            let (mut guest, wasi) = split(&mut caller)?;
+            let (mut guest, wasi) = split::<T, I, O, E>(&mut caller)?;
             let ended = calls::$name(&mut guest, wasi, $($argument.cast_unsigned()),*);
             let errno = ended.map_or_else(|errno| errno.0, |()| 0);
             wasi.answered(stringify!($name), errno);
@@ -49,7 +53,13 @@ macro_rules! serve {
 /// # Errors
 ///
 /// When the linker already defines one of the names.
-pub fn link<T: AsMut<Wasi> + 'static>(linker: &mut Linker<T>) -> wasmtime::Result<()> {
+pub fn link<T, I, O, E>(linker: &mut Linker<T>) -> wasmtime::Result<()>
+where
+    T: AsMut<Wasi<I, O, E>> + 'static,
+    I: Read + 'static,
+    O: Write + 'static,
+    E: Write + 'static,
+{
     linker.func_wrap(MODULE, "proc_exit", |_caller: Caller<'_, T>, status: i32| -> wasmtime::Result<()> {
         Err(wasmtime::Error::new(Exit(status.cast_unsigned())))
     })?;

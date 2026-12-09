@@ -81,6 +81,8 @@ pub enum Node {
 #[derive(Debug, Clone)]
 pub struct Files {
     nodes: Vec<Node>,
+    written_limit_bytes: Option<u64>,
+    written_bytes: u64,
 }
 
 impl Default for Files {
@@ -93,10 +95,88 @@ impl Files {
     /// The root directory, which the program cannot write.
     pub const ROOT: usize = 0;
 
-    /// A tree holding only an empty root.
+    /// A tree holding only an empty root with no cap on written bytes.
     #[must_use]
     pub fn new() -> Self {
-        Self { nodes: vec![Node::Directory(Directory { entries: BTreeMap::new(), writable: false })] }
+        Self {
+            nodes: vec![Node::Directory(Directory { entries: BTreeMap::new(), writable: false })],
+            written_limit_bytes: None,
+            written_bytes: 0,
+        }
+    }
+
+    /// A tree holding only an empty root whose written files may hold at most `max_written_bytes` in total.
+    #[must_use]
+    pub fn with_write_limit(max_written_bytes: u64) -> Self {
+        Self {
+            nodes: vec![Node::Directory(Directory { entries: BTreeMap::new(), writable: false })],
+            written_limit_bytes: Some(max_written_bytes),
+            written_bytes: 0,
+        }
+    }
+
+    /// Sets or clears the total written-bytes cap enforced on subsequent writes and allocations.
+    pub const fn set_write_limit(&mut self, max_written_bytes: Option<u64>) {
+        self.written_limit_bytes = max_written_bytes;
+    }
+
+    /// The total bytes currently held in written files tracked by this tree.
+    #[must_use]
+    pub const fn written_bytes(&self) -> u64 {
+        self.written_bytes
+    }
+
+    fn check_growth(&self, additional_bytes: u64) -> Outcome {
+        let Some(limit) = self.written_limit_bytes else {
+            return Ok(());
+        };
+        let next = self.written_bytes.checked_add(additional_bytes).ok_or(Errno::NOSPC)?;
+        if next > limit {
+            return Err(Errno::NOSPC);
+        }
+        Ok(())
+    }
+
+    /// Resizes a written file to `new_len`, updating tracked written bytes and enforcing any write limit.
+    pub fn set_written_size(&mut self, index: usize, new_len: usize) -> Outcome {
+        let old_len = match &self.nodes[index] {
+            Node::File(File::Written(bytes)) => bytes.len(),
+            Node::File(File::Artifact(_)) => return Err(Errno::ROFS),
+            Node::Directory(_) => return Err(Errno::ISDIR),
+        };
+        if new_len > old_len {
+            let growth = (new_len - old_len) as u64;
+            self.check_growth(growth)?;
+            self.written_bytes = self.written_bytes.saturating_add(growth);
+        } else {
+            self.written_bytes = self.written_bytes.saturating_sub((old_len - new_len) as u64);
+        }
+        if let Node::File(File::Written(bytes)) = &mut self.nodes[index] {
+            bytes.resize(new_len, 0);
+        }
+        Ok(())
+    }
+
+    /// Ensures a written file is at least `end` bytes long, zero-extending if needed and enforcing any write limit.
+    pub fn allocate_written(&mut self, index: usize, end: usize) -> Outcome {
+        let old_len = match &self.nodes[index] {
+            Node::File(File::Written(bytes)) => bytes.len(),
+            Node::File(File::Artifact(_)) => return Err(Errno::ROFS),
+            Node::Directory(_) => return Err(Errno::ISDIR),
+        };
+        if end > old_len {
+            self.set_written_size(index, end)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `data` into a written file at `offset`, extending if needed and enforcing any write limit.
+    pub fn write_written_at(&mut self, index: usize, offset: usize, data: &[u8]) -> Outcome {
+        let end = offset.checked_add(data.len()).ok_or(Errno::INVAL)?;
+        self.allocate_written(index, end)?;
+        let bytes = self.written(index)?;
+        bytes[offset..end].copy_from_slice(data);
+        Ok(())
     }
 
     fn add(&mut self, parent: usize, name: &str, node: Node) -> usize {
@@ -252,7 +332,11 @@ impl Files {
     /// Takes the bytes of a file the program wrote, leaving it empty: none when the node is anything else.
     pub fn take_written(&mut self, index: usize) -> Option<Vec<u8>> {
         match &mut self.nodes[index] {
-            Node::File(File::Written(bytes)) => Some(mem::take(bytes)),
+            Node::File(File::Written(bytes)) => {
+                let taken = mem::take(bytes);
+                self.written_bytes = self.written_bytes.saturating_sub(taken.len() as u64);
+                Some(taken)
+            }
             _ => None,
         }
     }
@@ -303,5 +387,33 @@ mod tests {
         files.rename((out, "result"), (out, "renamed")).unwrap();
         assert_eq!(files.find(out, "renamed"), Ok(result));
         assert_eq!(files.take_written(result), Some(b"bytes".to_vec()));
+    }
+
+    #[test]
+    fn write_limit_caps_total_written_bytes_across_files() {
+        let mut files = Files::with_write_limit(10);
+        let out = files.place_directory(Files::ROOT, "out", true);
+        let first = files.create_file(out, "a").unwrap();
+        let second = files.create_file(out, "b").unwrap();
+
+        assert_eq!(files.write_written_at(first, 0, b"123456"), Ok(()));
+        assert_eq!(files.written_bytes(), 6);
+        // Overwriting within existing length does not grow written bytes.
+        assert_eq!(files.write_written_at(first, 0, b"abcdef"), Ok(()));
+        assert_eq!(files.written_bytes(), 6);
+        // Extending across a second file up to the exact cap succeeds.
+        assert_eq!(files.allocate_written(second, 4), Ok(()));
+        assert_eq!(files.written_bytes(), 10);
+        // Any further growth fails atomically with NOSPC.
+        assert_eq!(files.write_written_at(second, 4, b"!"), Err(Errno::NOSPC));
+        assert_eq!(files.allocate_written(first, 7), Err(Errno::NOSPC));
+        assert_eq!(files.set_written_size(first, 7), Err(Errno::NOSPC));
+        assert_eq!(files.size_bytes(first), 6);
+        assert_eq!(files.size_bytes(second), 4);
+        // Truncating credits back bytes so subsequent writes fit under the cap.
+        assert_eq!(files.set_written_size(first, 2), Ok(()));
+        assert_eq!(files.written_bytes(), 6);
+        assert_eq!(files.write_written_at(second, 4, b"1234"), Ok(()));
+        assert_eq!(files.written_bytes(), 10);
     }
 }
