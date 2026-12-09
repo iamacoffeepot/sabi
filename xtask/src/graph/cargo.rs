@@ -8,6 +8,12 @@ use std::process::Command;
 
 use super::json::{self, Value};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphMode {
+    Build,
+    Test,
+}
+
 #[derive(Debug, Clone)]
 pub struct PackageInfo {
     pub name: String,
@@ -57,6 +63,14 @@ impl CargoUnit {
 
     pub fn is_bin(&self) -> bool {
         self.crate_types.iter().any(|kind| kind == "bin")
+    }
+
+    pub fn is_test(&self) -> bool {
+        self.mode == "test"
+    }
+
+    pub fn is_doctest(&self) -> bool {
+        self.mode == "doctest"
     }
 }
 
@@ -128,21 +142,32 @@ pub fn inspect_host_rustc(rustc_override: Option<&Path>, target: &str) -> Result
     Ok(HostRustc { rustc, cargo, host_triple, sysroot, target_cfgs })
 }
 
-/// Runs `cargo build --unit-graph` and `cargo metadata` for `manifest_path`.
+/// Runs `cargo build --unit-graph` (or `cargo test --no-run --unit-graph` for [`GraphMode::Test`])
+/// and `cargo metadata` for `manifest_path`.
 pub fn load_cargo_graph(
     host: &HostRustc,
     manifest_path: &Path,
     target: &str,
+    mode: GraphMode,
     cargo_args: &[String],
 ) -> Result<CargoGraph, String> {
     let mut ug_cmd = Command::new(&host.cargo);
+    ug_cmd.env("RUSTC_BOOTSTRAP", "1").env("RUSTC", &host.rustc);
+    let label = match mode {
+        GraphMode::Test => {
+            ug_cmd.args(["test", "--no-run"]);
+            "cargo test --no-run --unit-graph"
+        }
+        GraphMode::Build => {
+            ug_cmd.arg("build");
+            "cargo build --unit-graph"
+        }
+    };
     ug_cmd
-        .env("RUSTC_BOOTSTRAP", "1")
-        .env("RUSTC", &host.rustc)
-        .args(["build", "--unit-graph", "-Z", "unstable-options", "--release", "--target", target, "--manifest-path"])
+        .args(["--unit-graph", "-Z", "unstable-options", "--release", "--target", target, "--manifest-path"])
         .arg(manifest_path)
         .args(cargo_args);
-    let ug_text = run_capture(&mut ug_cmd, "cargo build --unit-graph")?;
+    let ug_text = run_capture(&mut ug_cmd, label)?;
     let ug_val = json::parse(&ug_text).map_err(|error| format!("cargo unit-graph: {error}"))?;
 
     let mut meta_cmd = Command::new(&host.cargo);

@@ -25,12 +25,14 @@ use sabi_store::Store;
 use crate::command::workspace_root;
 use crate::toml_lite;
 use crate::verify;
+use cargo::GraphMode;
 
 const DEFAULT_TARGET: &str = "wasm32-wasip1";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct GraphArgs {
     pub run_build: bool,
+    pub mode: GraphMode,
     pub manifest_path: PathBuf,
     pub work_dir: PathBuf,
     pub programs: Option<PathBuf>,
@@ -63,6 +65,7 @@ fn parse_positive<T: FromStr + PartialOrd + Default>(flag: &str, raw: &str) -> R
 impl GraphArgs {
     pub fn parse(words: &[String]) -> Result<Self, String> {
         let mut run_build = false;
+        let mut mode = GraphMode::Build;
         let mut manifest_path = None;
         let mut work_dir = None;
         let mut programs = None;
@@ -108,7 +111,22 @@ impl GraphArgs {
                 "--jobs" | "-j" => jobs = Some(parse_positive("--jobs", &value(word)?)?),
                 "--fresh" => fresh = true,
                 "--twice" => twice = true,
-                "--no-default-features" | "--all-features" | "--locked" | "--offline" | "--frozen" => {
+                "--tests" => {
+                    mode = GraphMode::Test;
+                    cargo_args.push(word.clone());
+                }
+                "--test" => {
+                    mode = GraphMode::Test;
+                    cargo_args.push(word.clone());
+                    cargo_args.push(value("--test")?);
+                }
+                "--no-default-features"
+                | "--all-features"
+                | "--locked"
+                | "--offline"
+                | "--frozen"
+                | "--lib"
+                | "--bins" => {
                     cargo_args.push(word.clone());
                 }
                 "-p" | "--package" | "--features" | "--bin" => {
@@ -125,6 +143,7 @@ impl GraphArgs {
 
         Ok(Self {
             run_build,
+            mode,
             manifest_path: manifest_path.ok_or("`graph` requires `--manifest-path FILE`")?,
             work_dir: work_dir.ok_or("`graph` requires `--work DIR`")?,
             programs,
@@ -220,7 +239,8 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
 
     let started = Instant::now();
     let host = cargo::inspect_host_rustc(arguments.rustc.as_deref(), &arguments.target)?;
-    let cargo_graph = cargo::load_cargo_graph(&host, &manifest_path, &arguments.target, &arguments.cargo_args)?;
+    let cargo_graph =
+        cargo::load_cargo_graph(&host, &manifest_path, &arguments.target, arguments.mode, &arguments.cargo_args)?;
     let graph_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let _ = writeln!(io::stdout(), "cargo-graph units={} wall_millis={graph_millis}", cargo_graph.units.len());
 
@@ -306,7 +326,7 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::GraphArgs;
+    use super::{GraphArgs, GraphMode};
 
     /// Catches a `-C` or `-Z` flag for the crates being dropped, reordered or handed to cargo: a build that asked
     /// for a pass off would then compile every crate with it on.
@@ -326,5 +346,23 @@ mod tests {
 
         assert_eq!(arguments.crate_flags, ["-C", "llvm-args=emit.inline=off", "-Z", "inline-mir=no"]);
         assert_eq!(arguments.cargo_args, Vec::<String>::new());
+        assert_eq!(arguments.mode, GraphMode::Build);
+    }
+
+    #[test]
+    fn tests_and_single_test_flags_enable_test_mode() {
+        let all = GraphArgs::parse(
+            &["--manifest-path", "Cargo.toml", "--work", "out", "--tests", "--lib", "-p", "demo"].map(str::to_owned),
+        )
+        .expect("parse --tests");
+        assert_eq!(all.mode, GraphMode::Test);
+        assert_eq!(all.cargo_args, ["--tests", "--lib", "-p", "demo"]);
+
+        let one = GraphArgs::parse(
+            &["--manifest-path", "Cargo.toml", "--work", "out", "--test", "integration"].map(str::to_owned),
+        )
+        .expect("parse --test NAME");
+        assert_eq!(one.mode, GraphMode::Test);
+        assert_eq!(one.cargo_args, ["--test", "integration"]);
     }
 }

@@ -30,9 +30,21 @@ pub fn unit_key(unit: &CargoUnit, pkg: &PackageInfo) -> String {
     let mut feats = unit.features.clone();
     feats.sort();
     let ver = pkg.version.replace(['.', '-', '+'], "_");
-    let sig = format!("{}|{cname}|{}|{}", unit.pkg_id, kinds.join("_"), feats.join(","));
+    let mut sig = format!("{}|{cname}|{}|{}", unit.pkg_id, kinds.join("_"), feats.join(","));
+    if unit.mode != "build" {
+        let mut target_kinds = unit.target_kinds.clone();
+        target_kinds.sort();
+        sig.push('|');
+        sig.push_str(&unit.mode);
+        sig.push('|');
+        sig.push_str(&target_kinds.join("_"));
+    }
     let hash = Digest::of(sig.as_bytes()).to_string();
-    format!("{cname}_{ver}_{}", &hash[..8])
+    if unit.is_test() {
+        format!("{cname}_test_{ver}_{}", &hash[..8])
+    } else {
+        format!("{cname}_{ver}_{}", &hash[..8])
+    }
 }
 
 /// Parses `cargo::` and legacy `cargo:` instructions emitted on a build script's stdout.
@@ -274,7 +286,7 @@ pub fn run_needed_build_scripts(
 
     let mut needed = BTreeSet::new();
     for unit in &graph.units {
-        if unit.platform.as_deref() == Some(target) && !unit.is_custom_build() {
+        if unit.platform.as_deref() == Some(target) && !unit.is_custom_build() && !unit.is_doctest() {
             for dep in &unit.dependencies {
                 if graph.units[dep.index].mode == "run-custom-build" {
                     needed.insert(dep.index);

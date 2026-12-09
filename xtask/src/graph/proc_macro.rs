@@ -52,7 +52,7 @@ fn reachable_proc_macros(graph: &CargoGraph) -> BTreeSet<usize> {
             continue;
         }
         let unit = &graph.units[idx];
-        if unit.is_custom_build() {
+        if unit.is_custom_build() || unit.is_doctest() {
             continue;
         }
         if unit.is_proc_macro() {

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sabi_digest::Digest;
 
@@ -64,7 +64,7 @@ fn topo_target_units(graph: &CargoGraph, target: &str) -> Vec<usize> {
             return;
         }
         let unit = &graph.units[index];
-        if unit.platform.as_deref() != Some(target) || unit.is_custom_build() {
+        if unit.platform.as_deref() != Some(target) || unit.is_custom_build() || unit.is_doctest() {
             return;
         }
         seen.insert(index);
@@ -86,13 +86,37 @@ fn topo_target_units(graph: &CargoGraph, target: &str) -> Vec<usize> {
 /// `pkg_id` verbatim, while local path packages hash their workspace-relative manifest directory
 /// plus package name and version so two checkouts of the same commit produce identical modules.
 fn metadata_identity(unit: &super::cargo::CargoUnit, pkg: &super::cargo::PackageInfo, workspace_root: &Path) -> String {
-    if pkg.source.is_some() {
-        return unit.pkg_id.clone();
+    let base = if pkg.source.is_some() {
+        unit.pkg_id.clone()
+    } else {
+        let manifest_dir = pkg.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+        let rel_dir =
+            manifest_dir.strip_prefix(workspace_root).unwrap_or(manifest_dir).to_string_lossy().replace('\\', "/");
+        format!("path:{rel_dir}#{}@{}", pkg.name, pkg.version)
+    };
+    if unit.mode == "build" {
+        base
+    } else {
+        let mut target_kinds = unit.target_kinds.clone();
+        target_kinds.sort();
+        format!("{base}|{}|{}|{}", unit.mode, target_kinds.join("_"), unit.target_name)
     }
-    let manifest_dir = pkg.manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let rel_dir =
-        manifest_dir.strip_prefix(workspace_root).unwrap_or(manifest_dir).to_string_lossy().replace('\\', "/");
-    format!("path:{rel_dir}#{}@{}", pkg.name, pkg.version)
+}
+
+fn test_output_filename(unit: &super::cargo::CargoUnit, pkg: &super::cargo::PackageInfo) -> String {
+    let pkg_ident = crate_ident(&pkg.name);
+    let target_ident = crate_ident(&unit.target_name);
+    if unit.target_kinds.iter().any(|kind| kind == "test") {
+        format!("{pkg_ident}-{target_ident}.test.wasm")
+    } else if unit.target_kinds.iter().any(|kind| kind == "bin") {
+        if pkg_ident == target_ident {
+            format!("{target_ident}-bin.test.wasm")
+        } else {
+            format!("{pkg_ident}-{target_ident}-bin.test.wasm")
+        }
+    } else {
+        format!("{target_ident}.test.wasm")
+    }
 }
 
 fn relative_root(src_dir: &Path, src_path: &Path) -> Result<String, String> {
@@ -168,9 +192,13 @@ pub fn build_graph_json(
         idx_to_key.insert(index, key.clone());
 
         let mut flags = vec!["--crate-name".to_string(), cname.clone(), "--edition".to_string(), unit.edition.clone()];
-        for kind in &unit.crate_types {
-            flags.push("--crate-type".to_string());
-            flags.push(kind.clone());
+        if unit.is_test() {
+            flags.push("--test".to_string());
+        } else {
+            for kind in &unit.crate_types {
+                flags.push("--crate-type".to_string());
+                flags.push(kind.clone());
+            }
         }
         flags.extend([
             "-C".to_string(),
@@ -264,11 +292,14 @@ pub fn build_graph_json(
             ("deps".to_string(), Value::List(deps_json)),
             ("proc_macro_deps".to_string(), Value::List(pm_deps_json)),
         ];
-        if unit.is_bin()
-            && let Some(dir) = opts.out_dir
-        {
-            let out_wasm: PathBuf = dir.join(format!("{cname}.wasm"));
-            entry.push(("out_module".to_string(), Value::Text(out_wasm.display().to_string())));
+        if let Some(dir) = opts.out_dir {
+            if unit.is_test() {
+                let out_wasm = dir.join(test_output_filename(unit, pkg));
+                entry.push(("out_module".to_string(), Value::Text(out_wasm.display().to_string())));
+            } else if unit.is_bin() {
+                let out_wasm = dir.join(format!("{cname}.wasm"));
+                entry.push(("out_module".to_string(), Value::Text(out_wasm.display().to_string())));
+            }
         }
         crate_values.push(Value::Object(entry));
     }
@@ -305,6 +336,7 @@ pub fn build_graph_json(
 mod tests {
     use super::*;
     use crate::graph::cargo::{CargoUnit, PackageInfo};
+    use std::path::PathBuf;
 
     fn dummy_unit(pkg_id: &str) -> CargoUnit {
         CargoUnit {
@@ -356,5 +388,41 @@ mod tests {
         let reg_pkg =
             dummy_pkg("/cargo/memchr-2.8.0/Cargo.toml", Some("registry+https://github.com/rust-lang/crates.io-index"));
         assert_eq!(metadata_identity(&reg_unit, &reg_pkg, Path::new("/tmp/checkout-a")), reg_unit.pkg_id);
+    }
+
+    #[test]
+    fn test_units_have_distinct_keys_metadata_and_output_names() {
+        let mut pkg = dummy_pkg("/tmp/ws/crates/my-crate/Cargo.toml", None);
+        pkg.name = "my-crate".to_owned();
+
+        let mut lib_build = dummy_unit("path+file:///tmp/ws/crates/my-crate#my-crate@0.1.0");
+        lib_build.target_name = "my_crate".to_owned();
+        lib_build.target_kinds = vec!["lib".to_owned()];
+        lib_build.crate_types = vec!["lib".to_owned()];
+
+        let mut lib_test = lib_build.clone();
+        lib_test.mode = "test".to_owned();
+
+        let mut bin_test = lib_test.clone();
+        bin_test.target_name = "my-crate".to_owned();
+        bin_test.target_kinds = vec!["bin".to_owned()];
+        bin_test.crate_types = vec!["bin".to_owned()];
+
+        let mut int_test = lib_test.clone();
+        int_test.target_name = "smoke".to_owned();
+        int_test.target_kinds = vec!["test".to_owned()];
+        int_test.crate_types = vec!["bin".to_owned()];
+
+        assert_ne!(unit_key(&lib_build, &pkg), unit_key(&lib_test, &pkg));
+        assert_ne!(unit_key(&lib_test, &pkg), unit_key(&bin_test, &pkg));
+        assert_ne!(unit_key(&lib_test, &pkg), unit_key(&int_test, &pkg));
+        assert_ne!(
+            metadata_identity(&lib_build, &pkg, Path::new("/tmp/ws")),
+            metadata_identity(&lib_test, &pkg, Path::new("/tmp/ws"))
+        );
+
+        assert_eq!(test_output_filename(&lib_test, &pkg), "my_crate.test.wasm");
+        assert_eq!(test_output_filename(&bin_test, &pkg), "my_crate-bin.test.wasm");
+        assert_eq!(test_output_filename(&int_test, &pkg), "my_crate-smoke.test.wasm");
     }
 }
