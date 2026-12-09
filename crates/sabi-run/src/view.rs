@@ -70,7 +70,7 @@ impl View {
     pub fn left(&self, mut files: Files) -> Left {
         let entry = |files: &Files, directory: usize, name: &str| match files.node(directory) {
             Node::Directory(directory) => directory.entries.get(name).copied(),
-            Node::File(_) => None,
+            Node::File(_) | Node::Device(_) => None,
         };
 
         let result = entry(&files, self.out, "result").and_then(|node| files.take_written(node));
@@ -79,7 +79,7 @@ impl View {
         let staged_now = entry(&files, self.out, "staged").unwrap_or(self.staged);
         let names: Vec<(String, usize)> = match files.node(staged_now) {
             Node::Directory(directory) => directory.entries.iter().map(|(name, node)| (name.clone(), *node)).collect(),
-            Node::File(_) => Vec::new(),
+            Node::File(_) | Node::Device(_) => Vec::new(),
         };
         let staged = names.into_iter().map(|(name, node)| (name, files.take_written(node))).collect();
         Left { result, staged }

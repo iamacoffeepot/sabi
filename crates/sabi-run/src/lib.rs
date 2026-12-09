@@ -42,6 +42,7 @@ use snapshot::Second;
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::time::Instant;
 
@@ -310,6 +311,46 @@ fn once(store: &Store, request: &Request, among: &Among) -> Result<Ran, Fault> {
     }
 }
 
+fn mount_macro_host(
+    store: &Store,
+    closure: &BTreeSet<Digest>,
+    limits: Limits,
+    macro_error: File,
+    wasi: &mut wasi::Wasi,
+) -> Result<(), Fault> {
+    if env::var_os("SABI_MACRO_INTERP").is_some_and(|value| !value.is_empty() && value != "0") {
+        return Ok(());
+    }
+    let macro_engine = engine::cached_engine(engine::EngineKind::OnDemand, limits)?;
+    let macro_store_root = store.root().to_path_buf();
+    let macro_closure = closure.clone();
+    let loader_engine = macro_engine.clone();
+    let macro_host = wasi::WasmtimeMacroHost::new(wasi::MacroHostConfig {
+        engine: macro_engine,
+        load_module: Box::new(move |digest_bytes| {
+            let digest = Digest::from_bytes(digest_bytes);
+            if !macro_closure.contains(&digest) {
+                return Err(format!("macro program {digest} is not in this run's input closure"));
+            }
+            let local_store = Store::at(&macro_store_root);
+            let framed = || local_store.get(digest).map_err(|error| missing(FaultReason::ProgramMissing, &error));
+            engine::cached_compiled(&local_store, engine::EngineKind::OnDemand, &loader_engine, digest, framed, limits)
+                .map(|(compiled, _)| compiled)
+                .map_err(|fault| fault.detail)
+        }),
+        memory_limit_bytes: limits.memory_limit_bytes.and_then(|bytes| usize::try_from(bytes).ok()),
+        fuel_limit: limits.fuel,
+        thread_stack_bytes: Some(engine::PROGRAM_STACK_BYTES),
+        stderr_factory: Some(Box::new(move || match macro_error.try_clone() {
+            Ok(file) => Box::new(file),
+            Err(_) => Box::new(io::sink()),
+        })),
+    })
+    .map_err(Fault::runner)?;
+    wasi.files_mut().place_device(wasi::Files::ROOT, wasi::MACRO_HOST_PATH, Box::new(macro_host));
+    Ok(())
+}
+
 /// One run from scratch, driven as `driven` says. A run that began from a library-set snapshot and stopped on a
 /// bound of fuel or memory is run again fresh, and the fresh run's outcome is the run's: the snapshot's first step
 /// read and checked every library of the set, where a fresh run reads only those the crate loads, so a bound can
@@ -416,10 +457,13 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven, among: 
     }
 
     // A macro program this run starts writes its standard error into the same file as the run's own.
+    let macro_error = session_error.try_clone().map_err(Fault::runner)?;
     wasi.error_for_sessions(Box::new(move || match session_error.try_clone() {
         Ok(file) => Box::new(file),
         Err(_) => Box::new(io::sink()),
     }));
+
+    mount_macro_host(store, &closure, limits, macro_error, &mut wasi)?;
 
     let started = Instant::now();
     let snapshot = match begin {

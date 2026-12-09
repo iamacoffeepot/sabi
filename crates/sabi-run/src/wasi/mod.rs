@@ -3,5 +3,5 @@
 
 mod stored;
 
-pub use sabi_wasi::{Exit, Files, Node, Wasi, World, link};
+pub use sabi_wasi::{Exit, Files, MACRO_HOST_PATH, MacroHostConfig, Node, Wasi, WasmtimeMacroHost, World, link};
 pub use stored::Stored;

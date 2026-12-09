@@ -21,6 +21,7 @@
 //!   lacks; a program built to abort (`programs/macro/guest/src/panics.rs`) is run as it is.
 
 mod framing;
+mod host_device;
 mod instance;
 pub mod loader;
 pub mod lowered;

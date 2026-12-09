@@ -2,6 +2,7 @@
 //! as read-only files whose bytes come from whoever placed them ([`Content`]); what the program writes stays in
 //! memory until whoever runs it has checked it.
 
+use crate::device::StreamFactory;
 use crate::errno::{Errno, Outcome};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -74,6 +75,7 @@ pub enum File {
 pub enum Node {
     Directory(Directory),
     File(File),
+    Device(Arc<dyn StreamFactory>),
 }
 
 /// The whole tree. A node's index is its inode number; a removed node keeps its index and loses its name. A copy
@@ -143,6 +145,7 @@ impl Files {
             Node::File(File::Written(bytes)) => bytes.len(),
             Node::File(File::Artifact(_)) => return Err(Errno::ROFS),
             Node::Directory(_) => return Err(Errno::ISDIR),
+            Node::Device(_) => return Err(Errno::INVAL),
         };
         if new_len > old_len {
             let growth = (new_len - old_len) as u64;
@@ -163,6 +166,7 @@ impl Files {
             Node::File(File::Written(bytes)) => bytes.len(),
             Node::File(File::Artifact(_)) => return Err(Errno::ROFS),
             Node::Directory(_) => return Err(Errno::ISDIR),
+            Node::Device(_) => return Err(Errno::INVAL),
         };
         if end > old_len {
             self.set_written_size(index, end)?;
@@ -198,6 +202,11 @@ impl Files {
         self.add(parent, name, Node::File(File::Artifact(Arc::from(content))))
     }
 
+    /// Adds a host-backed virtual stream device (for example `/macro-host`).
+    pub fn place_device(&mut self, parent: usize, name: &str, factory: Box<dyn StreamFactory>) -> usize {
+        self.add(parent, name, Node::Device(Arc::from(factory)))
+    }
+
     #[must_use]
     pub fn node(&self, index: usize) -> &Node {
         &self.nodes[index]
@@ -206,7 +215,7 @@ impl Files {
     pub fn directory(&self, index: usize) -> Result<&Directory, Errno> {
         match &self.nodes[index] {
             Node::Directory(directory) => Ok(directory),
-            Node::File(_) => Err(Errno::NOTDIR),
+            Node::File(_) | Node::Device(_) => Err(Errno::NOTDIR),
         }
     }
 
@@ -214,7 +223,7 @@ impl Files {
         match &mut self.nodes[index] {
             Node::Directory(directory) if directory.writable => Ok(directory),
             Node::Directory(_) => Err(Errno::ROFS),
-            Node::File(_) => Err(Errno::NOTDIR),
+            Node::File(_) | Node::Device(_) => Err(Errno::NOTDIR),
         }
     }
 
@@ -224,6 +233,7 @@ impl Files {
             Node::File(File::Written(bytes)) => Ok(bytes),
             Node::File(File::Artifact { .. }) => Err(Errno::ROFS),
             Node::Directory(_) => Err(Errno::ISDIR),
+            Node::Device(_) => Err(Errno::INVAL),
         }
     }
 
@@ -325,7 +335,7 @@ impl Files {
         match &self.nodes[index] {
             Node::File(File::Artifact(content)) => content.size_bytes(),
             Node::File(File::Written(bytes)) => bytes.len() as u64,
-            Node::Directory(_) => 0,
+            Node::Directory(_) | Node::Device(_) => 0,
         }
     }
 

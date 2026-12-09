@@ -108,7 +108,7 @@ pub fn fd_renumber<I, O, E>(_guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, 
 /// A descriptor's file type and status flags.
 fn status(descriptor: &Descriptor) -> (u8, u16) {
     match descriptor {
-        Descriptor::Closed | Descriptor::Input | Descriptor::Output | Descriptor::Error => {
+        Descriptor::Closed | Descriptor::Input | Descriptor::Output | Descriptor::Error | Descriptor::Device { .. } => {
             (FILETYPE_CHARACTER_DEVICE, 0)
         }
         Descriptor::Preopened { .. } | Descriptor::Directory { .. } => (FILETYPE_DIRECTORY, 0),
@@ -161,6 +161,7 @@ fn write_node_filestat<I, O, E>(guest: &mut impl Memory, wasi: &Wasi<I, O, E>, n
     let filetype = match wasi.files.node(node) {
         Node::Directory(_) => FILETYPE_DIRECTORY,
         Node::File(_) => FILETYPE_REGULAR_FILE,
+        Node::Device(_) => FILETYPE_CHARACTER_DEVICE,
     };
     write_filestat(guest, out, node as u64, filetype, wasi.files.size_bytes(node))
 }
@@ -171,7 +172,8 @@ fn node_of(descriptor: &Descriptor) -> Result<usize, Errno> {
         Descriptor::Preopened { node, .. }
         | Descriptor::Directory { node }
         | Descriptor::Artifact { node, .. }
-        | Descriptor::Written { node, .. } => Ok(*node),
+        | Descriptor::Written { node, .. }
+        | Descriptor::Device { node, .. } => Ok(*node),
         Descriptor::Closed | Descriptor::Input | Descriptor::Output | Descriptor::Error => Err(Errno::BADF),
     }
 }
@@ -298,7 +300,9 @@ fn read_file_at<I, O, E>(
                 read
             }
             Descriptor::Preopened { .. } | Descriptor::Directory { .. } => return Err(Errno::ISDIR),
-            Descriptor::Input | Descriptor::Output | Descriptor::Error => return Err(Errno::SPIPE),
+            Descriptor::Input | Descriptor::Output | Descriptor::Error | Descriptor::Device { .. } => {
+                return Err(Errno::SPIPE);
+            }
             Descriptor::Closed => return Err(Errno::BADF),
         };
         total += read as u64;
@@ -313,7 +317,7 @@ fn read_file_at<I, O, E>(
 fn position(descriptor: &mut Descriptor) -> Result<&mut u64, Errno> {
     match descriptor {
         Descriptor::Artifact { position, .. } | Descriptor::Written { position, .. } => Ok(position),
-        Descriptor::Input | Descriptor::Output | Descriptor::Error => Err(Errno::SPIPE),
+        Descriptor::Input | Descriptor::Output | Descriptor::Error | Descriptor::Device { .. } => Err(Errno::SPIPE),
         Descriptor::Preopened { .. } | Descriptor::Directory { .. } => Err(Errno::ISDIR),
         Descriptor::Closed => Err(Errno::BADF),
     }
@@ -328,14 +332,24 @@ pub fn fd_read<I: Read, O, E>(
     out: u32,
 ) -> Outcome {
     let vectors = guest.vectors(vectors, count)?;
-    if matches!(wasi.descriptor(fd)?, Descriptor::Input) {
-        // One read of standard input fills the first buffer that has room, as a pipe does: it must not wait for
-        // more than is there.
-        let Some(&(pointer, len)) = vectors.iter().find(|vector| vector.1 > 0) else {
-            return guest.write_u32(out, 0);
-        };
-        let read = wasi.input.read(guest.bytes_mut(pointer, len)?).map_err(|_| Errno::IO)?;
-        return guest.write_u32(out, read as u32);
+    match wasi.descriptor(fd)? {
+        Descriptor::Input => {
+            // One read of standard input fills the first buffer that has room, as a pipe does: it must not wait for
+            // more than is there.
+            let Some(&(pointer, len)) = vectors.iter().find(|vector| vector.1 > 0) else {
+                return guest.write_u32(out, 0);
+            };
+            let read = wasi.input.read(guest.bytes_mut(pointer, len)?).map_err(|_| Errno::IO)?;
+            return guest.write_u32(out, read as u32);
+        }
+        Descriptor::Device { stream, .. } => {
+            let Some(&(pointer, len)) = vectors.iter().find(|vector| vector.1 > 0) else {
+                return guest.write_u32(out, 0);
+            };
+            let read = stream.read(guest.bytes_mut(pointer, len)?)?;
+            return guest.write_u32(out, read as u32);
+        }
+        _ => {}
     }
 
     let from = *position(wasi.descriptor(fd)?)?;
@@ -407,6 +421,21 @@ pub fn fd_write<I, O: Write, E: Write>(
             let written = write_file_at(guest, wasi, node, &vectors, from)?;
             *self::position(wasi.descriptor(fd)?)? = from + written;
             return guest.write_u32(out, written as u32);
+        }
+        Descriptor::Device { stream, .. } => {
+            let mut written = 0_u32;
+            for &(pointer, len) in &vectors {
+                let mut slice = guest.bytes(pointer, len)?;
+                while !slice.is_empty() {
+                    let count = stream.write(slice)?;
+                    if count == 0 {
+                        return Err(Errno::IO);
+                    }
+                    slice = &slice[count..];
+                    written = written.saturating_add(count as u32);
+                }
+            }
+            return guest.write_u32(out, written);
         }
         Descriptor::Preopened { .. } | Descriptor::Directory { .. } => return Err(Errno::ISDIR),
         Descriptor::Artifact { .. } | Descriptor::Input | Descriptor::Closed => return Err(Errno::BADF),
@@ -490,6 +519,7 @@ pub fn fd_readdir<I, O, E>(
         let filetype = match wasi.files.node(node) {
             Node::Directory(_) => FILETYPE_DIRECTORY,
             Node::File(_) => FILETYPE_REGULAR_FILE,
+            Node::Device(_) => FILETYPE_CHARACTER_DEVICE,
         };
         listing.extend_from_slice(&(index as u64 + 1).to_le_bytes());
         listing.extend_from_slice(&(node as u64).to_le_bytes());
@@ -609,7 +639,7 @@ pub fn path_open<I, O, E>(
 
     let opened = match wasi.files.node(node) {
         Node::Directory(_) => Descriptor::Directory { node },
-        Node::File(_) if wants_directory => return Err(Errno::NOTDIR),
+        Node::File(_) | Node::Device(_) if wants_directory => return Err(Errno::NOTDIR),
         Node::File(File::Artifact(_)) if wants_write || wants_empty => return Err(Errno::ROFS),
         Node::File(File::Artifact(content)) => Descriptor::Artifact { node, reading: content.open()?, position: 0 },
         Node::File(File::Written(_)) => {
@@ -618,6 +648,7 @@ pub fn path_open<I, O, E>(
             }
             Descriptor::Written { node, position: 0, append: flags & FLAG_APPEND != 0 }
         }
+        Node::Device(factory) => Descriptor::Device { node, stream: factory.open()? },
     };
     let number = wasi.open(opened);
     guest.write_u32(out, number)
