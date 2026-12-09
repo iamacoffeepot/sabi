@@ -6,6 +6,7 @@ use crate::wasi::{Files, Node, Stored, Wasi};
 use sabi_digest::Digest;
 use sabi_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::io::{Read, Write};
 
@@ -55,6 +56,9 @@ impl View {
         let staged = files.place_directory(out, "staged", true);
 
         let mut wasi = Wasi::new(files, streams.0, streams.1, streams.2);
+        if env::var_os("SABI_HOST_CLOCK").is_some_and(|value| !value.is_empty() && value != "0") {
+            wasi.use_host_clock();
+        }
         // One directory is handed over, the root, as a compiler expects to find: it asks about `/` itself (its
         // working directory) and names files relative to it. The root holds `in`, `store` and `out` and cannot be
         // written, so the program reaches exactly what the contract lists.

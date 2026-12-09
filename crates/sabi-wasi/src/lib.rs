@@ -192,6 +192,13 @@ impl<I, O, E> Wasi<I, O, E> {
         }
     }
 
+    /// Switches `clock_time_get` from the deterministic synthetic counter to the host's real monotonic clock.
+    /// Intended for profiling (for example running `analyse.wasm` with `-Z time-passes`); keep the default fixed
+    /// clock for reproducible builds.
+    pub fn use_host_clock(&mut self) {
+        self.clock = Clock::host();
+    }
+
     /// Counts every call this program makes and keeps the refused ones, for [`Wasi::note_trace`].
     pub fn trace_calls(&mut self) {
         self.trace = Some(Trace::default());

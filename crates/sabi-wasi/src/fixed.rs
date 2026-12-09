@@ -2,33 +2,62 @@
 //! program that reads them twice in the same way gets the same answers in every run, on every machine.
 
 use crate::errno::Errno;
+use std::time::Instant;
 
 /// What every clock starts at for the real-time clock: 2026-01-01T00:00:00Z, in nanoseconds since 1970.
 const REALTIME_START_NANOS: u64 = 1_767_225_600_000_000_000;
 
-/// How far every clock moves on each read. Time passes only because the program looks at it.
+/// How far every clock moves on each read in fixed mode. Time passes only because the program looks at it.
 pub const STEP_NANOS: u64 = 1_000;
 
-/// The one clock behind every clock id: it counts reads, not time.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
+enum ClockKind {
+    Fixed { elapsed_nanos: u64 },
+    Host { started: Instant },
+}
+
+/// The clock behind every preview 1 clock id: deterministic fixed steps by default, or the host's real monotonic
+/// clock when constructed with [`Clock::host`] for profiling.
+#[derive(Debug, Clone)]
 pub struct Clock {
-    elapsed_nanos: u64,
+    kind: ClockKind,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self { kind: ClockKind::Fixed { elapsed_nanos: 0 } }
+    }
 }
 
 impl Clock {
-    /// The time on clock `id` (0 real time, 1 monotonic, 2 and 3 processor time), having moved one step.
+    /// A real monotonic host clock intended for profiling (such as `-Z time-passes`). Keep [`Clock::default`] for
+    /// reproducible builds.
+    #[must_use]
+    pub fn host() -> Self {
+        Self { kind: ClockKind::Host { started: Instant::now() } }
+    }
+
+    /// The time on clock `id` (0 real time, 1 monotonic, 2 and 3 processor time).
     pub fn read(&mut self, id: u32) -> Result<u64, Errno> {
-        self.pass(STEP_NANOS);
+        let elapsed_nanos = match &mut self.kind {
+            ClockKind::Fixed { elapsed_nanos } => {
+                *elapsed_nanos = elapsed_nanos.saturating_add(STEP_NANOS);
+                *elapsed_nanos
+            }
+            ClockKind::Host { started } => u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        };
         match id {
-            0 => Ok(REALTIME_START_NANOS.saturating_add(self.elapsed_nanos)),
-            1..=3 => Ok(self.elapsed_nanos),
+            0 => Ok(REALTIME_START_NANOS.saturating_add(elapsed_nanos)),
+            1..=3 => Ok(elapsed_nanos),
             _ => Err(Errno::INVAL),
         }
     }
 
-    /// A wait the program asked for: it ends at once, and the clocks have moved by its length.
+    /// A wait the program asked for: it ends at once, and a fixed clock moves by its length.
     pub fn pass(&mut self, nanos: u64) {
-        self.elapsed_nanos = self.elapsed_nanos.saturating_add(nanos);
+        if let ClockKind::Fixed { elapsed_nanos } = &mut self.kind {
+            *elapsed_nanos = elapsed_nanos.saturating_add(nanos);
+        }
     }
 }
 
@@ -89,5 +118,15 @@ mod tests {
         random.fill(&mut left);
         random.fill(&mut right);
         assert_ne!(left, right);
+    }
+
+    #[test]
+    fn host_clock_returns_monotonic_non_decreasing_nanos() {
+        let mut clock = Clock::host();
+        let first = clock.read(1).unwrap();
+        let second = clock.read(1).unwrap();
+        assert!(second >= first);
+        assert!(clock.read(0).unwrap() >= super::REALTIME_START_NANOS);
+        assert!(clock.read(99).is_err());
     }
 }
