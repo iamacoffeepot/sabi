@@ -1,12 +1,17 @@
 [package]
 name = "sabi-wasi"
-description = "wasi_snapshot_preview1 as the run contract answers it: no engine, no operating system, no dependencies."
+description = "wasi_snapshot_preview1 as the run contract answers it: no engine, no operating system, zero dependencies by default."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
+wasmtime = { version = "48", default-features = false, features = ["runtime", "std"], optional = true }
+
+[features]
+default = []
+wasmtime = ["dep:wasmtime"]
 
 [lints]
 workspace = true

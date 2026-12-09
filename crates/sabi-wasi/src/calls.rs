@@ -28,13 +28,13 @@ const OPEN_TRUNCATE: u32 = 8;
 
 const FLAG_APPEND: u32 = 1;
 
-pub fn args_sizes_get(guest: &mut impl Memory, wasi: &mut Wasi, count: u32, size: u32) -> Outcome {
+pub fn args_sizes_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, count: u32, size: u32) -> Outcome {
     let total_bytes: usize = wasi.arguments.iter().map(|argument| argument.len() + 1).sum();
     guest.write_u32(count, wasi.arguments.len() as u32)?;
     guest.write_u32(size, total_bytes as u32)
 }
 
-pub fn args_get(guest: &mut impl Memory, wasi: &mut Wasi, pointers: u32, buffer: u32) -> Outcome {
+pub fn args_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, pointers: u32, buffer: u32) -> Outcome {
     let mut at = buffer;
     for (index, argument) in wasi.arguments.iter().enumerate() {
         guest.write_u32(pointers.wrapping_add(4 * index as u32), at)?;
@@ -45,13 +45,13 @@ pub fn args_get(guest: &mut impl Memory, wasi: &mut Wasi, pointers: u32, buffer:
     Ok(())
 }
 
-pub fn environ_sizes_get(guest: &mut impl Memory, wasi: &mut Wasi, count: u32, size: u32) -> Outcome {
+pub fn environ_sizes_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, count: u32, size: u32) -> Outcome {
     let total_bytes: usize = wasi.environment.iter().map(|variable| variable.len() + 1).sum();
     guest.write_u32(count, wasi.environment.len() as u32)?;
     guest.write_u32(size, total_bytes as u32)
 }
 
-pub fn environ_get(guest: &mut impl Memory, wasi: &mut Wasi, pointers: u32, buffer: u32) -> Outcome {
+pub fn environ_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, pointers: u32, buffer: u32) -> Outcome {
     let mut at = buffer;
     for (index, variable) in wasi.environment.iter().enumerate() {
         guest.write_u32(pointers.wrapping_add(4 * index as u32), at)?;
@@ -62,37 +62,43 @@ pub fn environ_get(guest: &mut impl Memory, wasi: &mut Wasi, pointers: u32, buff
     Ok(())
 }
 
-pub fn clock_res_get(guest: &mut impl Memory, _wasi: &mut Wasi, id: u32, out: u32) -> Outcome {
+pub fn clock_res_get<I, O, E>(guest: &mut impl Memory, _wasi: &mut Wasi<I, O, E>, id: u32, out: u32) -> Outcome {
     if id > 3 {
         return Err(Errno::INVAL);
     }
     guest.write_u64(out, STEP_NANOS)
 }
 
-pub fn clock_time_get(guest: &mut impl Memory, wasi: &mut Wasi, id: u32, _precision: u64, out: u32) -> Outcome {
+pub fn clock_time_get<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    id: u32,
+    _precision: u64,
+    out: u32,
+) -> Outcome {
     let now_nanos = wasi.clock.read(id)?;
     guest.write_u64(out, now_nanos)
 }
 
-pub fn random_get(guest: &mut impl Memory, wasi: &mut Wasi, buffer: u32, len: u32) -> Outcome {
+pub fn random_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, buffer: u32, len: u32) -> Outcome {
     wasi.random.fill(guest.bytes_mut(buffer, len)?);
     Ok(())
 }
 
-pub fn sched_yield(_guest: &mut impl Memory, _wasi: &mut Wasi) -> Outcome {
+pub fn sched_yield<I, O, E>(_guest: &mut impl Memory, _wasi: &mut Wasi<I, O, E>) -> Outcome {
     Ok(())
 }
 
-pub fn proc_raise(_guest: &mut impl Memory, _wasi: &mut Wasi, _signal: u32) -> Outcome {
+pub fn proc_raise<I, O, E>(_guest: &mut impl Memory, _wasi: &mut Wasi<I, O, E>, _signal: u32) -> Outcome {
     Err(Errno::NOSYS)
 }
 
-pub fn fd_close(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32) -> Outcome {
+pub fn fd_close<I, O, E>(_guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32) -> Outcome {
     *wasi.descriptor(fd)? = Descriptor::Closed;
     Ok(())
 }
 
-pub fn fd_renumber(_guest: &mut impl Memory, wasi: &mut Wasi, from: u32, to: u32) -> Outcome {
+pub fn fd_renumber<I, O, E>(_guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, from: u32, to: u32) -> Outcome {
     wasi.descriptor(to)?;
     let moved = mem::replace(wasi.descriptor(from)?, Descriptor::Closed);
     *wasi.descriptor(to)? = moved;
@@ -111,7 +117,7 @@ fn status(descriptor: &Descriptor) -> (u8, u16) {
     }
 }
 
-pub fn fd_fdstat_get(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u32) -> Outcome {
+pub fn fd_fdstat_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32, out: u32) -> Outcome {
     let (filetype, flags) = status(wasi.descriptor(fd)?);
     guest.write(out, &[0; 24])?;
     guest.write_u8(out, filetype)?;
@@ -120,16 +126,21 @@ pub fn fd_fdstat_get(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u32
     guest.write_u64(out + 16, ALL_RIGHTS)
 }
 
-pub fn fd_fdstat_set_flags(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, flags: u32) -> Outcome {
+pub fn fd_fdstat_set_flags<I, O, E>(
+    _guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    flags: u32,
+) -> Outcome {
     if let Descriptor::Written { append, .. } = wasi.descriptor(fd)? {
         *append = flags & FLAG_APPEND != 0;
     }
     Ok(())
 }
 
-pub fn fd_fdstat_set_rights(
+pub fn fd_fdstat_set_rights<I, O, E>(
     _guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     _base: u64,
     _inheriting: u64,
@@ -146,7 +157,7 @@ fn write_filestat(guest: &mut impl Memory, out: u32, inode: u64, filetype: u8, s
     guest.write_u64(out + 32, size_bytes)
 }
 
-fn write_node_filestat(guest: &mut impl Memory, wasi: &Wasi, node: usize, out: u32) -> Outcome {
+fn write_node_filestat<I, O, E>(guest: &mut impl Memory, wasi: &Wasi<I, O, E>, node: usize, out: u32) -> Outcome {
     let filetype = match wasi.files.node(node) {
         Node::Directory(_) => FILETYPE_DIRECTORY,
         Node::File(_) => FILETYPE_REGULAR_FILE,
@@ -165,23 +176,27 @@ fn node_of(descriptor: &Descriptor) -> Result<usize, Errno> {
     }
 }
 
-pub fn fd_filestat_get(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u32) -> Outcome {
+pub fn fd_filestat_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32, out: u32) -> Outcome {
     match node_of(wasi.descriptor(fd)?) {
         Ok(node) => write_node_filestat(guest, wasi, node, out),
         Err(_) => write_filestat(guest, out, 0, FILETYPE_CHARACTER_DEVICE, 0),
     }
 }
 
-pub fn fd_filestat_set_size(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, size: u64) -> Outcome {
+pub fn fd_filestat_set_size<I, O, E>(
+    _guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    size: u64,
+) -> Outcome {
     let node = node_of(wasi.descriptor(fd)?)?;
     let size = usize::try_from(size).map_err(|_| Errno::INVAL)?;
-    wasi.files.written(node)?.resize(size, 0);
-    Ok(())
+    wasi.files.set_written_size(node, size)
 }
 
-pub fn fd_filestat_set_times(
+pub fn fd_filestat_set_times<I, O, E>(
     _guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     _accessed: u64,
     _modified: u64,
@@ -190,29 +205,38 @@ pub fn fd_filestat_set_times(
     wasi.descriptor(fd).map(|_| ())
 }
 
-pub fn fd_advise(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, _offset: u64, _len: u64, _advice: u32) -> Outcome {
+pub fn fd_advise<I, O, E>(
+    _guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    _offset: u64,
+    _len: u64,
+    _advice: u32,
+) -> Outcome {
     wasi.descriptor(fd).map(|_| ())
 }
 
-pub fn fd_allocate(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, offset: u64, len: u64) -> Outcome {
+pub fn fd_allocate<I, O, E>(
+    _guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    offset: u64,
+    len: u64,
+) -> Outcome {
     let node = node_of(wasi.descriptor(fd)?)?;
     let end = usize::try_from(offset.saturating_add(len)).map_err(|_| Errno::INVAL)?;
-    let bytes = wasi.files.written(node)?;
-    if bytes.len() < end {
-        bytes.resize(end, 0);
-    }
-    Ok(())
+    wasi.files.allocate_written(node, end)
 }
 
-pub fn fd_datasync(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32) -> Outcome {
+pub fn fd_datasync<I, O, E>(_guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32) -> Outcome {
     wasi.descriptor(fd).map(|_| ())
 }
 
-pub fn fd_sync(_guest: &mut impl Memory, wasi: &mut Wasi, fd: u32) -> Outcome {
+pub fn fd_sync<I, O, E>(_guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32) -> Outcome {
     wasi.descriptor(fd).map(|_| ())
 }
 
-pub fn fd_prestat_get(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u32) -> Outcome {
+pub fn fd_prestat_get<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32, out: u32) -> Outcome {
     let Descriptor::Preopened { name, .. } = wasi.descriptor(fd)? else {
         return Err(Errno::BADF);
     };
@@ -221,7 +245,13 @@ pub fn fd_prestat_get(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u3
     guest.write_u32(out + 4, name_len)
 }
 
-pub fn fd_prestat_dir_name(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, buffer: u32, len: u32) -> Outcome {
+pub fn fd_prestat_dir_name<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    buffer: u32,
+    len: u32,
+) -> Outcome {
     let Descriptor::Preopened { name, .. } = wasi.descriptor(fd)? else {
         return Err(Errno::BADF);
     };
@@ -246,9 +276,9 @@ fn read_artifact(reading: &mut dyn Reading, offset: u64, into: &mut [u8]) -> Res
 
 /// Reads at `offset` from the file open at `fd` into each buffer in turn, stopping at the end of the file: the
 /// count of bytes read.
-fn read_file_at(
+fn read_file_at<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     vectors: &[(u32, u32)],
     offset: u64,
@@ -289,7 +319,14 @@ fn position(descriptor: &mut Descriptor) -> Result<&mut u64, Errno> {
     }
 }
 
-pub fn fd_read(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, vectors: u32, count: u32, out: u32) -> Outcome {
+pub fn fd_read<I: Read, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    vectors: u32,
+    count: u32,
+    out: u32,
+) -> Outcome {
     let vectors = guest.vectors(vectors, count)?;
     if matches!(wasi.descriptor(fd)?, Descriptor::Input) {
         // One read of standard input fills the first buffer that has room, as a pipe does: it must not wait for
@@ -307,9 +344,9 @@ pub fn fd_read(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, vectors: u32, 
     guest.write_u32(out, read as u32)
 }
 
-pub fn fd_pread(
+pub fn fd_pread<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     vectors: u32,
     count: u32,
@@ -322,31 +359,42 @@ pub fn fd_pread(
 }
 
 /// Writes each buffer in turn into the written file `node` at `offset`, growing it as needed.
-fn write_file_at(
+fn write_file_at<I, O, E>(
     guest: &impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     node: usize,
     vectors: &[(u32, u32)],
     offset: u64,
 ) -> Result<u64, Errno> {
+    let start = usize::try_from(offset).map_err(|_| Errno::INVAL)?;
+    let mut total_len = 0_usize;
+    for &(pointer, len) in vectors {
+        let _ = guest.bytes(pointer, len)?;
+        total_len = total_len.checked_add(len as usize).ok_or(Errno::INVAL)?;
+    }
+    let final_end = start.checked_add(total_len).ok_or(Errno::INVAL)?;
+    wasi.files.allocate_written(node, final_end)?;
     let bytes = wasi.files.written(node)?;
-    let mut at = usize::try_from(offset).map_err(|_| Errno::INVAL)?;
-    let start = at;
+    let mut at = start;
     for &(pointer, len) in vectors {
         let from = guest.bytes(pointer, len)?;
-        let end = at.checked_add(from.len()).ok_or(Errno::INVAL)?;
-        if bytes.len() < end {
-            bytes.resize(end, 0);
-        }
+        let end = at + from.len();
         bytes[at..end].copy_from_slice(from);
         at = end;
     }
-    Ok((at - start) as u64)
+    Ok(total_len as u64)
 }
 
-pub fn fd_write(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, vectors: u32, count: u32, out: u32) -> Outcome {
+pub fn fd_write<I, O: Write, E: Write>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    vectors: u32,
+    count: u32,
+    out: u32,
+) -> Outcome {
     let vectors = guest.vectors(vectors, count)?;
-    let stream = match wasi.descriptor(fd)? {
+    let stream: &mut dyn Write = match wasi.descriptor(fd)? {
         Descriptor::Output => &mut wasi.output,
         Descriptor::Error => &mut wasi.error,
         Descriptor::Written { node, position, append } => {
@@ -373,9 +421,9 @@ pub fn fd_write(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, vectors: u32,
     guest.write_u32(out, written)
 }
 
-pub fn fd_pwrite(
+pub fn fd_pwrite<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     vectors: u32,
     count: u32,
@@ -391,7 +439,14 @@ pub fn fd_pwrite(
     guest.write_u32(out, written as u32)
 }
 
-pub fn fd_seek(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, offset: u64, whence: u32, out: u32) -> Outcome {
+pub fn fd_seek<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    offset: u64,
+    whence: u32,
+    out: u32,
+) -> Outcome {
     let descriptor = wasi.descriptor(fd)?;
     let current = *position(descriptor)?;
     let node = node_of(descriptor)?;
@@ -408,14 +463,14 @@ pub fn fd_seek(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, offset: u64, w
     guest.write_u64(out, moved)
 }
 
-pub fn fd_tell(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, out: u32) -> Outcome {
+pub fn fd_tell<I, O, E>(guest: &mut impl Memory, wasi: &mut Wasi<I, O, E>, fd: u32, out: u32) -> Outcome {
     let current = *position(wasi.descriptor(fd)?)?;
     guest.write_u64(out, current)
 }
 
-pub fn fd_readdir(
+pub fn fd_readdir<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     buffer: u32,
     len: u32,
@@ -449,22 +504,33 @@ pub fn fd_readdir(
 }
 
 /// The path a call names, kept for the run's trace when there is one. It borrows the program's memory only.
-fn named<'guest>(guest: &'guest impl Memory, wasi: &mut Wasi, pointer: u32, len: u32) -> Result<&'guest str, Errno> {
+fn named<'guest, I, O, E>(
+    guest: &'guest impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    pointer: u32,
+    len: u32,
+) -> Result<&'guest str, Errno> {
     let path = guest.text(pointer, len)?;
     wasi.names(path);
     Ok(path)
 }
 
-pub fn path_create_directory(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, path: u32, len: u32) -> Outcome {
+pub fn path_create_directory<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Outcome {
     let directory = wasi.directory(fd)?;
     let path = named(guest, wasi, path, len)?;
     let (parent, name) = wasi.files.find_parent(directory, path)?;
     wasi.files.create_directory(parent, name).map(|_| ())
 }
 
-pub fn path_filestat_get(
+pub fn path_filestat_get<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     _flags: u32,
     path: u32,
@@ -478,9 +544,9 @@ pub fn path_filestat_get(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the call's own signature")]
-pub fn path_filestat_set_times(
+pub fn path_filestat_set_times<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     _flags: u32,
     path: u32,
@@ -495,9 +561,9 @@ pub fn path_filestat_set_times(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the call's own signature")]
-pub fn path_link(
+pub fn path_link<I, O, E>(
     _guest: &mut impl Memory,
-    _wasi: &mut Wasi,
+    _wasi: &mut Wasi<I, O, E>,
     _from_fd: u32,
     _flags: u32,
     _from: u32,
@@ -510,9 +576,9 @@ pub fn path_link(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the call's own signature")]
-pub fn path_open(
+pub fn path_open<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     _lookup: u32,
     path: u32,
@@ -548,7 +614,7 @@ pub fn path_open(
         Node::File(File::Artifact(content)) => Descriptor::Artifact { node, reading: content.open()?, position: 0 },
         Node::File(File::Written(_)) => {
             if wants_empty {
-                wasi.files.written(node)?.clear();
+                wasi.files.set_written_size(node, 0)?;
             }
             Descriptor::Written { node, position: 0, append: flags & FLAG_APPEND != 0 }
         }
@@ -558,9 +624,9 @@ pub fn path_open(
 }
 
 #[allow(clippy::too_many_arguments, reason = "the call's own signature")]
-pub fn path_readlink(
+pub fn path_readlink<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     fd: u32,
     path: u32,
     len: u32,
@@ -575,7 +641,13 @@ pub fn path_readlink(
     Err(Errno::INVAL)
 }
 
-pub fn path_remove_directory(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, path: u32, len: u32) -> Outcome {
+pub fn path_remove_directory<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Outcome {
     let directory = wasi.directory(fd)?;
     let path = named(guest, wasi, path, len)?;
     let (parent, name) = wasi.files.find_parent(directory, path)?;
@@ -583,9 +655,9 @@ pub fn path_remove_directory(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, 
 }
 
 #[allow(clippy::too_many_arguments, reason = "the call's own signature")]
-pub fn path_rename(
+pub fn path_rename<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     from_fd: u32,
     from: u32,
     from_len: u32,
@@ -602,9 +674,9 @@ pub fn path_rename(
     wasi.files.rename(from, to)
 }
 
-pub fn path_symlink(
+pub fn path_symlink<I, O, E>(
     _guest: &mut impl Memory,
-    _wasi: &mut Wasi,
+    _wasi: &mut Wasi<I, O, E>,
     _target: u32,
     _target_len: u32,
     _fd: u32,
@@ -614,16 +686,22 @@ pub fn path_symlink(
     Err(Errno::NOTSUP)
 }
 
-pub fn path_unlink_file(guest: &mut impl Memory, wasi: &mut Wasi, fd: u32, path: u32, len: u32) -> Outcome {
+pub fn path_unlink_file<I, O, E>(
+    guest: &mut impl Memory,
+    wasi: &mut Wasi<I, O, E>,
+    fd: u32,
+    path: u32,
+    len: u32,
+) -> Outcome {
     let directory = wasi.directory(fd)?;
     let path = named(guest, wasi, path, len)?;
     let (parent, name) = wasi.files.find_parent(directory, path)?;
     wasi.files.remove_file(parent, name)
 }
 
-pub fn poll_oneoff(
+pub fn poll_oneoff<I, O, E>(
     guest: &mut impl Memory,
-    wasi: &mut Wasi,
+    wasi: &mut Wasi<I, O, E>,
     subscriptions: u32,
     events: u32,
     count: u32,
@@ -651,14 +729,20 @@ pub fn poll_oneoff(
     guest.write_u32(out, count)
 }
 
-pub fn sock_accept(_guest: &mut impl Memory, _wasi: &mut Wasi, _fd: u32, _flags: u32, _out: u32) -> Outcome {
+pub fn sock_accept<I, O, E>(
+    _guest: &mut impl Memory,
+    _wasi: &mut Wasi<I, O, E>,
+    _fd: u32,
+    _flags: u32,
+    _out: u32,
+) -> Outcome {
     Err(Errno::NOTSUP)
 }
 
 #[allow(clippy::too_many_arguments, reason = "matches wasi_snapshot_preview1::sock_recv ABI")]
-pub fn sock_recv(
+pub fn sock_recv<I, O, E>(
     _guest: &mut impl Memory,
-    _wasi: &mut Wasi,
+    _wasi: &mut Wasi<I, O, E>,
     _fd: u32,
     _vectors: u32,
     _count: u32,
@@ -669,9 +753,9 @@ pub fn sock_recv(
     Err(Errno::NOTSUP)
 }
 
-pub fn sock_send(
+pub fn sock_send<I, O, E>(
     _guest: &mut impl Memory,
-    _wasi: &mut Wasi,
+    _wasi: &mut Wasi<I, O, E>,
     _fd: u32,
     _vectors: u32,
     _count: u32,
@@ -681,6 +765,6 @@ pub fn sock_send(
     Err(Errno::NOTSUP)
 }
 
-pub fn sock_shutdown(_guest: &mut impl Memory, _wasi: &mut Wasi, _fd: u32, _how: u32) -> Outcome {
+pub fn sock_shutdown<I, O, E>(_guest: &mut impl Memory, _wasi: &mut Wasi<I, O, E>, _fd: u32, _how: u32) -> Outcome {
     Err(Errno::NOTSUP)
 }

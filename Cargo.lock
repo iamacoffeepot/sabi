@@ -747,6 +747,9 @@ version = "0.1.0"
 [[package]]
 name = "sabi-wasi"
 version = "0.1.0"
+dependencies = [
+ "wasmtime",
+]
 
 [[package]]
 name = "sabi-web"

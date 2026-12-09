@@ -14,6 +14,7 @@ impl Errno {
     pub const ISDIR: Self = Self(31);
     pub const NAMETOOLONG: Self = Self(37);
     pub const NOENT: Self = Self(44);
+    pub const NOSPC: Self = Self(51);
     pub const NOSYS: Self = Self(52);
     pub const NOTDIR: Self = Self(54);
     pub const NOTEMPTY: Self = Self(55);

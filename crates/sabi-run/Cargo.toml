@@ -10,7 +10,7 @@ publish.workspace = true
 sabi-digest.workspace = true
 sabi-contracts.workspace = true
 sabi-store.workspace = true
-sabi-wasi.workspace = true
+sabi-wasi = { workspace = true, features = ["wasmtime"] }
 
 # The one third-party dependency of the harness, approved by the owner for the runner only (CHARTER.md, decisions).
 # Its tree is pinned by harness/Cargo.lock. No WASI crate: `wasi_snapshot_preview1` is served by our own `sabi-wasi`.
