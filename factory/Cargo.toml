@@ -13,6 +13,7 @@ debug = false
 
 [profile.release]
 debug = false
+lto = "thin"
 
 [patch.crates-io]
 rustc-hash = { path = "rust/patched-crates/rustc-hash" }
