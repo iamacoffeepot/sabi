@@ -14,6 +14,7 @@ path = "src/main.rs"
 clif-to-wasm = { workspace = true }
 cranelift-codegen = { workspace = true }
 cranelift-module = { workspace = true }
+cranelift-object = { workspace = true }
 cranelift-reader = { workspace = true }
 sabi-digest = { workspace = true }
 

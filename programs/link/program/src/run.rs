@@ -2,11 +2,6 @@
 
 use crate::archive::Member;
 use crate::archive::archive_of;
-use sabi_link_arguments::LinkPlan;
-use sabi_link_arguments::NamedArchive;
-use sabi_link_arguments::SessionOptions;
-use sabi_link_arguments::linker_arguments;
-use sabi_link_arguments::printed_command;
 use crate::diagnostics;
 use crate::fault::Fault;
 use crate::files::ArtifactFiles;
@@ -22,6 +17,12 @@ use sabi_contracts::LinkResult;
 use sabi_contracts::Module;
 use sabi_contracts::Object;
 use sabi_contracts::Ref;
+use sabi_link_arguments::LinkPlan;
+use sabi_link_arguments::NamedArchive;
+use sabi_link_arguments::SessionOptions;
+use sabi_link_arguments::Target;
+use sabi_link_arguments::linker_arguments;
+use sabi_link_arguments::printed_command_for;
 use sabi_link_fold::Switches;
 use sabi_program::ProgramError;
 use sabi_program::Run;
@@ -42,16 +43,18 @@ pub fn run(run: &Run) -> Result<(), Fault> {
     let prints_command = options.prints.iter().any(|print| print == "link-args");
     let mut printed = String::new();
 
-    let asked = SessionOptions::of(&options, input.output)
-        .and_then(|session| Ok((session, settings::switches(&options)?)));
+    let asked =
+        SessionOptions::of(&options, input.output).and_then(|session| Ok((session, settings::switches(&options)?)));
+    let mut is_elf = false;
     let attempt = match asked {
         Err(message) => Attempt { module: Err(message), warnings: Vec::new() },
         Ok((session, switches)) => {
+            is_elf = session.target.is_elf();
             let question = lay_out(run, &input, &libraries, &session)?;
             if prints_command {
-                printed = printed_command(&question.arguments);
+                printed = printed_command_for(session.target, &question.arguments);
             }
-            ask(&input, question, switches)
+            ask(&input, session.target, question, switches)
         }
     };
 
@@ -59,7 +62,11 @@ pub fn run(run: &Run) -> Result<(), Fault> {
     let outcome = match attempt.module {
         Ok(module) => {
             // Bytes an engine would refuse are never a result, whatever the linker said.
-            if let Some(reason) = sabi_link_module_check::why_invalid(&module) {
+            if is_elf {
+                if !module.starts_with(b"\x7fELF") {
+                    return Err(Fault::InvalidModule("linked ELF output does not begin with ELF magic".to_owned()));
+                }
+            } else if let Some(reason) = sabi_link_module_check::why_invalid(&module) {
                 return Err(Fault::InvalidModule(reason));
             }
             // The lint's level is read only when the linker printed something; then the input must state it.
@@ -113,12 +120,12 @@ struct Question {
 
 /// Asks the linker, unless a name stands for no library: that fails the link before the linker is asked anything,
 /// with one error for every such name, as native rustc's one failed link holds a linker line for each.
-fn ask(input: &LinkInput, question: Question, switches: Switches) -> Attempt {
+fn ask(input: &LinkInput, target: Target, question: Question, switches: Switches) -> Attempt {
     if !input.missing_native.is_empty() {
         return Attempt { module: Err(diagnostics::libraries_not_found(&input.missing_native)), warnings: Vec::new() };
     }
 
-    match link::link(&ArtifactFiles::new(question.files), &question.arguments, switches) {
+    match link::link(&ArtifactFiles::new(question.files), target, &question.arguments, switches) {
         Ok(linked) => Attempt { module: Ok(linked.module), warnings: linked.warnings },
         Err(refused) => Attempt { module: Err(refused.message), warnings: refused.warnings },
     }
@@ -192,7 +199,10 @@ fn lay_out(
 /// An `ar` archive of the objects, so the linker takes each only when something needs it.
 fn archive_of_objects(run: &Run, objects: &[Ref<Object>]) -> Result<Vec<u8>, ProgramError> {
     let payloads = objects.iter().map(|object| run.read(*object)).collect::<Result<Vec<_>, _>>()?;
-    let members: Vec<Member<'_>> =
-        payloads.iter().enumerate().map(|(index, object)| Member { name: format!("{index}.o"), bytes: &object.0 }).collect();
+    let members: Vec<Member<'_>> = payloads
+        .iter()
+        .enumerate()
+        .map(|(index, object)| Member { name: format!("{index}.o"), bytes: &object.0 })
+        .collect();
     Ok(archive_of(&members))
 }

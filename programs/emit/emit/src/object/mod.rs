@@ -13,6 +13,7 @@ mod counted_fill;
 mod custom_section;
 mod data;
 mod debug;
+mod elf;
 mod error;
 mod function;
 mod hoist;
@@ -73,6 +74,9 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
     let version_matches = unit.cranelift_version == crate::CRANELIFT_VERSION;
     if !version_matches {
         return Err(whole_unit(EmitError::CraneliftVersion { unit: unit.cranelift_version.clone() }));
+    }
+    if unit.target.starts_with("x86_64-") {
+        return elf::emit_object(unit);
     }
     let address_type = address_type(&unit.target).map_err(whole_unit)?;
     let settings = settings::read(&unit.flags).map_err(whole_unit)?;
