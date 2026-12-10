@@ -276,7 +276,18 @@ fn clif_text(index: &SymbolIndex, func_id: FuncId, function: &ir::Function) -> S
             .reset_user_func_name(reference, UserExternalName::new(SYMBOL_NAMESPACE, *symbol));
     }
 
-    name_symbols_in_global_values(&function.display().to_string(), &symbols)
+    let text = function.display().to_string();
+    let has_symbol_global = function
+        .global_values
+        .values()
+        .any(|global_value| matches!(global_value, ir::GlobalValueData::Symbol { .. }));
+    let mut text = if !has_symbol_global || symbols.is_empty() {
+        text
+    } else {
+        name_symbols_in_global_values(text, &symbols)
+    };
+    text.shrink_to_fit();
+    text
 }
 
 /// Cranelift prints a function reference by name (`fn0 = u0:7 sig0`) but a symbol global value
@@ -285,32 +296,53 @@ fn clif_text(index: &SymbolIndex, func_id: FuncId, function: &ir::Function) -> S
 /// whatever names it happened to meet first. This rewrites each such reference to the name
 /// itself, `u0:<symbol index>`, which the reader accepts in the same place.
 ///
-/// `symbols[n]` is the symbol index behind `userextname<n>`.
-fn name_symbols_in_global_values(text: &str, symbols: &[u32]) -> String {
+/// `symbols[n]` is the symbol index behind `userextname<n>`. Stops scanning at the first `block`
+/// header and returns `text` untouched without allocating when no preamble line needs rewriting.
+fn name_symbols_in_global_values(text: String, symbols: &[u32]) -> String {
+    use std::fmt::Write as _;
+
     const REFERENCE: &str = "userextname";
 
-    let mut named = String::with_capacity(text.len());
-    let mut in_preamble = true;
+    let mut named: Option<String> = None;
+    let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let declaration = line.trim_start();
-        in_preamble = in_preamble && !declaration.starts_with("block");
+        if declaration.starts_with("block") {
+            break;
+        }
         let is_symbol_global = declaration.starts_with("gv") && declaration.contains(" = symbol ");
-        let reference_start = line.find(REFERENCE).filter(|_| in_preamble && is_symbol_global);
-        let Some(start) = reference_start else {
-            named.push_str(line);
-            continue;
+        let reference_start = if is_symbol_global {
+            line.find(REFERENCE)
+        } else {
+            None
         };
-
-        let digits_start = start + REFERENCE.len();
-        let digits_len = line[digits_start..].bytes().take_while(u8::is_ascii_digit).count();
-        let number: usize = line[digits_start..digits_start + digits_len]
-            .parse()
-            .expect("a reference number follows `userextname`");
-        named.push_str(&line[..start]);
-        named.push_str(&format!("u{SYMBOL_NAMESPACE}:{}", symbols[number]));
-        named.push_str(&line[digits_start + digits_len..]);
+        if let Some(start) = reference_start {
+            let digits_start = start + REFERENCE.len();
+            let digits_len = line[digits_start..].bytes().take_while(u8::is_ascii_digit).count();
+            let number: usize = line[digits_start..digits_start + digits_len]
+                .parse()
+                .expect("a reference number follows `userextname`");
+            let out = named.get_or_insert_with(|| {
+                let mut buffer = String::with_capacity(text.len());
+                buffer.push_str(&text[..offset]);
+                buffer
+            });
+            out.push_str(&line[..start]);
+            let _ = write!(out, "u{SYMBOL_NAMESPACE}:{}", symbols[number]);
+            out.push_str(&line[digits_start + digits_len..]);
+        } else if let Some(out) = named.as_mut() {
+            out.push_str(line);
+        }
+        offset += line.len();
     }
-    named
+
+    match named {
+        Some(mut out) => {
+            out.push_str(&text[offset..]);
+            out
+        }
+        None => text,
+    }
 }
 
 fn data_object(
@@ -617,5 +649,42 @@ mod tests {
         let framed = frame(&unit).unwrap();
         assert_eq!(&framed[..8], &UnitIr::TAG.bytes());
         assert_eq!(unframe::<UnitIr>(&framed).unwrap(), unit);
+    }
+
+    #[test]
+    fn name_symbols_in_global_values_returns_original_buffer_when_unmodified() {
+        let original = "function u0:0() system_v {\n    sig0 = () system_v\n\nblock0:\n    ; gv0 = symbol userextname0\n    return\n}\n".to_owned();
+        let original_ptr = original.as_ptr();
+        let result = name_symbols_in_global_values(original, &[42]);
+        assert_eq!(result.as_ptr(), original_ptr, "no-rewrite path must not reallocate");
+        assert!(result.contains("; gv0 = symbol userextname0"));
+    }
+
+    #[test]
+    fn name_symbols_in_global_values_rewrites_preamble_and_preserves_body() {
+        let input = concat!(
+            "function u0:0() system_v {\n",
+            "    gv0 = symbol colocated userextname1\n",
+            "    gv1 = vmctx\n",
+            "    gv2 = symbol userextname0+4\n",
+            "\n",
+            "block0:\n",
+            "    ; gv3 = symbol userextname0\n",
+            "    return\n",
+            "}\n",
+        )
+        .to_owned();
+        let expected = concat!(
+            "function u0:0() system_v {\n",
+            "    gv0 = symbol colocated u0:99\n",
+            "    gv1 = vmctx\n",
+            "    gv2 = symbol u0:7+4\n",
+            "\n",
+            "block0:\n",
+            "    ; gv3 = symbol userextname0\n",
+            "    return\n",
+            "}\n",
+        );
+        assert_eq!(name_symbols_in_global_values(input, &[7, 99]), expected);
     }
 }
