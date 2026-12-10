@@ -544,7 +544,7 @@ enum Base {
 
 /// The bytes `[offset, offset + size)` from a base, in addresses that wrap at `width` bits.
 #[derive(Clone)]
-struct Location {
+pub(super) struct Location {
     base: Base,
     offset: i64,
     size: i64,
@@ -553,7 +553,7 @@ struct Location {
 
 impl Location {
     /// The bytes a load reads. `None` for a load this pass does not move.
-    fn read_by(func: &Function, inst: Inst) -> Option<Self> {
+    pub(super) fn read_by(func: &Function, inst: Inst) -> Option<Self> {
         match func.dfg.insts[inst] {
             InstructionData::Load { opcode, arg, offset, .. } => {
                 let size = match opcode {
@@ -570,7 +570,7 @@ impl Location {
     }
 
     /// The bytes a store writes. `None` for an instruction whose reach is not known.
-    fn written_by(func: &Function, inst: Inst) -> Option<Self> {
+    pub(super) fn written_by(func: &Function, inst: Inst) -> Option<Self> {
         match func.dfg.insts[inst] {
             InstructionData::Store { opcode, args, offset, .. } => {
                 let size = match opcode {
@@ -627,7 +627,7 @@ impl Location {
     /// Whether the two can be shown to share no byte. Two different frame slots share none when each access lies
     /// inside its slot. Otherwise only the same base with ranges that do not meet is taken as proof: two different
     /// values, or a value and a slot or a symbol, may be the same address.
-    fn apart_from(&self, other: &Self, func: &Function) -> bool {
+    pub(super) fn apart_from(&self, other: &Self, func: &Function) -> bool {
         if self.base == other.base {
             return self.clear_of(other);
         }
@@ -638,7 +638,7 @@ impl Location {
     }
 
     /// Whether the two are the same bytes: one base, one start, one size.
-    fn same_bytes(&self, other: &Self) -> bool {
+    pub(super) fn same_bytes(&self, other: &Self) -> bool {
         let comparable = self.width == other.width && (1..=64).contains(&self.width);
         if !comparable {
             return false;

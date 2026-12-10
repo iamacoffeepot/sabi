@@ -21,7 +21,7 @@
 
 use super::inline::Inlinable;
 use super::switches::{Limit, Switch, Switches};
-use super::{bounds_fold, counted_fill, hoist, loop_idiom, promote, thread, unroll, wide_compare};
+use super::{bounds_fold, counted_fill, hoist, load_cse, loop_idiom, promote, thread, unroll, wide_compare};
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -210,9 +210,11 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::WideCompare, run: wide_compare, check: Check::Verified },
     Step { switch: Switch::Promote, run: promote, check: Check::Verified },
     Step { switch: Switch::Thread, run: thread, check: Check::WithStepAfter },
+    Step { switch: Switch::LoadCseEarly, run: load_cse, check: Check::WithStepAfter },
     Step { switch: Switch::BoundsFoldEarly, run: bounds_fold, check: Check::Verified },
     Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
     Step { switch: Switch::Unroll, run: unroll, check: Check::Verified },
+    Step { switch: Switch::LoadCseLate, run: load_cse, check: Check::WithStepAfter },
     Step { switch: Switch::BoundsFoldLate, run: bounds_fold, check: Check::Verified },
     Step { switch: Switch::LoopIdiom, run: loop_idiom, check: Check::Verified },
     Step { switch: Switch::CountedFill, run: counted_fill, check: Check::Verified },
@@ -335,6 +337,19 @@ fn thread(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
         promote::promote(body.func(), unit.switches);
     }
     Ok(Change::Restructured)
+}
+
+/// Redundant load elimination and store-to-load forwarding, sharing the body's graph and dominator tree with
+/// the bounds fold right after it.
+fn load_cse(_unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let Flow { func, cfg, domtree } = body.flow();
+    let eliminated = load_cse::eliminate(func, cfg, domtree);
+    let change = if eliminated.loads > 0 {
+        Change::Rewrote
+    } else {
+        Change::Nothing
+    };
+    Ok(change)
 }
 
 /// Either run of the bounds fold, on the body's shared graph and dominator tree. A body with nothing the fold can
@@ -552,7 +567,13 @@ mod tests {
         assert_eq!(memory_accesses(&mut promoted), 0);
 
         let mut kept = body_with_a_confined_slot();
-        let without_promote = switches(&[Switch::Promote, Switch::MidEndEarly, Switch::MidEndLate]);
+        let without_promote = switches(&[
+            Switch::Promote,
+            Switch::LoadCseEarly,
+            Switch::LoadCseLate,
+            Switch::MidEndEarly,
+            Switch::MidEndLate,
+        ]);
         run(&unit(&*isa, without_promote), &mut kept).unwrap();
         assert_eq!(memory_accesses(&mut kept), 2);
     }

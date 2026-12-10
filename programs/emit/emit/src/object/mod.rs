@@ -19,6 +19,7 @@ mod initialisers;
 mod inline;
 mod leb;
 mod left;
+mod load_cse;
 mod loop_idiom;
 mod pipeline;
 mod promote;
