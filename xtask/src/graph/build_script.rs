@@ -235,14 +235,17 @@ impl Runner<'_> {
             let key_name = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
             cmd.env(key_name, "1");
         }
-        if is_target_script {
-            for (cfg_key, values) in &self.host.target_cfgs {
-                let env_name = format!("CARGO_CFG_{}", cfg_key.to_ascii_uppercase().replace('-', "_"));
-                cmd.env(env_name, values.join(","));
-            }
-            if let Some(links) = &pkg.links {
-                cmd.env("CARGO_MANIFEST_LINKS", links);
-            }
+        let script_cfgs = if is_target_script {
+            &self.host.target_cfgs
+        } else {
+            &self.host.host_cfgs
+        };
+        for (cfg_key, values) in script_cfgs {
+            let env_name = format!("CARGO_CFG_{}", cfg_key.to_ascii_uppercase().replace('-', "_"));
+            cmd.env(env_name, values.join(","));
+        }
+        if let Some(links) = &pkg.links {
+            cmd.env("CARGO_MANIFEST_LINKS", links);
         }
 
         let stdout = run_capture(&mut cmd, &format!("build.rs for {}@{}", pkg.name, pkg.version))?;

@@ -89,6 +89,7 @@ pub struct HostRustc {
     pub cargo: PathBuf,
     pub host_triple: String,
     pub sysroot: PathBuf,
+    pub host_cfgs: BTreeMap<String, Vec<String>>,
     pub target_cfgs: BTreeMap<String, Vec<String>>,
 }
 
@@ -124,22 +125,31 @@ pub fn inspect_host_rustc(rustc_override: Option<&Path>, target: &str) -> Result
     let sysroot =
         PathBuf::from(run_capture(Command::new(&rustc).args(["--print", "sysroot"]), "rustc --print sysroot")?.trim());
 
-    let cfgs_raw = run_capture(Command::new(&rustc).args(["--print=cfg", "--target", target]), "rustc --print=cfg")?;
-    let mut target_cfgs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in cfgs_raw.lines() {
+    let host_cfgs_raw =
+        run_capture(Command::new(&rustc).args(["--print=cfg", "--target", &host_triple]), "rustc --print=cfg (host)")?;
+    let target_cfgs_raw =
+        run_capture(Command::new(&rustc).args(["--print=cfg", "--target", target]), "rustc --print=cfg")?;
+    let host_cfgs = parse_print_cfg(&host_cfgs_raw);
+    let target_cfgs = parse_print_cfg(&target_cfgs_raw);
+
+    Ok(HostRustc { rustc, cargo, host_triple, sysroot, host_cfgs, target_cfgs })
+}
+
+fn parse_print_cfg(raw: &str) -> BTreeMap<String, Vec<String>> {
+    let mut cfgs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some((key, value)) = trimmed.split_once('=') {
             let unquoted = value.trim_matches('"').to_string();
-            target_cfgs.entry(key.to_string()).or_default().push(unquoted);
+            cfgs.entry(key.to_string()).or_default().push(unquoted);
         } else {
-            target_cfgs.entry(trimmed.to_string()).or_default();
+            cfgs.entry(trimmed.to_string()).or_default();
         }
     }
-
-    Ok(HostRustc { rustc, cargo, host_triple, sysroot, target_cfgs })
+    cfgs
 }
 
 /// Runs `cargo build --unit-graph` (or `cargo test --no-run --unit-graph` for [`GraphMode::Test`])
@@ -355,5 +365,13 @@ mod tests {
         assert_eq!(vars["CARGO_PKG_VERSION_PRE"], "rc.1");
         assert_eq!(vars["CARGO_PKG_AUTHORS"], "a:b");
         assert_eq!(vars["CARGO_PRIMARY_PACKAGE"], "1");
+    }
+
+    #[test]
+    fn parses_print_cfg_flags_and_values() {
+        let cfgs = parse_print_cfg("unix\ntarget_arch=\"x86_64\"\ntarget_feature=\"sse\"\ntarget_feature=\"sse2\"\n");
+        assert!(cfgs.contains_key("unix"));
+        assert_eq!(cfgs["target_arch"], vec!["x86_64"]);
+        assert_eq!(cfgs["target_feature"], vec!["sse", "sse2"]);
     }
 }

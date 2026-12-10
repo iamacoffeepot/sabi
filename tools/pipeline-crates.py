@@ -51,7 +51,7 @@ def parse_arguments():
 
 def compilations(arguments, target_dir):
     """The rustc command lines cargo ran for the target, in the order it ran them, as (variables, words)."""
-    command = ["cargo", "build", "-vv", "--color", "never", "--release", "--target", "wasm32-wasip1",
+    command = ["cargo", "build", "-vv", "-j", "1", "--color", "never", "--release", "--target", "wasm32-wasip1",
                "--target-dir", target_dir]
     for package in arguments.package:
         command += ["-p", package]
@@ -62,12 +62,26 @@ def compilations(arguments, target_dir):
     if finished.returncode != 0:
         sys.stderr.write(finished.stderr[-4000:])
         sys.exit("pipeline-crates: cargo could not build the packages with stock rustc")
+    blocks = []
+    pending = None
+    for raw_line in finished.stderr.splitlines():
+        if pending is None:
+            stripped = raw_line.lstrip()
+            if not stripped.startswith("Running `"):
+                continue
+            if stripped.rstrip().endswith("`"):
+                blocks.append(stripped.rstrip()[len("Running `"):-1])
+            else:
+                pending = stripped[len("Running `"):]
+        else:
+            if raw_line.rstrip().endswith("`"):
+                blocks.append(pending + "\n" + raw_line.rstrip()[:-1])
+                pending = None
+            else:
+                pending += "\n" + raw_line
     found = []
-    for line in finished.stderr.splitlines():
-        line = line.strip()
-        if not (line.startswith("Running `") and line.endswith("`")):
-            continue
-        words = shlex.split(line[len("Running `"):-1])
+    for block in blocks:
+        words = shlex.split(block)
         variables = {}
         while words and "=" in words[0] and not words[0].startswith("-"):
             name, value = words.pop(0).split("=", 1)
