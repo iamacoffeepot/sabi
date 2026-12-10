@@ -252,13 +252,19 @@ pub fn build_graph_json(
         flags.push(opts.target.to_string());
 
         let mut env_map = base_package_env(pkg, &cname, is_member);
+        let staged_out_virtual = format!("/{STAGED_OUT_DIR_NAME}");
         if let Some(script_out) = bs_out {
+            let host_out = script_out.out_dir.as_deref().map(|dir| dir.to_string_lossy().into_owned());
             for (env_key, env_val) in &script_out.env {
-                env_map.insert(env_key.clone(), env_val.clone());
+                let value = host_out.as_deref().map_or_else(
+                    || env_val.clone(),
+                    |prefix| rewrite_out_dir_prefix(env_val, prefix, &staged_out_virtual),
+                );
+                env_map.insert(env_key.clone(), value);
             }
         }
         if has_out {
-            env_map.insert("OUT_DIR".to_string(), format!("/{STAGED_OUT_DIR_NAME}"));
+            env_map.insert("OUT_DIR".to_string(), staged_out_virtual);
         }
 
         let mut deps_json = Vec::new();
@@ -330,6 +336,21 @@ pub fn build_graph_json(
     root_fields.push(("crates".to_string(), Value::List(crate_values)));
 
     Ok((Value::Object(root_fields), order.len()))
+}
+
+/// Rewrites host `OUT_DIR` paths emitted through `cargo:rustc-env=...` (such as `ISLE_DIR`) to the
+/// staged virtual path inside the crate's `SourceTree`.
+fn rewrite_out_dir_prefix(value: &str, host_prefix: &str, virtual_prefix: &str) -> String {
+    let trimmed_prefix = host_prefix.trim_end_matches(['/', '\\']);
+    if value == host_prefix || value == trimmed_prefix {
+        return virtual_prefix.to_string();
+    }
+    if let Some(rest) = value.strip_prefix(trimmed_prefix)
+        && (rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return format!("{virtual_prefix}{}", rest.replace('\\', "/"));
+    }
+    value.to_string()
 }
 
 #[cfg(test)]
@@ -424,5 +445,20 @@ mod tests {
         assert_eq!(test_output_filename(&lib_test, &pkg), "my_crate.test.wasm");
         assert_eq!(test_output_filename(&bin_test, &pkg), "my_crate-bin.test.wasm");
         assert_eq!(test_output_filename(&int_test, &pkg), "my_crate-smoke.test.wasm");
+    }
+
+    #[test]
+    fn rewrites_host_out_dir_env_values_to_virtual_path() {
+        let host = "/tmp/work/build-scripts/out-foo";
+        assert_eq!(rewrite_out_dir_prefix(host, host, "/_sabi_out"), "/_sabi_out");
+        assert_eq!(
+            rewrite_out_dir_prefix("/tmp/work/build-scripts/out-foo/isle_numerics.rs", host, "/_sabi_out"),
+            "/_sabi_out/isle_numerics.rs"
+        );
+        assert_eq!(
+            rewrite_out_dir_prefix("/tmp/work/build-scripts/out-foobar/x.rs", host, "/_sabi_out"),
+            "/tmp/work/build-scripts/out-foobar/x.rs"
+        );
+        assert_eq!(rewrite_out_dir_prefix("plain-value", host, "/_sabi_out"), "plain-value");
     }
 }
