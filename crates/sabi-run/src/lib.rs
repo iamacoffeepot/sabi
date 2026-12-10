@@ -42,7 +42,6 @@ use snapshot::Second;
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::time::Instant;
 
@@ -315,7 +314,6 @@ fn mount_macro_host(
     store: &Store,
     closure: &BTreeSet<Digest>,
     limits: Limits,
-    macro_error: File,
     wasi: &mut wasi::Wasi,
 ) -> Result<(), Fault> {
     if env::var_os("SABI_MACRO_INTERP").is_some_and(|value| !value.is_empty() && value != "0") {
@@ -341,10 +339,7 @@ fn mount_macro_host(
         memory_limit_bytes: limits.memory_limit_bytes.and_then(|bytes| usize::try_from(bytes).ok()),
         fuel_limit: limits.fuel,
         thread_stack_bytes: Some(engine::PROGRAM_STACK_BYTES),
-        stderr_factory: Some(Box::new(move || match macro_error.try_clone() {
-            Ok(file) => Box::new(file),
-            Err(_) => Box::new(io::sink()),
-        })),
+        stderr_factory: None,
     })
     .map_err(Fault::runner)?;
     wasi.files_mut().place_device(wasi::Files::ROOT, wasi::MACRO_HOST_PATH, Box::new(macro_host));
@@ -457,13 +452,12 @@ fn begun(store: &Store, request: &Request, begin: Begin, driven: Driven, among: 
     }
 
     // A macro program this run starts writes its standard error into the same file as the run's own.
-    let macro_error = session_error.try_clone().map_err(Fault::runner)?;
     wasi.error_for_sessions(Box::new(move || match session_error.try_clone() {
         Ok(file) => Box::new(file),
         Err(_) => Box::new(io::sink()),
     }));
 
-    mount_macro_host(store, &closure, limits, macro_error, &mut wasi)?;
+    mount_macro_host(store, &closure, limits, &mut wasi)?;
 
     let started = Instant::now();
     let snapshot = match begin {

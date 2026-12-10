@@ -26,6 +26,7 @@ const DEFAULT_THREAD_STACK_BYTES: usize = 16 << 20;
 const CHUNK_STDOUT: u8 = 0;
 const CHUNK_EXITED_OK: u8 = 1;
 const CHUNK_FAULT: u8 = 2;
+const CHUNK_STDERR: u8 = 3;
 
 /// Callback resolving a 32-byte module digest to a compiled [`wasmtime::Module`] for [`MacroHostConfig::engine`].
 pub type ModuleLoader = Box<dyn Fn([u8; 32]) -> Result<Module, String> + Send + Sync>;
@@ -46,7 +47,8 @@ pub struct MacroHostConfig {
     pub fuel_limit: Option<u64>,
     /// Optional native OS thread stack size in bytes for each nested proc-macro thread (defaults to 16 MiB).
     pub thread_stack_bytes: Option<usize>,
-    /// Optional factory for each nested proc-macro's `stderr` stream (defaults to `io::sink()`).
+    /// Optional factory for each nested proc-macro's `stderr` stream. When `None` (default), `stderr` is framed
+    /// back over `/macro-host` as `CHUNK_STDERR` chunks so `analyse.wasm` captures it into `AnalyseResult`.
     pub stderr_factory: Option<StderrFactory>,
 }
 
@@ -210,9 +212,16 @@ impl Read for PipeReader {
     }
 }
 
-struct ChunkWriter(ChannelPipe);
+struct ChunkWriter {
+    pipe: ChannelPipe,
+    tag: u8,
+}
 
 impl ChunkWriter {
+    fn new(pipe: ChannelPipe, tag: u8) -> Self {
+        Self { pipe, tag }
+    }
+
     fn push_chunk(&self, tag: u8, payload: &[u8]) -> bool {
         let Ok(len) = u32::try_from(payload.len()) else {
             return false;
@@ -221,7 +230,7 @@ impl ChunkWriter {
         frame.push(tag);
         frame.extend_from_slice(&len.to_le_bytes());
         frame.extend_from_slice(payload);
-        self.0.push(&frame)
+        self.pipe.push(&frame)
     }
 }
 
@@ -230,7 +239,7 @@ impl Write for ChunkWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.push_chunk(CHUNK_STDOUT, buf) {
+        if self.push_chunk(self.tag, buf) {
             Ok(buf.len())
         } else {
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "macro host stream closed"))
@@ -256,7 +265,7 @@ struct MacroHostStream {
 impl MacroHostStream {
     fn fail_with(&mut self, message: &str) {
         let stdout = ChannelPipe::new();
-        let writer = ChunkWriter(stdout.clone());
+        let writer = ChunkWriter::new(stdout.clone(), CHUNK_FAULT);
         let _ = writer.push_chunk(CHUNK_FAULT, message.as_bytes());
         stdout.close();
         self.state = StreamState::Failed { stdout };
@@ -274,7 +283,7 @@ impl MacroHostStream {
         let spawned =
             thread::Builder::new().name("sabi-macro-host".to_owned()).stack_size(stack_bytes).spawn(move || {
                 let outcome = run_nested_macro(&shared, &header, worker_stdin, worker_stdout.clone());
-                let writer = ChunkWriter(worker_stdout.clone());
+                let writer = ChunkWriter::new(worker_stdout.clone(), CHUNK_STDOUT);
                 match outcome {
                     Ok(()) => {
                         let _ = writer.push_chunk(CHUNK_EXITED_OK, &[]);
@@ -349,9 +358,12 @@ fn run_nested_macro(
     stdout: ChannelPipe,
 ) -> Result<(), String> {
     let module = (shared.config.load_module)(header.digest)?;
-    let stderr =
-        shared.config.stderr_factory.as_ref().map_or_else(|| Box::new(io::sink()) as Box<dyn Write + Send>, |f| f());
-    let mut wasi = Wasi::with_streams(Files::new(), PipeReader(stdin), ChunkWriter(stdout), stderr);
+    let stderr = shared
+        .config
+        .stderr_factory
+        .as_ref()
+        .map_or_else(|| Box::new(ChunkWriter::new(stdout.clone(), CHUNK_STDERR)) as Box<dyn Write + Send>, |f| f());
+    let mut wasi = Wasi::with_streams(Files::new(), PipeReader(stdin), ChunkWriter::new(stdout, CHUNK_STDOUT), stderr);
     wasi.set_env(header.environment.iter().map(|(name, value)| (name.as_str(), value.as_str())));
 
     let mut limits_builder = StoreLimitsBuilder::new();
@@ -483,5 +495,31 @@ mod tests {
         })
         .unwrap();
         assert!(StreamFactory::open(&other).is_ok());
+    }
+    #[test]
+    fn default_stderr_streams_chunk_stderr_frames() {
+        let pipe = super::ChannelPipe::new();
+        let mut stderr_writer = super::ChunkWriter::new(pipe.clone(), super::CHUNK_STDERR);
+        io::Write::write_all(&mut stderr_writer, b"debug-line\n").unwrap();
+        let mut stdout_writer = super::ChunkWriter::new(pipe.clone(), super::CHUNK_STDOUT);
+        io::Write::write_all(&mut stdout_writer, b"ok").unwrap();
+        pipe.close();
+
+        let mut buf = [0_u8; 64];
+        let mut all = Vec::new();
+        loop {
+            let n = pipe.pop_blocking(&mut buf);
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(all[0], super::CHUNK_STDERR);
+        let stderr_len = u32::from_le_bytes(all[1..5].try_into().unwrap()) as usize;
+        assert_eq!(&all[5..5 + stderr_len], b"debug-line\n");
+        let next = 5 + stderr_len;
+        assert_eq!(all[next], super::CHUNK_STDOUT);
+        let stdout_len = u32::from_le_bytes(all[next + 1..next + 5].try_into().unwrap()) as usize;
+        assert_eq!(&all[next + 5..next + 5 + stdout_len], b"ok");
     }
 }
