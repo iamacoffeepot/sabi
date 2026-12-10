@@ -127,11 +127,7 @@ struct Seen<'a> {
 /// Takes each function of the unit through the steps of `pipeline.rs` that the unit's flags and `settings` leave
 /// on, and shows `visit` each body. A unit that is not optimised has none; a function that is refused on the way
 /// is left out.
-fn each_body(
-    unit: &UnitIr,
-    settings: &[(String, String)],
-    visit: &mut dyn FnMut(Seen<'_>),
-) -> Result<(), String> {
+fn each_body(unit: &UnitIr, settings: &[(String, String)], visit: &mut dyn FnMut(Seen<'_>)) -> Result<(), String> {
     let described = |error: super::EmitError| error.to_string();
     let flags: Vec<(String, String)> = unit.flags.iter().chain(settings).cloned().collect();
     let address_type = super::address_type(&unit.target).map_err(described)?;
@@ -169,6 +165,7 @@ fn each_body(
         pointer_type,
         memset_id: symbols.global_function_id("memset"),
         memcmp_id: symbols.global_function_id("memcmp"),
+        const_data: super::const_loads::ReadOnlyData::from_unit(unit, &symbols),
     };
     let parts = promote::Parts::of(settings.switches);
     let defined: BTreeSet<u32> = prepared.iter().map(|(_, one)| one.id.as_u32()).collect();
