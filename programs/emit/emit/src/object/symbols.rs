@@ -5,7 +5,6 @@
 
 use super::EmitError;
 use crate::unit_ir::{self, SymbolKind, UnitIr};
-use clif_to_wasm::object_module::WasmObjectModule;
 use cranelift_codegen::ir::Signature;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 
@@ -71,7 +70,7 @@ impl Symbols<'_> {
 }
 
 /// Declares every symbol of the unit, in table order.
-pub(super) fn declare<'unit>(module: &mut WasmObjectModule, unit: &'unit UnitIr) -> Result<Symbols<'unit>, EmitError> {
+pub(super) fn declare<'unit, M: Module>(module: &mut M, unit: &'unit UnitIr) -> Result<Symbols<'unit>, EmitError> {
     let mut declared = Vec::with_capacity(unit.symbols.len());
     for (index, symbol) in unit.symbols.iter().enumerate() {
         let linkage = linkage(symbol.linkage);

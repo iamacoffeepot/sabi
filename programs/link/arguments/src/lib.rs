@@ -17,6 +17,8 @@ pub const OUTPUT_NAME: &str = "module.wasm";
 /// parser, and a program has one thread to give.
 pub const LINKER_WORDS: [&str; 4] = ["wild", "-flavor", "wasm", "--no-threads"];
 
+pub const ELF_LINKER_WORDS: [&str; 4] = ["wild", "-flavor", "gnu", "--no-threads"];
+
 /// The targets whose linker arguments this module knows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -24,6 +26,22 @@ pub enum Target {
     Bare,
     /// `wasm32-wasip1`: the start object and the C library arrive as native libraries.
     WasiPreview1,
+    /// `x86_64-unknown-linux-musl`: static ELF executable on Linux.
+    X86_64LinuxMusl,
+}
+
+impl Target {
+    pub fn is_elf(self) -> bool {
+        matches!(self, Self::X86_64LinuxMusl)
+    }
+
+    pub fn linker_words(self) -> &'static [&'static str] {
+        if self.is_elf() {
+            &ELF_LINKER_WORDS
+        } else {
+            &LINKER_WORDS
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +71,7 @@ impl SessionOptions {
         let target = match options.target.as_str() {
             "wasm32-unknown-unknown" => Target::Bare,
             "wasm32-wasip1" => Target::WasiPreview1,
+            "x86_64-unknown-linux-musl" => Target::X86_64LinuxMusl,
             other => return Err(format!("the link program does not know how to link for the target `{other}`")),
         };
 
@@ -124,6 +143,9 @@ pub struct LinkPlan<'input> {
 
 /// The arguments after the linker's name and flavour.
 pub fn linker_arguments(plan: &LinkPlan<'_>) -> Vec<String> {
+    if plan.session.target.is_elf() {
+        return elf_linker_arguments(plan);
+    }
     let mut arguments = Vec::new();
     let mut push = |argument: &str| arguments.push(argument.to_owned());
 
@@ -210,10 +232,165 @@ pub fn linker_arguments(plan: &LinkPlan<'_>) -> Vec<String> {
     arguments
 }
 
+/// Linker arguments for a static `x86_64-unknown-linux-musl` ELF executable.
+fn elf_linker_arguments(plan: &LinkPlan<'_>) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut push = |argument: &str| arguments.push(argument.to_owned());
+
+    push("-m");
+    push("elf_x86_64");
+    push("-static");
+    push("--eh-frame-hdr");
+    push("-z");
+    push("noexecstack");
+
+    let mut end_objects = Vec::new();
+    for name in plan.start_object_names {
+        if name.contains("crtend") || name.contains("crtn") {
+            end_objects.push(name);
+        } else {
+            push(name);
+        }
+    }
+
+    for name in plan.object_names {
+        push(name);
+    }
+
+    push("--start-group");
+    for archive in plan.named_archives {
+        if archive.whole {
+            push("--whole-archive");
+        }
+        push(&archive.name);
+        if archive.whole {
+            push("--no-whole-archive");
+        }
+    }
+    for name in plan.archive_names {
+        push(name);
+    }
+    push("--end-group");
+
+    for name in plan.missing_library_names {
+        push("-l");
+        push(name);
+    }
+
+    for name in end_objects {
+        push(name);
+    }
+
+    push("-o");
+    push(OUTPUT_NAME);
+    if !plan.session.link_dead_code {
+        push("--gc-sections");
+    }
+    match plan.session.strip {
+        Strip::None => {}
+        Strip::DebugInformation => push("--strip-debug"),
+        Strip::Symbols => push("--strip-all"),
+    }
+    for argument in &plan.directives.link_args {
+        push(argument);
+    }
+    arguments
+}
+
 /// The whole command as native rustc prints its own for `--print link-args`: every word in double quotes with
 /// Rust's debug escapes, one space between words, and a line break.
 pub fn printed_command(arguments: &[String]) -> String {
-    let words = LINKER_WORDS.iter().copied().chain(arguments.iter().map(String::as_str));
+    printed_command_for(Target::WasiPreview1, arguments)
+}
+
+pub fn printed_command_for(target: Target, arguments: &[String]) -> String {
+    let words = target.linker_words().iter().copied().chain(arguments.iter().map(String::as_str));
     let quoted: Vec<String> = words.map(|word| format!("{word:?}")).collect();
     format!("{}\n", quoted.join(" "))
+}
+
+#[cfg(test)]
+mod x86_tests {
+    use super::*;
+
+    #[test]
+    fn x86_64_linux_musl_linker_arguments_order_crt_and_group_archives() {
+        let options = Options {
+            crate_name: "demo".to_owned(),
+            crate_types: vec!["bin".to_owned()],
+            edition: "2024".to_owned(),
+            target: "x86_64-unknown-linux-musl".to_owned(),
+            cfgs: Vec::new(),
+            check_cfgs: Vec::new(),
+            lints: Vec::new(),
+            cap_lints: None,
+            codegen: Vec::new(),
+            unstable: Vec::new(),
+            unstable_features: sabi_contracts::UnstableFeatures::Stable,
+            environment: Vec::new(),
+            native_libraries: Vec::new(),
+            prints: Vec::new(),
+            explain: None,
+            version: false,
+            verbose: false,
+            help: false,
+            test: false,
+            diagnostic_width: None,
+            json: Vec::new(),
+            color: String::new(),
+            error_format: String::new(),
+            emit: Vec::new(),
+            remap_path_prefix: Vec::new(),
+            remap_path_scope: Vec::new(),
+        };
+        let session = SessionOptions::of(&options, LinkOutput::Command).expect("musl target accepted");
+        assert!(session.target.is_elf());
+        assert_eq!(session.target.linker_words(), &ELF_LINKER_WORDS);
+
+        let directives = LinkDirectives {
+            exported_symbols: Vec::new(),
+            link_args: Vec::new(),
+            native_libraries: Vec::new(),
+            linker_lints: Vec::new(),
+        };
+        let start = vec![
+            "native.0.0.crt1.o".to_owned(),
+            "native.1.0.crti.o".to_owned(),
+            "native.2.0.crtbegin.o".to_owned(),
+            "native.3.0.crtend.o".to_owned(),
+            "native.4.0.crtn.o".to_owned(),
+        ];
+        let objects = vec!["unit.0.o".to_owned()];
+        let named = vec![NamedArchive { name: "named.0.libc.a".to_owned(), whole: false }];
+        let archives = vec!["libstd-0.rlib".to_owned()];
+        let plan = LinkPlan {
+            output: LinkOutput::Command,
+            directives: &directives,
+            start_object_names: &start,
+            object_names: &objects,
+            named_archives: &named,
+            missing_library_names: &[],
+            archive_names: &archives,
+            session: &session,
+        };
+        let args = linker_arguments(&plan);
+        assert!(args.starts_with(&[
+            "-m".to_owned(),
+            "elf_x86_64".to_owned(),
+            "-static".to_owned(),
+            "--eh-frame-hdr".to_owned(),
+            "-z".to_owned(),
+            "noexecstack".to_owned(),
+            "native.0.0.crt1.o".to_owned(),
+            "native.1.0.crti.o".to_owned(),
+            "native.2.0.crtbegin.o".to_owned(),
+            "unit.0.o".to_owned(),
+            "--start-group".to_owned(),
+            "named.0.libc.a".to_owned(),
+            "libstd-0.rlib".to_owned(),
+            "--end-group".to_owned(),
+            "native.3.0.crtend.o".to_owned(),
+            "native.4.0.crtn.o".to_owned(),
+        ]));
+    }
 }

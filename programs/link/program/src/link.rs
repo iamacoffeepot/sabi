@@ -1,11 +1,11 @@
 //! Runs the linker on in-memory inputs.
 
-use sabi_link_arguments::LINKER_WORDS;
-use sabi_link_arguments::OUTPUT_NAME;
 use crate::files::ArtifactFiles;
+use sabi_link_arguments::OUTPUT_NAME;
+use sabi_link_arguments::Target;
+use sabi_link_fold::Switches;
 use std::sync::Arc;
 use std::sync::Mutex;
-use sabi_link_fold::Switches;
 
 /// What the linker said besides its output.
 pub struct Linked {
@@ -21,9 +21,15 @@ pub struct Refused {
 
 /// Links with the arguments given, which follow the linker's name and flavour. `switches` are the link's own: the
 /// passes over the linked module that it left on.
-pub fn link(files: &ArtifactFiles, arguments: &[String], switches: Switches) -> Result<Linked, Refused> {
+pub fn link(
+    files: &ArtifactFiles,
+    target: Target,
+    arguments: &[String],
+    switches: Switches,
+) -> Result<Linked, Refused> {
     // Wild falls back to running on the calling thread when it is told there are none to start.
-    let command: Vec<&str> = LINKER_WORDS.into_iter().chain(arguments.iter().map(String::as_str)).collect();
+    let command: Vec<&str> =
+        target.linker_words().iter().copied().chain(arguments.iter().map(String::as_str)).collect();
 
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let outcome = run_linker(files, &command, &warnings);
@@ -35,7 +41,14 @@ pub fn link(files: &ArtifactFiles, arguments: &[String], switches: Switches) -> 
     let mut outputs = files.take_finished_outputs();
     match (outputs.pop(), outputs.is_empty()) {
         // What the linker wrote, with identical functions folded and its numbers at their shortest.
-        (Some(module), true) => Ok(Linked { module: sabi_link_fold::folded(module, switches), warnings }),
+        (Some(module), true) => Ok(Linked {
+            module: if target.is_elf() {
+                module
+            } else {
+                sabi_link_fold::folded(module, switches)
+            },
+            warnings,
+        }),
         _ => Err(Refused { message: format!("the linker did not write exactly one `{OUTPUT_NAME}`"), warnings }),
     }
 }
