@@ -92,6 +92,342 @@ fn code(payload: &[u8]) -> Result<(Vec<u8>, usize), Refusal> {
     Ok((out, removed))
 }
 
+/// Folds constant `i32` comparisons and constant-condition `if` blocks (`i32.const 0/k; if ...`) in one single
+/// linear pass over a function body. A live arm is replaced with `block <same blocktype> ... end` so all branch
+/// depths inside it stay valid without renumbering, and `write_unwrapped` / `function_body` immediately unwraps the
+/// `block` when nothing branches to it.
+pub(crate) fn fold_const_ifs(body: &[u8]) -> Result<(Option<Vec<u8>>, usize), Refusal> {
+    let reader = FunctionBody::new(BinaryReader::new(body, 0));
+    let mut operators = reader.get_operators_reader()?;
+    let code_start = position(operators.original_position())?;
+
+    let mut ops: Vec<(usize, usize, FoldOp)> = Vec::new();
+    let mut has_candidate = false;
+    let mut const_run = 0u8;
+    while !operators.eof() {
+        let (op, start_u64) = operators.read_with_offset()?;
+        let start = position(start_u64)?;
+        let end = position(operators.original_position())?;
+        let kind = match op {
+            Operator::I32Const { value } => {
+                const_run = const_run.saturating_add(1);
+                FoldOp::I32Const(value)
+            }
+            Operator::I32Eqz => {
+                if const_run >= 1 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Eqz
+            }
+            Operator::I32Eq => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::Eq)
+            }
+            Operator::I32Ne => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::Ne)
+            }
+            Operator::I32LtS => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::LtS)
+            }
+            Operator::I32LtU => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::LtU)
+            }
+            Operator::I32GtS => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::GtS)
+            }
+            Operator::I32GtU => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::GtU)
+            }
+            Operator::I32LeS => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::LeS)
+            }
+            Operator::I32LeU => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::LeU)
+            }
+            Operator::I32GeS => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::GeS)
+            }
+            Operator::I32GeU => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::GeU)
+            }
+            Operator::I32And => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::And)
+            }
+            Operator::I32Or => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::Or)
+            }
+            Operator::I32Xor => {
+                if const_run >= 2 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::I32Cmp(CmpKind::Xor)
+            }
+            Operator::Block { .. } => {
+                const_run = 0;
+                FoldOp::Block
+            }
+            Operator::Loop { .. } => {
+                const_run = 0;
+                FoldOp::Loop
+            }
+            Operator::If { .. } => {
+                if const_run >= 1 {
+                    has_candidate = true;
+                }
+                const_run = 0;
+                FoldOp::If
+            }
+            Operator::Else => {
+                const_run = 0;
+                FoldOp::Else
+            }
+            Operator::End => {
+                const_run = 0;
+                FoldOp::End
+            }
+            Operator::Try { .. } | Operator::TryTable { .. } | Operator::Delegate { .. } => {
+                return Ok((None, 0));
+            }
+            _ => {
+                const_run = 0;
+                FoldOp::Other
+            }
+        };
+        ops.push((start, end, kind));
+    }
+
+    if !has_candidate {
+        return Ok((None, 0));
+    }
+
+    // Match every If with its optional Else index and End index.
+    let mut stack: Vec<(usize, bool, Option<usize>)> = Vec::new();
+    let mut if_match: Vec<Option<(Option<usize>, usize)>> = vec![None; ops.len()];
+    for (idx, &(_, _, kind)) in ops.iter().enumerate() {
+        match kind {
+            FoldOp::Block | FoldOp::Loop => stack.push((idx, false, None)),
+            FoldOp::If => stack.push((idx, true, None)),
+            FoldOp::Else => {
+                if let Some(top) = stack.last_mut() {
+                    top.2 = Some(idx);
+                }
+            }
+            FoldOp::End => {
+                if let Some((open_idx, is_if, else_idx)) = stack.pop()
+                    && is_if
+                {
+                    if_match[open_idx] = Some((else_idx, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(body.len());
+    out.extend_from_slice(&body[..code_start]);
+    let mut pending_consts: Vec<(usize, i32)> = Vec::new();
+    // When a folded `cond != 0` `if` had an `else`, reaching `else_idx` jumps straight to `end_idx` (emitting `end`).
+    let mut skip_else_to_end: Vec<(usize, usize)> = Vec::new();
+    let mut folded = 0usize;
+    let mut i = 0usize;
+    while i < ops.len() {
+        if let Some(&(else_idx, end_idx)) = skip_else_to_end.last()
+            && i == else_idx
+        {
+            skip_else_to_end.pop();
+            pending_consts.clear();
+            out.push(0x0b);
+            i = end_idx + 1;
+            continue;
+        }
+
+        let (start, end, kind) = ops[i];
+        match kind {
+            FoldOp::I32Const(val) => {
+                let pos = out.len();
+                out.extend_from_slice(&body[start..end]);
+                pending_consts.push((pos, val));
+                i += 1;
+            }
+            FoldOp::I32Eqz => {
+                if let Some((pos, a)) = pending_consts.pop() {
+                    let res = i32::from(a == 0);
+                    out.truncate(pos);
+                    out.push(0x41);
+                    leb::write_signed(&mut out, i64::from(res));
+                    pending_consts.push((pos, res));
+                    folded += 1;
+                } else {
+                    pending_consts.clear();
+                    out.extend_from_slice(&body[start..end]);
+                }
+                i += 1;
+            }
+            FoldOp::I32Cmp(cmp) => {
+                if pending_consts.len() >= 2 {
+                    let (_, b) = pending_consts.pop().expect("len >= 2");
+                    let (pos, a) = pending_consts.pop().expect("len >= 1");
+                    let res = cmp.eval(a, b);
+                    out.truncate(pos);
+                    out.push(0x41);
+                    leb::write_signed(&mut out, i64::from(res));
+                    pending_consts.push((pos, res));
+                    folded += 1;
+                } else {
+                    pending_consts.clear();
+                    out.extend_from_slice(&body[start..end]);
+                }
+                i += 1;
+            }
+            FoldOp::If => {
+                if let Some((pos, cond)) = pending_consts.pop()
+                    && let Some((else_idx, end_idx)) = if_match[i]
+                {
+                    let blocktype_bytes = &body[start + 1..end];
+                    if cond == 0 && else_idx.is_none() && blocktype_bytes != [0x40] {
+                        pending_consts.clear();
+                        out.extend_from_slice(&body[start..end]);
+                        i += 1;
+                        continue;
+                    }
+                    out.truncate(pos);
+                    pending_consts.clear();
+                    if cond != 0 {
+                        out.push(0x02);
+                        out.extend_from_slice(blocktype_bytes);
+                        if let Some(e) = else_idx {
+                            skip_else_to_end.push((e, end_idx));
+                        }
+                        folded += 1;
+                        i += 1;
+                    } else if let Some(e) = else_idx {
+                        out.push(0x02);
+                        out.extend_from_slice(blocktype_bytes);
+                        folded += 1;
+                        i = e + 1;
+                    } else {
+                        folded += 1;
+                        i = end_idx + 1;
+                    }
+                } else {
+                    pending_consts.clear();
+                    out.extend_from_slice(&body[start..end]);
+                    i += 1;
+                }
+            }
+            _ => {
+                pending_consts.clear();
+                out.extend_from_slice(&body[start..end]);
+                i += 1;
+            }
+        }
+    }
+
+    if folded == 0 {
+        return Ok((None, 0));
+    }
+    Ok((Some(out), folded))
+}
+
+#[derive(Clone, Copy)]
+enum FoldOp {
+    I32Const(i32),
+    I32Eqz,
+    I32Cmp(CmpKind),
+    Block,
+    Loop,
+    If,
+    Else,
+    End,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum CmpKind {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+    And,
+    Or,
+    Xor,
+}
+
+impl CmpKind {
+    fn eval(self, a: i32, b: i32) -> i32 {
+        match self {
+            Self::Eq => i32::from(a == b),
+            Self::Ne => i32::from(a != b),
+            Self::LtS => i32::from(a < b),
+            Self::LtU => i32::from(a.cast_unsigned() < b.cast_unsigned()),
+            Self::GtS => i32::from(a > b),
+            Self::GtU => i32::from(a.cast_unsigned() > b.cast_unsigned()),
+            Self::LeS => i32::from(a <= b),
+            Self::LeU => i32::from(a.cast_unsigned() <= b.cast_unsigned()),
+            Self::GeS => i32::from(a >= b),
+            Self::GeU => i32::from(a.cast_unsigned() >= b.cast_unsigned()),
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::Xor => a ^ b,
+        }
+    }
+}
+
 /// What opened a frame of the control stack.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Opener {
@@ -431,5 +767,31 @@ mod tests {
         parts.push((sections::CUSTOM, labels));
 
         assert!(unwrapped(&sections::write_module(&parts)).is_err());
+    }
+
+    #[test]
+    fn fold_const_ifs_collapses_nested_and_compared_branches() {
+        // i32.const 8; i32.const 8; i32.eq; if (result i32) { i32.const 0; if { nop } end; i32.const 7 } else { i32.const 9 } end; end
+        let body = [
+            0x00, // 0 locals
+            0x41, 0x08, // i32.const 8
+            0x41, 0x08, // i32.const 8
+            0x46, // i32.eq
+            0x04, 0x7f, // if (result i32)
+            0x41, 0x00, // i32.const 0
+            0x04, 0x40, // if (empty)
+            0x01, // nop
+            0x0b, // end inner if
+            0x41, 0x07, // i32.const 7
+            0x05, // else
+            0x41, 0x09, // i32.const 9
+            0x0b, // end outer if
+            0x0b, // end func
+        ];
+        let (folded, count) = fold_const_ifs(&body).unwrap();
+        assert_eq!(count, 3);
+        let folded = folded.expect("folded body");
+        let after = unwrapped(&module(&folded, true)).unwrap().expect("block unwrapped");
+        assert_eq!(body_of(&after), [0x00, 0x41, 0x07, 0x0b]);
     }
 }

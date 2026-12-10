@@ -127,6 +127,9 @@ enum OpKind {
     End,
     Unreachable,
     Return,
+    Branch,
+    I32Const(i32),
+    I32ConstOp,
     LocalGet(u32),
     LocalSet(u32),
     LocalTee(u32),
@@ -137,6 +140,10 @@ enum OpKind {
 struct Callee {
     sig: FuncSig,
     extra_locals: Vec<ValType>,
+    /// Whether each extra local may be read before being unconditionally written at function entry.
+    needs_zero_init: Vec<bool>,
+    /// Whether each parameter local is ever written inside `inner_ops`.
+    param_mutated: Vec<bool>,
     bytes: Vec<u8>,
     /// Instructions strictly before the function's closing `end`.
     inner_ops: Vec<ParsedOp>,
@@ -427,6 +434,22 @@ fn parse_ops(bytes: &[u8], code_start: usize) -> Result<Option<Vec<ParsedOp>>, R
             Operator::End => OpKind::End,
             Operator::Unreachable => OpKind::Unreachable,
             Operator::Return => OpKind::Return,
+            Operator::Br { .. } | Operator::BrIf { .. } | Operator::BrTable { .. } => OpKind::Branch,
+            Operator::I32Const { value } => OpKind::I32Const(value),
+            Operator::I32Eqz
+            | Operator::I32Eq
+            | Operator::I32Ne
+            | Operator::I32LtS
+            | Operator::I32LtU
+            | Operator::I32GtS
+            | Operator::I32GtU
+            | Operator::I32LeS
+            | Operator::I32LeU
+            | Operator::I32GeS
+            | Operator::I32GeU
+            | Operator::I32And
+            | Operator::I32Or
+            | Operator::I32Xor => OpKind::I32ConstOp,
             Operator::LocalGet { local_index } => OpKind::LocalGet(local_index),
             Operator::LocalSet { local_index } => OpKind::LocalSet(local_index),
             Operator::LocalTee { local_index } => OpKind::LocalTee(local_index),
@@ -512,7 +535,60 @@ fn analyse_callee(
         return Ok(None);
     };
 
-    Ok(Some(Callee { sig: sig.clone(), extra_locals, bytes: bytes.to_vec(), inner_ops: ops, code_bytes, tier, moves }))
+    let params_len = sig.params.len();
+    let mut param_mutated = vec![false; params_len];
+    for op in &ops {
+        if let OpKind::LocalSet(idx) | OpKind::LocalTee(idx) = op.kind
+            && (idx as usize) < params_len
+        {
+            param_mutated[idx as usize] = true;
+        }
+    }
+
+    let mut needs_zero_init = vec![true; extra_locals.len()];
+    let mut seen_read = vec![false; extra_locals.len()];
+    for op in &ops {
+        match op.kind {
+            OpKind::Block
+            | OpKind::Loop
+            | OpKind::If
+            | OpKind::Else
+            | OpKind::End
+            | OpKind::Branch
+            | OpKind::Return
+            | OpKind::Unreachable => {
+                break;
+            }
+            OpKind::LocalGet(idx) => {
+                if let Some(j) = (idx as usize).checked_sub(params_len)
+                    && j < seen_read.len()
+                {
+                    seen_read[j] = true;
+                }
+            }
+            OpKind::LocalSet(idx) | OpKind::LocalTee(idx) => {
+                if let Some(j) = (idx as usize).checked_sub(params_len)
+                    && j < needs_zero_init.len()
+                    && !seen_read[j]
+                {
+                    needs_zero_init[j] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Some(Callee {
+        sig: sig.clone(),
+        extra_locals,
+        needs_zero_init,
+        param_mutated,
+        bytes: bytes.to_vec(),
+        inner_ops: ops,
+        code_bytes,
+        tier,
+        moves,
+    }))
 }
 
 fn inline_into_caller(
@@ -531,6 +607,7 @@ fn inline_into_caller(
     };
 
     let mut out_code = Vec::with_capacity(bytes.len() - code_start);
+    let mut trailing_i32_consts: Vec<(usize, i32)> = Vec::new();
     let mut block_is_loop: Vec<bool> = Vec::new();
     let mut loop_depth: u32 = 0;
     let mut dead_at_depth: Option<usize> = None;
@@ -539,9 +616,18 @@ fn inline_into_caller(
     let mut moved_bytes = 0usize;
     let mut added_locals = 0usize;
     let mut changed = false;
+    let mut may_fold_consts = false;
 
     for (op_index, op) in ops.iter().enumerate() {
+        if !matches!(op.kind, OpKind::I32Const(_) | OpKind::Call(_)) {
+            trailing_i32_consts.clear();
+        }
         match op.kind {
+            OpKind::I32Const(val) => {
+                let start_pos = out_code.len();
+                out_code.extend_from_slice(&bytes[op.start..op.end]);
+                trailing_i32_consts.push((start_pos, val));
+            }
             OpKind::Block | OpKind::If => {
                 block_is_loop.push(false);
                 out_code.extend_from_slice(&bytes[op.start..op.end]);
@@ -590,7 +676,17 @@ fn inline_into_caller(
                     None => Take::Left,
                 };
                 if let (Take::Spliced | Take::Moved | Take::Dropped, Some(callee)) = (take, callee) {
-                    emit_inlined_call(callee, caller_params, &mut caller_locals, &mut out_code);
+                    if emit_inlined_call(
+                        callee,
+                        loop_depth,
+                        caller_params,
+                        &mut caller_locals,
+                        &mut trailing_i32_consts,
+                        &mut out_code,
+                    ) {
+                        may_fold_consts = true;
+                    }
+                    trailing_i32_consts.clear();
                     match take {
                         Take::Moved => moved_bytes += callee.code_bytes,
                         Take::Spliced => added_bytes += callee.code_bytes,
@@ -601,6 +697,7 @@ fn inline_into_caller(
                     }
                     changed = true;
                 } else {
+                    trailing_i32_consts.clear();
                     out_code.extend_from_slice(&bytes[op.start..op.end]);
                 }
             }
@@ -616,6 +713,9 @@ fn inline_into_caller(
 
     let mut body = encode_locals(&caller_locals);
     body.extend_from_slice(&out_code);
+    if may_fold_consts && let (Some(folded), _) = crate::blocks::fold_const_ifs(&body)? {
+        body = folded;
+    }
     Ok(Some(body))
 }
 
@@ -657,30 +757,63 @@ fn taken_as(
     }
 }
 
-fn emit_inlined_call(callee: &Callee, caller_params: usize, caller_locals: &mut Vec<ValType>, out: &mut Vec<u8>) {
+fn emit_inlined_call(
+    callee: &Callee,
+    loop_depth: u32,
+    caller_params: usize,
+    caller_locals: &mut Vec<ValType>,
+    trailing_i32_consts: &mut Vec<(usize, i32)>,
+    out: &mut Vec<u8>,
+) -> bool {
     if callee.tier == Tier::EmptyVoid {
         for _ in 0..callee.sig.params.len() {
-            out.push(0x1a); // drop
+            if let Some((start_pos, _)) = trailing_i32_consts.pop() {
+                out.truncate(start_pos);
+            } else {
+                out.push(0x1a); // drop
+            }
         }
-        return;
+        return false;
+    }
+
+    let params_len = callee.sig.params.len();
+    let mut const_params: Vec<Option<i32>> = vec![None; params_len];
+    for i in (0..params_len).rev() {
+        if callee.sig.params[i] == ValType::I32
+            && !callee.param_mutated[i]
+            && let Some((start_pos, val)) = trailing_i32_consts.pop()
+        {
+            out.truncate(start_pos);
+            const_params[i] = Some(val);
+        } else {
+            break;
+        }
     }
 
     let base = (caller_params + caller_locals.len()) as u32;
-    let params_len = callee.sig.params.len() as u32;
+    let params_len_u32 = params_len as u32;
     caller_locals.extend_from_slice(&callee.sig.params);
     caller_locals.extend_from_slice(&callee.extra_locals);
 
-    // Pop call arguments into the callee's parameter locals in reverse stack order.
+    // Pop remaining (non-constant) call arguments into the callee's parameter locals in reverse stack order.
     for i in (0..params_len).rev() {
+        if const_params[i].is_some() {
+            continue;
+        }
         out.push(0x21); // local.set
-        leb::write_unsigned(out, u64::from(base + i));
+        leb::write_unsigned(out, u64::from(base + i as u32));
     }
 
-    // Zero-initialise the callee's own locals so repeated loop iterations never observe stale values.
-    for (j, &ty) in callee.extra_locals.iter().enumerate() {
-        emit_zero_const(ty, out);
-        out.push(0x21); // local.set
-        leb::write_unsigned(out, u64::from(base + params_len + j as u32));
+    // Zero-initialise only extra locals that can be observed across loop iterations before being overwritten.
+    if loop_depth > 0 {
+        for (j, &ty) in callee.extra_locals.iter().enumerate() {
+            if !callee.needs_zero_init[j] {
+                continue;
+            }
+            emit_zero_const(ty, out);
+            out.push(0x21); // local.set
+            leb::write_unsigned(out, u64::from(base + params_len_u32 + j as u32));
+        }
     }
 
     // Wrap the callee body in `block <result> ... end` so `return` and outer `br` land cleanly after the call.
@@ -693,39 +826,74 @@ fn emit_inlined_call(callee: &Callee, caller_params: usize, caller_locals: &mut 
     out.push(block_type);
 
     let mut rel_depth: u32 = 0;
+    let mut const_run: u8 = 0;
+    let mut emitted_fold_site = false;
     for op in &callee.inner_ops {
         match op.kind {
-            OpKind::Block | OpKind::Loop | OpKind::If => {
+            OpKind::Block | OpKind::Loop => {
+                const_run = 0;
                 rel_depth += 1;
                 out.extend_from_slice(&callee.bytes[op.start..op.end]);
             }
+            OpKind::If => {
+                if const_run >= 1 {
+                    emitted_fold_site = true;
+                }
+                const_run = 0;
+                rel_depth += 1;
+                out.extend_from_slice(&callee.bytes[op.start..op.end]);
+            }
+            OpKind::I32Const(_) => {
+                const_run = const_run.saturating_add(1);
+                out.extend_from_slice(&callee.bytes[op.start..op.end]);
+            }
+            OpKind::I32ConstOp => {
+                if const_run >= 1 {
+                    emitted_fold_site = true;
+                }
+                const_run = 0;
+                out.extend_from_slice(&callee.bytes[op.start..op.end]);
+            }
             OpKind::End => {
+                const_run = 0;
                 rel_depth -= 1;
                 out.extend_from_slice(&callee.bytes[op.start..op.end]);
             }
             OpKind::LocalGet(idx) => {
-                out.push(0x20);
-                leb::write_unsigned(out, u64::from(base + idx));
+                if let Some(&Some(val)) = const_params.get(idx as usize) {
+                    const_run = const_run.saturating_add(1);
+                    out.push(0x41);
+                    leb::write_signed(out, i64::from(val));
+                } else {
+                    const_run = 0;
+                    out.push(0x20);
+                    leb::write_unsigned(out, u64::from(base + idx));
+                }
             }
             OpKind::LocalSet(idx) => {
+                const_run = 0;
                 out.push(0x21);
                 leb::write_unsigned(out, u64::from(base + idx));
             }
             OpKind::LocalTee(idx) => {
+                const_run = 0;
                 out.push(0x22);
                 leb::write_unsigned(out, u64::from(base + idx));
             }
             OpKind::Return => {
+                const_run = 0;
                 out.push(0x0c); // br
                 leb::write_unsigned(out, u64::from(rel_depth));
             }
             _ => {
+                const_run = 0;
                 out.extend_from_slice(&callee.bytes[op.start..op.end]);
             }
         }
     }
 
     out.push(0x0b); // end
+    emitted_fold_site
 }
 
 fn emit_zero_const(ty: ValType, out: &mut Vec<u8>) {
@@ -977,5 +1145,67 @@ mod tests {
         ]);
         assert!(Validator::new().validate_all(&module).is_ok());
         assert!(optimized(&module).unwrap().is_none());
+    }
+
+    #[test]
+    fn constant_arg_substitution_folds_branch_and_skips_non_loop_zero_init() {
+        // Callee (func 0): (i32) -> i32, 1 extra i32 local; if param0 { 42 } else { 99 }
+        // Caller (func 1, exported): () -> i32; i32.const 1; call 0
+        let callee_body = [
+            0x01, 0x01, 0x7f, // 1 local i32
+            0x20, 0x00, // local.get 0
+            0x04, 0x7f, // if (result i32)
+            0x41, 0x2a, // i32.const 42
+            0x05, // else
+            0x41, 0xe3, 0x00, // i32.const 99
+            0x0b, // end if
+            0x21, 0x01, // local.set 1
+            0x20, 0x01, // local.get 1
+            0x0b, // end func
+        ];
+        let caller_body = [
+            0x00, // 0 locals
+            0x41, 0x01, // i32.const 1
+            0x10, 0x00, // call 0
+            0x0b, // end func
+        ];
+        let mut types = vec![0x02];
+        types.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]); // type 0: (i32) -> i32
+        types.extend_from_slice(&[0x60, 0x00, 0x01, 0x7f]); // type 1: () -> i32
+        let funcs = vec![0x02, 0x00, 0x01];
+        let mut exports = vec![0x01];
+        exports.extend_from_slice(&[0x04, b'm', b'a', b'i', b'n', 0x00, 0x01]);
+        let mut code = vec![0x02];
+        leb::write_sized(&mut code, &callee_body);
+        leb::write_sized(&mut code, &caller_body);
+        let module = crate::sections::write_module(&[
+            (1, types),
+            (crate::sections::FUNCTION, funcs),
+            (crate::sections::EXPORT, exports),
+            (crate::sections::CODE, code),
+        ]);
+        let rewritten = optimized(&module).unwrap().expect("callee inlined");
+        // Verify valid WASM and that the dead `99` else branch and non-loop zero-init are gone.
+        Validator::new_with_features(WasmFeatures::default()).validate_all(&rewritten).unwrap();
+        let code_sec =
+            crate::sections::sections(&rewritten).unwrap().into_iter().find(|s| s.id == crate::sections::CODE).unwrap();
+        let mut at = 0usize;
+        let count = leb::read_index(code_sec.payload, &mut at).unwrap();
+        assert_eq!(count, 1, "single-call callee should be removed after inlining");
+        let size = leb::read_index(code_sec.payload, &mut at).unwrap() as usize;
+        let caller_after = &code_sec.payload[at..at + size];
+        let ops: Vec<Operator<'_>> = FunctionBody::new(BinaryReader::new(caller_after, 0))
+            .get_operators_reader()
+            .unwrap()
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!ops.iter().any(|op| matches!(op, Operator::If { .. })), "constant if should have folded: {ops:?}");
+        assert!(ops.iter().any(|op| matches!(op, Operator::I32Const { value: 42 })), "then arm kept: {ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Operator::I32Const { value: 99 })), "dead else dropped: {ops:?}");
+        assert!(
+            !ops.iter().any(|op| matches!(op, Operator::I32Const { value: 0 })),
+            "non-loop zero-init skipped: {ops:?}"
+        );
     }
 }
