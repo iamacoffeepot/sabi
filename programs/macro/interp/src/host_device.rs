@@ -21,6 +21,7 @@ const MAGIC: &[u8; 4] = b"SMH1";
 const CHUNK_STDOUT: u8 = 0;
 const CHUNK_EXITED_OK: u8 = 1;
 const CHUNK_FAULT: u8 = 2;
+const CHUNK_STDERR: u8 = 3;
 
 /// Whether the host mounted `/macro-host` for native proc-macro execution.
 #[must_use]
@@ -105,6 +106,12 @@ impl Read for ChunkReader {
                 CHUNK_STDOUT => {
                     self.pending = payload;
                     self.offset = 0;
+                }
+                CHUNK_STDERR => {
+                    if !payload.is_empty() {
+                        let _ = io::stderr().write_all(&payload);
+                        let _ = io::stderr().flush();
+                    }
                 }
                 CHUNK_EXITED_OK => {
                     *self.outcome.borrow_mut() = Some(Ok(()));
