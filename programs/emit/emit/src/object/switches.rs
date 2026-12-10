@@ -143,6 +143,10 @@ switches! {
     /// join goes once the join is threaded apart. Off unless named: over jaq it adds 1.2% to this program's work
     /// and moves the tree's instructions by 0.01% and jaq's by none.
     ThreadPromote => "thread_promote" off,
+    /// Redundant load elimination before the early bounds fold (`load_cse.rs`).
+    LoadCseEarly => "load_cse_early",
+    /// Redundant load elimination before the late bounds fold (`load_cse.rs`).
+    LoadCseLate => "load_cse_late",
     /// The bounds fold's run before the mid-end (`bounds_fold.rs`).
     BoundsFoldEarly => "bounds_fold_early",
     /// Cranelift's mid-end, the run between the two bounds folds.
