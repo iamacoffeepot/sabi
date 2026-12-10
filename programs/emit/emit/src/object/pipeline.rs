@@ -21,7 +21,10 @@
 
 use super::inline::Inlinable;
 use super::switches::{Limit, Switch, Switches};
-use super::{bounds_fold, counted_fill, hoist, load_cse, loop_idiom, promote, thread, unroll, wide_compare};
+use super::{
+    bounds_fold, const_loads, counted_fill, hoist, load_cse, loop_idiom, narrow_i128, promote, thread, unroll,
+    wide_compare,
+};
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -49,6 +52,8 @@ pub(super) struct Unit<'a> {
     /// The unit's own `memcmp`, when it has one that is not local: the function a wide compare replaces calls
     /// of. Fixed when the unit's symbols are declared; `None` says the unit has none, and so no such call.
     pub(super) memcmp_id: Option<FuncId>,
+    /// Unit-local read-only data objects eligible for constant load folding.
+    pub(super) const_data: const_loads::ReadOnlyData<'a>,
 }
 
 /// Whether the control-flow graph and dominator tree a body holds, or its loop nest, describe it as it now is.
@@ -208,10 +213,13 @@ struct Step {
 const STEPS: &[Step] = &[
     Step { switch: Switch::Inline, run: inline, check: Check::Verified },
     Step { switch: Switch::WideCompare, run: wide_compare, check: Check::Verified },
+    Step { switch: Switch::NarrowI128Memory, run: narrow_i128_memory, check: Check::WithStepAfter },
     Step { switch: Switch::Promote, run: promote, check: Check::Verified },
     Step { switch: Switch::Thread, run: thread, check: Check::WithStepAfter },
+    Step { switch: Switch::ConstLoads, run: const_loads, check: Check::WithStepAfter },
     Step { switch: Switch::LoadCseEarly, run: load_cse, check: Check::WithStepAfter },
     Step { switch: Switch::BoundsFoldEarly, run: bounds_fold, check: Check::Verified },
+    Step { switch: Switch::NarrowI128, run: narrow_i128, check: Check::WithStepAfter },
     Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
     Step { switch: Switch::Unroll, run: unroll, check: Check::Verified },
     Step { switch: Switch::LoadCseLate, run: load_cse, check: Check::WithStepAfter },
@@ -355,6 +363,37 @@ fn load_cse(_unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 /// Either run of the bounds fold, on the body's shared graph and dominator tree. A body with nothing the fold can
 /// rewrite is left before they are computed. A fold that turned a branch into a jump can leave blocks nothing
 /// reaches, which are removed here, with the analyses computed again for what is left.
+fn const_loads(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let rewritten = const_loads::fold(body.func(), &unit.const_data, unit.pointer_type);
+    Ok(if rewritten.any() {
+        Change::Rewrote
+    } else {
+        Change::Nothing
+    })
+}
+
+fn narrow_i128_memory(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let rewritten = narrow_i128::split_memory(body.func());
+    Ok(if rewritten.any() {
+        Change::Rewrote
+    } else {
+        Change::Nothing
+    })
+}
+
+fn narrow_i128(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    if !narrow_i128::has_i128(body.func()) {
+        return Ok(Change::Nothing);
+    }
+    let flow = body.flow();
+    let rewritten = narrow_i128::rewrite(flow.func, flow.domtree);
+    Ok(if rewritten.any() {
+        Change::Rewrote
+    } else {
+        Change::Nothing
+    })
+}
+
 fn bounds_fold(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     if !bounds_fold::holds_a_test(body.func()) {
         return Ok(Change::Nothing);
@@ -513,7 +552,15 @@ mod tests {
 
     fn unit(isa: &dyn TargetIsa, switches: Switches) -> Unit<'_> {
         let inlinable = Inlinable::of(std::iter::empty(), &Default::default(), isa.flags(), switches);
-        Unit { isa, switches, inlinable, pointer_type: types::I32, memset_id: None, memcmp_id: None }
+        Unit {
+            isa,
+            switches,
+            inlinable,
+            pointer_type: types::I32,
+            memset_id: None,
+            memcmp_id: None,
+            const_data: const_loads::ReadOnlyData::default(),
+        }
     }
 
     fn switches(off: &[Switch]) -> Switches {

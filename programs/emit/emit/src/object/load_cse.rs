@@ -103,7 +103,7 @@ fn entry_state(
                     entry.value == candidate.value
                         && entry.opcode == candidate.opcode
                         && entry.result_type == candidate.result_type
-                        && entry.flags == candidate.flags
+                        && entry.flags.explicit_endianness() == candidate.flags.explicit_endianness()
                         && entry.location.same_bytes(&candidate.location)
                 })
             })
@@ -130,7 +130,7 @@ fn process_inst(func: &mut Function, inst: Inst, available: &mut Vec<Available>,
             if let Some(hit) = available.iter().find(|entry| {
                 entry.opcode == opcode
                     && entry.result_type == result_type
-                    && entry.flags == mem_flags
+                    && entry.flags.explicit_endianness() == mem_flags.explicit_endianness()
                     && entry.location.same_bytes(&location)
             }) {
                 let replacement = func.dfg.resolve_aliases(hit.value);
@@ -292,5 +292,21 @@ mod tests {
             }");
         assert_eq!(eliminated.loads, 0);
         assert_eq!(load_count(&func), 2);
+    }
+    #[test]
+    fn forwards_store_to_load_across_alignment_flag_difference() {
+        let text = "function u0:0(i32, i64) -> i64 system_v {
+        block0(v0: i32, v1: i64):
+            store notrap aligned v1, v0
+            v2 = load.i64 notrap v0
+            return v2
+        }";
+        let mut func = cranelift_reader::parse_functions(text).unwrap().pop().unwrap();
+        let cfg = ControlFlowGraph::with_function(&func);
+        let domtree = DominatorTree::with_function(&func, &cfg);
+        let res = eliminate(&mut func, &cfg, &domtree);
+        assert_eq!(res.loads, 1);
+        let ir = func.display().to_string();
+        assert!(!ir.contains("load.i64"), "ir:\n{ir}");
     }
 }

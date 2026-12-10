@@ -8,6 +8,7 @@
 //! (`switches.rs`).
 
 mod bounds_fold;
+mod const_loads;
 mod counted_fill;
 mod custom_section;
 mod data;
@@ -21,6 +22,7 @@ mod leb;
 mod left;
 mod load_cse;
 mod loop_idiom;
+mod narrow_i128;
 mod pipeline;
 mod promote;
 mod sections;
@@ -109,6 +111,7 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
             pointer_type,
             memset_id: symbols.global_function_id("memset"),
             memcmp_id: symbols.global_function_id("memcmp"),
+            const_data: const_loads::ReadOnlyData::from_unit(unit, &symbols),
         })),
         false => Optimisation::Off,
     };

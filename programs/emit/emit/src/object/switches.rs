@@ -143,12 +143,18 @@ switches! {
     /// join goes once the join is threaded apart. Off unless named: over jaq it adds 1.2% to this program's work
     /// and moves the tree's instructions by 0.01% and jaq's by none.
     ThreadPromote => "thread_promote" off,
+    /// Constant folding of loads from unit-local read-only data before optimisation (`const_loads.rs`).
+    ConstLoads => "const_loads",
     /// Redundant load elimination before the early bounds fold (`load_cse.rs`).
     LoadCseEarly => "load_cse_early",
     /// Redundant load elimination before the late bounds fold (`load_cse.rs`).
     LoadCseLate => "load_cse_late",
     /// The bounds fold's run before the mid-end (`bounds_fold.rs`).
     BoundsFoldEarly => "bounds_fold_early",
+    /// Pre-promote splitting of `load.i128`/`store.i128` into `i64` pairs (`narrow_i128.rs`).
+    NarrowI128Memory => "narrow_i128_memory",
+    /// Pre-mid-end lowering of `i128` shifts, multiplies, and split ops into `i64` pairs (`narrow_i128.rs`).
+    NarrowI128 => "narrow_i128",
     /// Cranelift's mid-end, the run between the two bounds folds.
     MidEndEarly => "mid_end_early",
     /// The bounds fold's run after the mid-end.
