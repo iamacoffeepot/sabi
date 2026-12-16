@@ -17,6 +17,7 @@
 pub mod calls;
 mod device;
 mod errno;
+pub mod expansion;
 mod files;
 mod fixed;
 #[cfg(feature = "wasmtime")]

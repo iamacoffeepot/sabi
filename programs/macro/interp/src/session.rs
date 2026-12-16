@@ -13,10 +13,11 @@ use std::sync::Arc;
 use sabi_macro_abi::step::{MacroStep, TokensRequest, frame};
 use crate::framing::{Conversation, MacroFault};
 use sabi_macro_relay::host::{Fault, MacroProgram, Session};
+use sabi_wasi::expansion::{self, EXPANSION_FUEL};
 use sabi_wasi::{Files, Wasi};
 use wasmi::{Linker, Module};
 
-use crate::instance::{self, EXPANSION_FUEL, Ran, Running, Stopped};
+use crate::instance::{self, Ran, Running, Stopped};
 use crate::lowered;
 use crate::pipes::Pipe;
 use crate::preview1::{self, World};
@@ -130,11 +131,9 @@ impl InterpretedSession {
         let running = &self.running;
         let mut stopped = || match running.borrow().stopped() {
             Some(Stopped::Exited(0)) => Ok(()),
-            Some(Stopped::Exited(status)) => Err(MacroFault::Ended(format!("it exited with status {status}"))),
+            Some(Stopped::Exited(status)) => Err(MacroFault::Ended(expansion::exited(*status))),
             Some(Stopped::Trapped(reason)) => Err(MacroFault::Ended(reason.clone())),
-            Some(Stopped::OutOfFuel(fuel)) => Err(MacroFault::Ended(format!(
-                "the macro did not end within {fuel} units of the interpreter's fuel and was stopped (native rustc sets no limit)"
-            ))),
+            Some(Stopped::OutOfFuel(fuel)) => Err(MacroFault::Ended(expansion::out_of_fuel(*fuel))),
             None => Err(MacroFault::Ended("it has not stopped".to_string())),
         };
 

@@ -9,14 +9,14 @@
 use crate::device::{HostStream, StreamFactory};
 use crate::errno::Errno;
 use crate::files::Files;
-use crate::{Exit, Wasi};
+use crate::{Exit, Wasi, expansion};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::str;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use wasmtime::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
 
 const MAGIC: &[u8; 4] = b"SMH1";
 const HEADER_PREFIX_BYTES: usize = 4 + 32 + 4;
@@ -389,17 +389,25 @@ fn run_nested_macro(
 
     match start.call(&mut store, ()) {
         Ok(()) => Ok(()),
-        Err(error) => error.downcast_ref::<Exit>().map_or_else(
-            || Err(format!("{error:#}")),
-            |exit| {
-                if exit.0 == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("it exited with status {}", exit.0))
-                }
-            },
-        ),
+        Err(error) => ended(&error, shared.config.fuel_limit),
     }
+}
+
+/// How a program that did not return from `_start` ended, in the words the interpreter inside `analyse.wasm` has for
+/// it: a trap's own text, without the name of the engine or its backtrace.
+fn ended(error: &wasmtime::Error, fuel_limit: Option<u64>) -> Result<(), String> {
+    match error.downcast_ref::<Exit>() {
+        Some(Exit(0)) => return Ok(()),
+        Some(Exit(status)) => return Err(expansion::exited(*status)),
+        None => {}
+    }
+
+    let reason = match (error.downcast_ref::<Trap>(), fuel_limit) {
+        (Some(Trap::OutOfFuel), Some(fuel)) => expansion::out_of_fuel(fuel),
+        (Some(trap), _) => trap.to_string().trim_start_matches("wasm trap: ").to_owned(),
+        (None, _) => error.root_cause().to_string(),
+    };
+    Err(reason)
 }
 
 #[cfg(test)]
