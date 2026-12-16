@@ -21,10 +21,12 @@ Each program reads its typed input from `/in/input`, fetches referenced blobs fr
 
 ## Key Design Choices
 
-### Procedural Macros via Embedded `wasmi`
+### Procedural Macros as Sandboxed Programs
 Procedural macros invoke `rustc`'s token/span bridge thousands of times per crate mid-expansion (for example, `serde_derive` performs ~1,800 bridge round-trips on a single test file). Re-entering `analyse.wasm` per macro call is prohibitively slow, and host callbacks break stage purity.
 
 Instead, `analyse.wasm` embeds `wasmi` and executes compiled proc-macro `.wasm` artifacts in-process over the standard `proc_macro` bridge. Because `wasmi` does not natively execute the WebAssembly exception-handling proposal, a load-time pass lowers exception-handling instructions inside unwinding proc-macro modules before instantiation so macro `catch_unwind` works identically to native `rustc`. The interpreter runs simd128 and relaxed SIMD; a local patch of `wasmi_core` makes `i32x4.relaxed_dot_i8x16_i7x16_add_s` sum each lane exactly, so every relaxed instruction gives the deterministic profile's result, the one the runner's Wasmtime gives.
+
+Under `sabi-run` a macro runs in Wasmtime instead, which is faster. The runner places a device at `/macro-host` in the program's file tree. `analyse.wasm` opens it, writes the macro module's digest and the environment, and then holds the same conversation over that descriptor. The module still imports nothing but `wasi_snapshot_preview1`, and where the device is not there, as in a browser, it runs the macro in `wasmi`. Both must give the same result for the same input. `SABI_MACRO_INTERP=1` makes the runner leave the device out.
 
 ### Host-Width Parity on `wasm32` (`rustc-hash` & `hashbrown`)
 Running `rustc` on 32-bit WebAssembly exposes two subtle differences against 64-bit native `rustc` that leak into `.rmeta` byte order:
@@ -144,5 +146,5 @@ Who waits for a core is served by priority, and among equals in the order they c
 
 `--analyses N` bounds how many crates are under analysis at once, for a host short of memory: a program under analysis holds a whole compiler. It is the job count unless said, because fewer is slower where memory is not short. The crates that depend on nothing then wait in line while cores stand idle.
 
-### Single-Version `main` & Versioned Release Branches
-`main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. Cutting a release creates a `release/<rust-version>` branch, commits the verified proof ledger (`RELEASE.toml`), tags `rustc-<rust-version>`, and publishes reproducible prebuilt `.wasm` assets.
+### Single-Version `main` & Promoted Nightlies
+`main` always tracks one active Rust toolchain (`rust-toolchain.toml`) without multi-version `#[cfg]` clutter. The nightly workflow builds the three programs once from `main`, runs every gate on those files, and publishes them as a `nightly-YYYY-MM-DD` prerelease. A release is one of those nightlies: the promote workflow checks its SHA-256 sums and publishes the same files under a `v*` tag, without building anything again, and deploys the playground with them.
