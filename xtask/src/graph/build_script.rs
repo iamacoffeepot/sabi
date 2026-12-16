@@ -39,6 +39,11 @@ pub fn unit_key(unit: &CargoUnit, pkg: &PackageInfo) -> String {
         sig.push('|');
         sig.push_str(&target_kinds.join("_"));
     }
+    if unit.profile.panic != "unwind" {
+        // `cargo test` builds a library once for the tests, which unwind, and once for a program that aborts.
+        sig.push_str("|panic=");
+        sig.push_str(&unit.profile.panic);
+    }
     let hash = Digest::of(sig.as_bytes()).to_string();
     if unit.is_test() {
         format!("{cname}_test_{ver}_{}", &hash[..8])
@@ -75,7 +80,8 @@ struct Runner<'a> {
     graph: &'a CargoGraph,
     host: &'a HostRustc,
     target: &'a str,
-    opt_level: &'a str,
+    /// The level every target script is told in place of its profile's, when the command line gave one.
+    opt_level: Option<&'a str>,
     bs_dir: PathBuf,
     deps_dir: PathBuf,
     host_compiled: BTreeMap<usize, PathBuf>,
@@ -212,13 +218,12 @@ impl Runner<'_> {
             )
             .env(
                 "OPT_LEVEL",
-                if is_target_script {
-                    self.opt_level
-                } else {
-                    "0"
+                match self.opt_level {
+                    Some(level) if is_target_script => level,
+                    _ => &unit.profile.opt_level,
                 },
             )
-            .env("DEBUG", "false")
+            .env("DEBUG", (unit.profile.debug_info != "0").to_string())
             .env(
                 "PROFILE",
                 if is_target_script {
@@ -280,7 +285,7 @@ pub fn run_needed_build_scripts(
     graph: &CargoGraph,
     host: &HostRustc,
     target: &str,
-    opt_level: &str,
+    opt_level: Option<&str>,
     work_dir: &Path,
 ) -> Result<BTreeMap<usize, BuildScriptOutput>, String> {
     let bs_dir = work_dir.join("build-scripts");
@@ -289,7 +294,7 @@ pub fn run_needed_build_scripts(
 
     let mut needed = BTreeSet::new();
     for unit in &graph.units {
-        if unit.platform.as_deref() == Some(target) && !unit.is_custom_build() && !unit.is_doctest() {
+        if unit.is_built_for(target) {
             for dep in &unit.dependencies {
                 if graph.units[dep.index].mode == "run-custom-build" {
                     needed.insert(dep.index);
