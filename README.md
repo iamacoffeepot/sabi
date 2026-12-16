@@ -80,13 +80,14 @@ cargo xtask verify corpus                       # 95 differential programs vs na
 cargo xtask verify tree                         # 17-crate tree (regex, serde + serde_derive, serde_json, hashbrown)
 cargo xtask verify speed                        # Output size + runtime benchmark on rp_tree_large.wasm
 cargo xtask verify ui run-pass --shard 1/5      # Sharded upstream tests/ui parity check
+cargo xtask verify fuzz --first-seed 1 --count 200  # Random programs vs native rustc
 python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 differential verification
 ```
 
 ## Releases & Nightly CI
 
 - **PR CI (`.github/workflows/ci.yml`):** Runs workspace checks (`fmt`, `clippy`, `deny`, `provenance`, `locks`, `161` workspace tests) plus standalone `programs/emit` (210+ unit/lowering tests) and `programs/link` (27 unit tests).
-- **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass.
+- **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, 2,000 random programs, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass. The random programs are reported and do not hold a prerelease back.
 - **One-Click Promotion (`.github/workflows/promote.yml`):** Promotes any passing nightly tag bit-for-bit (zero rebuild) to a versioned release tag and deploys the browser playground.
 
 ## License
