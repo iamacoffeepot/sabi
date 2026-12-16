@@ -81,6 +81,7 @@ cargo xtask verify tree                         # 17-crate tree (regex, serde + 
 cargo xtask verify speed                        # rp_tree_large.wasm: size and work within limits of native's
 cargo xtask verify ui run-pass --shard 1/5      # Sharded upstream tests/ui parity check
 python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 differential verification
+cargo xtask verify fuzz --first-seed 1 --count 200  # Random programs vs native rustc
 ```
 
 ## Releases & Nightly CI
@@ -88,6 +89,7 @@ python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 diffe
 - **PR CI (`.github/workflows/ci.yml`):** Runs workspace checks (`fmt`, `clippy`, `deny`, `provenance`, `locks`, workspace tests) and the unit tests of `programs/emit`, `programs/link`, `programs/analyse`, and `programs/macro`. Then compiles the corpus and the 17-crate tree with the pull request's own `emit.wasm` and `link.wasm`. `analyse.wasm` comes from the newest nightly, or is built when the change reaches it.
 - **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass.
 - **One-Click Promotion (`.github/workflows/promote.yml`):** Promotes any passing nightly tag bit-for-bit (zero rebuild) to a versioned release tag and deploys the browser playground.
+- **Nightly fuzzing:** The nightly also compares 2,000 new random programs with native `rustc`. A difference turns the run red and keeps the program, and does not hold the prerelease back.
 
 ## License
 

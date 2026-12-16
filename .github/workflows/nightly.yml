@@ -296,6 +296,41 @@ jobs:
       - name: Run differential crates.io workload
         run: python3 tools/crates-verify.py --member ${{ matrix.member }} ${{ matrix.extra }} --jobs 4
 
+  # Each night takes seeds no night before it has had. It is not among the gates of the release: what a new seed finds is
+  # most often as old as the code it finds it in, and the nightly before had it too.
+  fuzz:
+    name: Fuzz (random programs)
+    needs: [build-analyse, build-emit, build-link]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install
+          rustup target add wasm32-wasip1
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phase1-*
+          merge-multiple: true
+          path: dist/in
+      - name: Unpack prebuilt programs
+        run: |
+          mkdir -p build/programs
+          for name in analyse emit link; do
+            gzip -dc "dist/in/$name.wasm.gz" > "build/programs/$name.wasm"
+          done
+      - name: Compare random programs with native rustc
+        run: cargo xtask verify fuzz --first-seed $((GITHUB_RUN_NUMBER * 10000)) --count 2000
+      - name: Keep the programs that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures
+          path: build/verify/fuzz/
+          if-no-files-found: ignore
+          retention-days: 30
+
   gate-ui-run-pass:
     name: Gate UI run-pass (${{ matrix.shard }}/5)
     needs: [build-analyse, build-emit, build-link]

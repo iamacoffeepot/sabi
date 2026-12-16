@@ -33,6 +33,11 @@ pub enum VerifyTarget {
     DigestIdentity {
         old: PathBuf,
     },
+    /// `fuzz --first-seed N --count N`: random programs against native rustc (`tools/fuzz.py`).
+    Fuzz {
+        first_seed: u64,
+        count: u64,
+    },
     /// `ui [front-end|run-pass] [--count N | --all | --list FILE] [--jobs N] [--programs FILE]`: rustc's `tests/ui` (`ui.rs`).
     Ui(UiRun),
     All,
@@ -52,12 +57,18 @@ impl VerifyTarget {
             [arg] if arg == "repro" => Ok(Self::Repro),
             [arg, flag] if arg == "repro" && flag == "--full" => Ok(Self::ReproFull),
             [arg, rest @ ..] if arg == "ui" => Ok(Self::Ui(UiRun::parse(rest, false)?)),
+            [arg, first_flag, first_seed, count_flag, count]
+                if arg == "fuzz" && first_flag == "--first-seed" && count_flag == "--count" =>
+            {
+                let number = |word: &String| word.parse().map_err(|_| format!("`{word}` is not a number"));
+                Ok(Self::Fuzz { first_seed: number(first_seed)?, count: number(count)? })
+            }
             [arg, flag, old] if arg == "digest-identity" && flag == "--old" => {
                 Ok(Self::DigestIdentity { old: PathBuf::from(old) })
             }
             _ => Err(format!(
                 "unknown verify target `{}` (expected browser-surface, corpus, tree, macro-simd, metadata-library, speed, \
-                 repro [--full], digest-identity --old ROOT, ui, or all)",
+                 repro [--full], digest-identity --old ROOT, fuzz --first-seed N --count N, ui, or all)",
                 args.join(" ")
             )),
         }
@@ -76,6 +87,7 @@ pub fn run(target: VerifyTarget) -> Result<(), String> {
         VerifyTarget::Repro => verify_repro(&root, false),
         VerifyTarget::ReproFull => verify_repro(&root, true),
         VerifyTarget::DigestIdentity { old } => verify_digest_identity(&root, &old),
+        VerifyTarget::Fuzz { first_seed, count } => verify_fuzz(&root, first_seed, count),
         VerifyTarget::Ui(run) => ui::verify(&run),
         VerifyTarget::All => {
             wasm_inspect::check_all(&root)?;
@@ -249,6 +261,33 @@ fn verify_metadata_library(root: &Path) -> Result<(), String> {
             .arg(&programs_file)
             .arg(&work),
         "tools/metadata-library-verify.sh",
+    )
+}
+
+/// `count` random programs through the pipeline and through native rustc: each must print the same and end the same
+/// way (`tools/fuzz.py`). Its store is its own, so `verify digest-identity` compares the corpus and the tree alone.
+fn verify_fuzz(root: &Path, first_seed: u64, count: u64) -> Result<(), String> {
+    build_host_tools(root)?;
+    let verify_dir = root.join("build/verify");
+    let store_dir = verify_dir.join("fuzz-store");
+    let programs_dir = verify_dir.join("fuzz-programs");
+    for dir in [&store_dir, &programs_dir] {
+        fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+
+    let programs_file = prepare_programs_file(root, &store_dir, &programs_dir, "wasm32-wasip1")?;
+    let _ = writeln!(io::stdout(), "==> verifying {count} random programs from seed {first_seed} against native");
+    run_checked(
+        Command::new("python3")
+            .current_dir(root)
+            .env("SABI_STORE", &store_dir)
+            .arg(root.join("tools/fuzz.py"))
+            .arg("--programs")
+            .arg(&programs_file)
+            .arg("--work")
+            .arg(verify_dir.join("fuzz"))
+            .args(["--first-seed", &first_seed.to_string(), "--count", &count.to_string()]),
+        "tools/fuzz.py",
     )
 }
 
