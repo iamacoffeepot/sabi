@@ -1,6 +1,6 @@
 # Sabi
 
-**Sabi** is a pure, deterministic WebAssembly (`wasm32-wasip1`) compiler for Rust split into three self-contained programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real multi-crate Rust workspaces (including `core`, `alloc`, `std`, SIMD128, and procedural macros) directly inside Wasmtime or a web browser tab.
+**Sabi** is a pure, deterministic WebAssembly (`wasm32-wasip1`) compiler for Rust split into three self-contained programs — no LLVM, no `lld`, and no imports beyond WASI — capable of compiling real multi-crate Rust workspaces (including `core`, `alloc`, `std`, SIMD128, and procedural macros) directly inside Wasmtime or a web browser tab.
 
 **[Try the Live Browser Playground →](https://iamacoffeepot.github.io/sabi/)** *(100% client-side in parallel Web Workers — turn off Wi-Fi after first boot and it still compiles 15 real `crates.io` crates locally!)*
 
@@ -24,13 +24,13 @@ See [`docs/architecture.md`](docs/architecture.md) for wire contracts, the patch
 
 | Dimension | Native `rustc 1.100.1` | **Sabi (`v0.1.0-rc1`)** |
 | :--- | :--- | :--- |
-| Compiler runtime | Native OS binary | **Pure WASI (`wasm32-wasip1`)**, zero host callbacks |
+| Compiler runtime | Native OS binary | **Pure WASI (`wasm32-wasip1`)**, no other imports |
 | Codegen backend | LLVM | `rustc_codegen_cranelift` → `clif-to-wasm` (`emit.wasm`, Opt+LTO) |
 | Linker | `rust-lld` | `libwild` (`link.wasm`) |
-| Proc-macros | Native `.so`/`.dylib` host plugins | Sandboxed WASI `.wasm` via embedded `wasmi` |
+| Proc-macros | Native `.so`/`.dylib` host plugins | Sandboxed WASI `.wasm`: in Wasmtime under `sabi-run`, in the embedded `wasmi` in a browser |
 | Runs in a browser | No (requires server) | **Yes — 100% client-side** across parallel Web Workers (`~62 MB gz`, `0 B` repeat via Cache API) |
 | Determinism | Best-effort | Bit-for-bit deterministic, content-addressed stages |
-| Targets | ~90 native + Wasm targets | `wasm32-unknown-unknown` and `wasm32-wasip1` |
+| Targets | ~90 native + Wasm targets | `wasm32-unknown-unknown`, `wasm32-wasip1`, and `x86_64-unknown-linux-musl` (static ELF, no `catch_unwind` yet) |
 
 ### Compile Speed
 
@@ -80,15 +80,16 @@ cargo xtask verify corpus                       # 95 differential programs vs na
 cargo xtask verify tree                         # 17-crate tree (regex, serde + serde_derive, serde_json, hashbrown)
 cargo xtask verify speed                        # Output size + runtime benchmark on rp_tree_large.wasm
 cargo xtask verify ui run-pass --shard 1/5      # Sharded upstream tests/ui parity check
-cargo xtask verify fuzz --first-seed 1 --count 200  # Random programs vs native rustc
 python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 differential verification
+cargo xtask verify fuzz --first-seed 1 --count 200  # Random programs vs native rustc
 ```
 
 ## Releases & Nightly CI
 
 - **PR CI (`.github/workflows/ci.yml`):** Runs workspace checks (`fmt`, `clippy`, `deny`, `provenance`, `locks`, `161` workspace tests) plus standalone `programs/emit` (210+ unit/lowering tests) and `programs/link` (27 unit tests).
-- **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, 2,000 random programs, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass. The random programs are reported and do not hold a prerelease back.
+- **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass.
 - **One-Click Promotion (`.github/workflows/promote.yml`):** Promotes any passing nightly tag bit-for-bit (zero rebuild) to a versioned release tag and deploys the browser playground.
+- **Nightly fuzzing:** The nightly also compares 2,000 new random programs with native `rustc`. A difference turns the run red and keeps the program, and does not hold the prerelease back.
 
 ## License
 
