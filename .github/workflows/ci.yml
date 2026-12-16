@@ -151,8 +151,10 @@ jobs:
         run: |
           export CFG_RELEASE="$(rustc --version | cut -d' ' -f2)"
           export CFG_VERSION="$CFG_RELEASE"
+          cargo test --manifest-path factory/Cargo.toml --locked -p sabi-analyse-lower
+          # Not members of the factory but dependencies of one, which cargo finds only when no member is named too.
           cargo test --manifest-path factory/Cargo.toml --locked \
-            -p sabi-analyse-lower -p sabi-macro-abi -p sabi-macro-relay -p sabi-macro-interp
+            -p sabi-macro-abi -p sabi-macro-relay -p sabi-macro-interp
 
   analyse:
     name: Analyse program
