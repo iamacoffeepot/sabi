@@ -2,8 +2,8 @@
 
 #![allow(clippy::unwrap_used, reason = "integration tests")]
 
-use sabi_wasi::{calls, expansion};
 use sabi_wasi::{Files, MACRO_HOST_PATH, MacroHostConfig, SliceMemory, Wasi, WasmtimeMacroHost};
+use sabi_wasi::{calls, expansion};
 use std::io;
 use wasmtime::{Config, Engine, Module};
 
