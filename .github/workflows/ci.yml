@@ -125,8 +125,8 @@ jobs:
           path: build/programs/link.wasm
           retention-days: 1
 
-  macro-tests:
-    name: Macro tests
+  front-end-tests:
+    name: Front end tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,11 +142,17 @@ jobs:
             factory -> factory/target
       - run: cargo xtask fetch rust
       - run: cargo xtask prepare rust
-      # These crates are no workspace's members. The factory's lockfile and its patched wasmi_core are the ones
-      # analyse.wasm is built with, so the tests run through it.
-      - run: >-
-          cargo test --manifest-path factory/Cargo.toml --locked
-          -p sabi-macro-abi -p sabi-macro-relay -p sabi-macro-interp
+      # The factory's lockfile and its patched crates are the ones analyse.wasm is built with. The lowering tests
+      # compile rustc's own crates for the host, which read their release from these variables.
+      - env:
+          RUSTC_BOOTSTRAP: "1"
+          CFG_RELEASE_CHANNEL: stable
+          CFG_COMPILER_HOST_TRIPLE: x86_64-unknown-linux-gnu
+        run: |
+          export CFG_RELEASE="$(rustc --version | cut -d' ' -f2)"
+          export CFG_VERSION="$CFG_RELEASE"
+          cargo test --manifest-path factory/Cargo.toml --locked \
+            -p sabi-analyse-lower -p sabi-macro-abi -p sabi-macro-relay -p sabi-macro-interp
 
   analyse:
     name: Analyse program
@@ -262,7 +268,7 @@ jobs:
   ci-pass:
     name: CI pass
     if: always()
-    needs: [fmt, provenance, locks, deny, clippy, test, emit-tests, link-tests, macro-tests, analyse, compile]
+    needs: [fmt, provenance, locks, deny, clippy, test, emit-tests, link-tests, front-end-tests, analyse, compile]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
