@@ -3,9 +3,11 @@
 
 mod archive;
 mod kept;
+mod standing;
 mod tree;
 
 pub use archive::{Member, members, put_archive};
+pub use standing::Standing;
 pub use tree::put_source_tree;
 
 use sabi_contracts::{DecodeError, ErasedRef, Kind, Ref, citations, frame, unframe};
@@ -43,7 +45,12 @@ impl fmt::Display for StoreError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing(digest) => write!(out, "the store holds no artifact {digest}"),
-            Self::Corrupt(digest) => write!(out, "the file named {digest} holds other bytes"),
+            Self::Corrupt(digest) => {
+                write!(
+                    out,
+                    "the file named {digest} holds other bytes: it is damaged until that artifact is stored again"
+                )
+            }
             Self::Decode(digest, error) => write!(out, "artifact {digest} does not decode: {error}"),
             Self::Io(error) => write!(out, "store I/O: {error}"),
         }
@@ -109,7 +116,8 @@ impl Store {
         self.path_of(digest).is_file()
     }
 
-    /// Stores framed bytes and answers their digest. Storing bytes the store already holds changes nothing.
+    /// Stores framed bytes and answers their digest. Storing bytes the store already holds changes nothing, and a
+    /// file of that name with other bytes is replaced.
     ///
     /// # Errors
     ///
@@ -120,7 +128,7 @@ impl Store {
         citations(framed).map_err(|error| StoreError::Decode(digest, error))?;
 
         let path = self.path_of(digest);
-        if path.is_file() {
+        if holds(&path, framed) {
             return Ok(digest);
         }
 
@@ -216,5 +224,73 @@ impl Store {
             waiting.extend(self.checked_citations(digest, walk_started_secs)?);
         }
         Ok(reached)
+    }
+}
+
+/// Whether the file at `path` holds these bytes. One of another size is not read.
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    let same_size = fs::metadata(path).is_ok_and(|found| found.len() == bytes.len() as u64);
+    same_size && fs::read(path).is_ok_and(|found| found == bytes)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions")]
+mod tests {
+    use super::{Store, StoreError};
+    use sabi_contracts::{Blob, SourceTree};
+    use std::path::Path;
+    use std::{env, fs, process};
+
+    fn scratch_store(name: &str) -> Store {
+        let root = env::temp_dir().join(format!("sabi-store-{name}-{}", process::id()));
+        let _ = fs::remove_dir_all(&root);
+        Store::at(root)
+    }
+
+    /// Puts `bytes` at `path` in place of the read-only file there, as damage to a disk would.
+    fn damage(path: &Path, bytes: &[u8]) {
+        fs::remove_file(path).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// Catches a damaged artifact staying in the store for good: every build that reaches it fails, and making it
+    /// again changes nothing, because a file of that name is there.
+    #[test]
+    fn storing_an_artifact_again_replaces_a_damaged_file() {
+        let store = scratch_store("damaged");
+        let blob = Blob(b"fn main() {}".to_vec());
+        let digest = store.put_kind(&blob).unwrap().digest();
+        let path = store.path_of(digest);
+        let whole = fs::read(&path).unwrap();
+
+        for damaged in [whole[..whole.len() / 2].to_vec(), vec![0; whole.len()]] {
+            damage(&path, &damaged);
+            assert!(matches!(store.get(digest), Err(StoreError::Corrupt(_))));
+
+            store.put_kind(&blob).unwrap();
+            assert_eq!(store.get(digest).unwrap(), whole);
+        }
+        let _ = fs::remove_dir_all(store.root());
+    }
+
+    /// Catches a remembered result being answered when the artifact it names, or one that artifact cites, is gone or
+    /// damaged: the run that would make it again is then never made.
+    #[test]
+    fn an_artifact_is_whole_only_with_everything_it_cites() {
+        let store = scratch_store("whole");
+        let file = store.put_kind(&Blob(b"fn main() {}".to_vec())).unwrap();
+        let mut tree = SourceTree::default();
+        tree.files.insert("src/main.rs".to_owned(), file);
+        let source = store.put_kind(&tree).unwrap().digest();
+        assert!(store.holds_whole(source));
+
+        let path = store.path_of(file.digest());
+        let bytes = fs::read(&path).unwrap();
+        damage(&path, &vec![0; bytes.len()]);
+        assert!(!store.holds_whole(source));
+
+        fs::remove_file(&path).unwrap();
+        assert!(!store.holds_whole(source));
+        let _ = fs::remove_dir_all(store.root());
     }
 }

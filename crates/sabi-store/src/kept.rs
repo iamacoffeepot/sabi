@@ -10,12 +10,11 @@
 //! time, which no program can set; the member is then read and checked again. `sabi-store verify` reads everything,
 //! always.
 
-use crate::{Store, StoreError};
+use crate::{Standing, Store, StoreError};
 use sabi_digest::Digest;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -141,16 +140,17 @@ impl Store {
 
     /// What the file system says of a stored artifact without reading it: none when it is not there.
     fn standing(&self, digest: Digest) -> Option<Standing> {
-        let found = fs::metadata(self.path_of(digest)).ok()?;
-        let text = format!("{} {} {} {}", found.ino(), found.size(), found.ctime(), found.ctime_nsec());
-        Some(Standing { text, changed_secs: found.ctime() })
+        Standing::of(&self.path_of(digest))
     }
-}
 
-/// A stored file's inode, size and change time, as one line of a kept list writes them.
-struct Standing {
-    text: String,
-    changed_secs: i64,
+    /// Whether the store holds the artifact and everything it cites itself, with the bytes their digests name. An
+    /// artifact that stands as when it was last checked is not read again.
+    #[must_use]
+    pub fn holds_whole(&self, digest: Digest) -> bool {
+        let started_secs = now_secs();
+        self.checked_citations(digest, started_secs)
+            .is_ok_and(|cited| cited.into_iter().all(|cited| self.checked_citations(cited, started_secs).is_ok()))
+    }
 }
 
 fn now_secs() -> i64 {

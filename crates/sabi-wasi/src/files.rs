@@ -148,9 +148,11 @@ impl Files {
             Node::Device(_) => return Err(Errno::INVAL),
         };
         if new_len > old_len {
-            let growth = (new_len - old_len) as u64;
-            self.check_growth(growth)?;
-            self.written_bytes = self.written_bytes.saturating_add(growth);
+            let growth = new_len - old_len;
+            self.check_growth(growth as u64)?;
+            // Asked for before it is used: growing the bytes without asking ends the process when there is no memory.
+            self.written(index)?.try_reserve(growth).map_err(|_| Errno::NOSPC)?;
+            self.written_bytes = self.written_bytes.saturating_add(growth as u64);
         } else {
             self.written_bytes = self.written_bytes.saturating_sub((old_len - new_len) as u64);
         }
@@ -397,6 +399,18 @@ mod tests {
         files.rename((out, "result"), (out, "renamed")).unwrap();
         assert_eq!(files.find(out, "renamed"), Ok(result));
         assert_eq!(files.take_written(result), Some(b"bytes".to_vec()));
+    }
+
+    #[test]
+    fn a_size_no_host_can_give_is_refused_and_leaves_the_file_as_it_was() {
+        // Catches a tree without a limit growing a file by asking for memory in a way that ends the process.
+        let (mut files, _, out) = tree();
+        let file = files.create_file(out, "result").unwrap();
+        assert_eq!(files.write_written_at(file, 0, b"1234"), Ok(()));
+
+        assert_eq!(files.set_written_size(file, usize::MAX / 2), Err(Errno::NOSPC));
+        assert_eq!(files.size_bytes(file), 4);
+        assert_eq!(files.written_bytes(), 4);
     }
 
     #[test]

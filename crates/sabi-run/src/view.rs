@@ -10,6 +10,11 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 
+/// The most bytes the files a program writes may hold together: as many as a 32-bit program can address, and the same
+/// on every host, so that a program that meets it ends the same way on each. A write past it is answered with
+/// `NOSPC`, where the runner itself would otherwise run out of memory.
+const WRITTEN_LIMIT_BYTES: u64 = 4 << 30;
+
 /// A program's standard input, output and error.
 pub type Streams = (Box<dyn Read + Send>, Box<dyn Write + Send>, Box<dyn Write + Send>);
 
@@ -38,7 +43,7 @@ impl View {
         let size_of =
             |digest: Digest| fs::metadata(store.path_of(digest)).map(|metadata| metadata.len()).map_err(Fault::runner);
 
-        let mut files = Files::new();
+        let mut files = Files::with_write_limit(WRITTEN_LIMIT_BYTES);
         let input_directory = files.place_directory(Files::ROOT, "in", false);
         files.place_artifact(input_directory, "input", Box::new(Stored::new(store.path_of(input), size_of(input)?)));
 
@@ -83,5 +88,33 @@ impl View {
         };
         let staged = names.into_iter().map(|(name, node)| (name, files.take_written(node))).collect();
         Left { result, staged }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions")]
+mod tests {
+    use super::{Streams, View, WRITTEN_LIMIT_BYTES};
+    use sabi_contracts::Blob;
+    use sabi_store::Store;
+    use std::collections::BTreeSet;
+    use std::{env, fs, io, process};
+
+    /// Catches a program's world without a bound on what it writes: one write far past the end of a file then takes
+    /// all of the host's memory and ends the runner, and not only the program.
+    #[test]
+    fn a_program_cannot_write_more_than_the_limit() {
+        let root = env::temp_dir().join(format!("sabi-run-view-{}", process::id()));
+        let store = Store::at(&root);
+        let input = store.put_kind(&Blob(Vec::new())).unwrap().digest();
+        let streams: Streams = (Box::new(io::empty()), Box::new(io::sink()), Box::new(io::sink()));
+        let (view, mut wasi) = View::build(&store, input, &BTreeSet::from([input]), streams).unwrap();
+
+        let files = wasi.files_mut();
+        let file = files.create_file(view.out, "result").unwrap();
+        let past_the_limit = usize::try_from(WRITTEN_LIMIT_BYTES).unwrap() + 1;
+        assert!(files.set_written_size(file, past_the_limit).is_err());
+        assert!(files.set_written_size(file, 1).is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 }

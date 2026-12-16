@@ -5,6 +5,7 @@
 //! never remembered.
 
 mod check;
+mod compiled_file;
 mod cores;
 mod engine;
 mod exec;
@@ -214,7 +215,7 @@ pub fn run_among(store: &Store, request: &Request, mode: Mode, among: &Among) ->
     };
     if !in_parts
         && let Some(result) = remembered
-        && store.has(result)
+        && store.holds_whole(result)
     {
         let recorded = log.memoized(request, result);
         return recorded.map_or_else(|error| Outcome::Fault(Fault::runner(error)), |()| Outcome::Memoized { result });
