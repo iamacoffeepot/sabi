@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::json::{self, Value};
+use super::profile::Profile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphMode {
@@ -49,6 +50,7 @@ pub struct CargoUnit {
     pub platform: Option<String>,
     pub mode: String,
     pub features: Vec<String>,
+    pub profile: Profile,
     pub dependencies: Vec<UnitDep>,
 }
 
@@ -71,6 +73,11 @@ impl CargoUnit {
 
     pub fn is_doctest(&self) -> bool {
         self.mode == "doctest"
+    }
+
+    /// Whether the pipeline compiles this unit for `target`, rather than the host running or skipping it.
+    pub fn is_built_for(&self, target: &str) -> bool {
+        self.platform.as_deref() == Some(target) && !self.is_custom_build() && !self.is_doctest()
     }
 }
 
@@ -262,6 +269,7 @@ pub fn parse_cargo_graph(ug_val: &Value, meta_val: &Value) -> Result<CargoGraph,
             PathBuf::from(target.get("src_path").and_then(Value::as_str).ok_or("target missing `src_path`")?);
         let platform = unit.get("platform").and_then(Value::as_str).map(ToString::to_string);
         let mode = unit.get("mode").and_then(Value::as_str).unwrap_or("build").to_string();
+        let profile = Profile::parse(unit.get("profile").ok_or("unit missing `profile`")?)?;
         let mut dependencies = Vec::new();
         if let Some(deps) = unit.get("dependencies").and_then(Value::as_list) {
             for dep in deps {
@@ -281,6 +289,7 @@ pub fn parse_cargo_graph(ug_val: &Value, meta_val: &Value) -> Result<CargoGraph,
             platform,
             mode,
             features: str_list(unit, "features"),
+            profile,
             dependencies,
         });
     }

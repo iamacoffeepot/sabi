@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sabi_digest::Digest;
 
@@ -11,15 +11,14 @@ use super::build_script::{BuildScriptOutput, unit_key};
 use super::cargo::{CargoGraph, HostRustc, base_package_env, crate_ident, escape_cfg_value};
 use super::json::Value;
 use super::proc_macro::BuiltProcMacro;
+use super::profile::ProfileOverrides;
 
 /// Virtual directory inside a crate's `SourceTree` where generated `build.rs` files live.
 const STAGED_OUT_DIR_NAME: &str = "_sabi_out";
 
 pub struct EmitOptions<'a> {
     pub target: &'a str,
-    pub opt_level: &'a str,
-    pub panic: Option<&'a str>,
-    pub codegen_units: Option<u32>,
+    pub profile: ProfileOverrides<'a>,
     /// `-C` and `-Z` flags for every crate, after the graph's own so that rustc and the link program take them
     /// over an earlier flag of the same name. A `-Z` flag is refused unless the crate may use unstable features,
     /// so any among them allows those for every crate.
@@ -29,7 +28,9 @@ pub struct EmitOptions<'a> {
     pub out_dir: Option<&'a Path>,
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+/// Copies `src` to `dst` without `target`, `.git` and the folders in `written`, which this command writes to: a work
+/// folder inside the project would otherwise be copied into itself.
+fn copy_dir_filtered(src: &Path, dst: &Path, written: &[PathBuf]) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|error| format!("cannot create {}: {error}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|error| format!("cannot read {}: {error}", src.display()))?;
     for entry in entries {
@@ -42,13 +43,17 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
         let to = dst.join(&name);
         let file_type = entry.file_type().map_err(|error| format!("stat {}: {error}", from.display()))?;
         if file_type.is_dir() {
-            copy_dir_filtered(&from, &to)?;
+            if !is_one_of(&from, written) {
+                copy_dir_filtered(&from, &to, written)?;
+            }
         } else if file_type.is_file() {
             fs::copy(&from, &to).map_err(|error| format!("copy {} to {}: {error}", from.display(), to.display()))?;
         } else if file_type.is_symlink() {
             let meta = fs::metadata(&from).map_err(|error| format!("stat symlink {}: {error}", from.display()))?;
             if meta.is_dir() {
-                copy_dir_filtered(&from, &to)?;
+                if !is_one_of(&from, written) {
+                    copy_dir_filtered(&from, &to, written)?;
+                }
             } else if meta.is_file() {
                 fs::copy(&from, &to)
                     .map_err(|error| format!("copy {} to {}: {error}", from.display(), to.display()))?;
@@ -58,13 +63,18 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `dir` is one of `folders`, which are canonical.
+fn is_one_of(dir: &Path, folders: &[PathBuf]) -> bool {
+    fs::canonicalize(dir).is_ok_and(|dir| folders.contains(&dir))
+}
+
 fn topo_target_units(graph: &CargoGraph, target: &str) -> Vec<usize> {
     fn visit(graph: &CargoGraph, target: &str, index: usize, seen: &mut BTreeSet<usize>, order: &mut Vec<usize>) {
         if seen.contains(&index) {
             return;
         }
         let unit = &graph.units[index];
-        if unit.platform.as_deref() != Some(target) || unit.is_custom_build() || unit.is_doctest() {
+        if !unit.is_built_for(target) {
             return;
         }
         seen.insert(index);
@@ -161,6 +171,12 @@ pub fn build_graph_json(
     let allows_unstable = opts.crate_flags.iter().any(|word| word == "-Z");
     let stage_root = opts.work_dir.join("stage");
     fs::create_dir_all(&stage_root).map_err(|error| format!("cannot create {}: {error}", stage_root.display()))?;
+    // A folder that does not exist yet holds nothing to leave out.
+    let written: Vec<PathBuf> = [Some(opts.work_dir), opts.out_dir]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .collect();
 
     for &index in &order {
         let unit = &graph.units[index];
@@ -175,19 +191,19 @@ pub fn build_graph_json(
         let root = relative_root(src_dir, &unit.src_path)?;
 
         let staged = stage_root.join(&key);
-        let has_out = if let Some(out_dir) = bs_out.and_then(|out| out.out_dir.as_deref()) {
+        let generated = bs_out.and_then(|out| out.out_dir.as_deref());
+        // A registry or git package never changes under its key, and a path package does with every edit.
+        let current = staged.is_dir() && pkg.source.is_some() && generated.is_none();
+        if !current {
             if staged.exists() {
                 fs::remove_dir_all(&staged).map_err(|error| format!("cannot clear {}: {error}", staged.display()))?;
             }
-            copy_dir_filtered(src_dir, &staged)?;
-            copy_dir_filtered(out_dir, &staged.join(STAGED_OUT_DIR_NAME))?;
-            true
-        } else {
-            if !staged.is_dir() {
-                copy_dir_filtered(src_dir, &staged)?;
-            }
-            false
-        };
+            copy_dir_filtered(src_dir, &staged, &written)?;
+        }
+        if let Some(out_dir) = generated {
+            copy_dir_filtered(out_dir, &staged.join(STAGED_OUT_DIR_NAME), &[])?;
+        }
+        let has_out = generated.is_some();
         let source_dir = staged;
         idx_to_key.insert(index, key.clone());
 
@@ -200,22 +216,7 @@ pub fn build_graph_json(
                 flags.push(kind.clone());
             }
         }
-        flags.extend([
-            "-C".to_string(),
-            format!("opt-level={}", opts.opt_level),
-            "-C".to_string(),
-            "embed-bitcode=no".to_string(),
-            "-C".to_string(),
-            "strip=debuginfo".to_string(),
-        ]);
-        if let Some(panic) = opts.panic {
-            flags.push("-C".to_string());
-            flags.push(format!("panic={panic}"));
-        }
-        if let Some(cgus) = opts.codegen_units {
-            flags.push("-C".to_string());
-            flags.push(format!("codegen-units={cgus}"));
-        }
+        flags.extend(unit.profile.flags(opts.profile));
         flags.extend(opts.crate_flags.iter().cloned());
         let meta_id = metadata_identity(unit, pkg, &graph.workspace_root);
         let meta_hash = Digest::of(meta_id.as_bytes()).to_string();
@@ -355,9 +356,11 @@ fn rewrite_out_dir_prefix(value: &str, host_prefix: &str, virtual_prefix: &str) 
 
 #[cfg(test)]
 mod tests {
+    use std::{env, process};
+
     use super::*;
     use crate::graph::cargo::{CargoUnit, PackageInfo};
-    use std::path::PathBuf;
+    use crate::graph::profile;
 
     fn dummy_unit(pkg_id: &str) -> CargoUnit {
         CargoUnit {
@@ -370,6 +373,7 @@ mod tests {
             platform: None,
             mode: "build".to_owned(),
             features: Vec::new(),
+            profile: profile::tests::release(),
             dependencies: Vec::new(),
         }
     }
@@ -391,6 +395,82 @@ mod tests {
             links: None,
             features: Vec::new(),
         }
+    }
+
+    /// A project of one path package in a folder of its own, deleted at the end of the test.
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(name: &str) -> Self {
+            let root = env::temp_dir().join(format!("sabi-graph-{name}-{}", process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("src")).expect("project folder");
+            fs::write(root.join("src/main.rs"), "fn main() {}").expect("main.rs");
+            Self(fs::canonicalize(&root).expect("project folder"))
+        }
+
+        /// Stages the package with its work folder at `work` and returns the staged copy.
+        fn staged(&self, work: &Path) -> PathBuf {
+            let mut unit = dummy_unit("demo");
+            unit.src_path = self.0.join("src/main.rs");
+            unit.platform = Some("wasm32-wasip1".to_owned());
+            let pkg = dummy_pkg(&self.0.join("Cargo.toml").to_string_lossy(), None);
+            let key = unit_key(&unit, &pkg);
+            let graph = CargoGraph {
+                units: vec![unit],
+                roots: vec![0],
+                packages: BTreeMap::from([("demo".to_owned(), pkg)]),
+                workspace_members: BTreeSet::from(["demo".to_owned()]),
+                workspace_root: self.0.clone(),
+            };
+            let host = HostRustc {
+                rustc: PathBuf::from("rustc"),
+                cargo: PathBuf::from("cargo"),
+                host_triple: String::new(),
+                sysroot: PathBuf::new(),
+                host_cfgs: BTreeMap::new(),
+                target_cfgs: BTreeMap::new(),
+            };
+            let opts = EmitOptions {
+                target: "wasm32-wasip1",
+                profile: ProfileOverrides::default(),
+                crate_flags: &[],
+                sysroot_libraries: None,
+                work_dir: work,
+                out_dir: None,
+            };
+            build_graph_json(&graph, &host, &BTreeMap::new(), &BTreeMap::new(), &opts).expect("a graph");
+            work.join("stage").join(key)
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Catches a work folder inside the project being copied into its own copy of the project, again and again until
+    /// the path is too long.
+    #[test]
+    fn a_work_folder_inside_the_project_is_not_staged() {
+        let project = Project::new("work-inside");
+        let staged = project.staged(&project.0.join("sabi-work"));
+
+        assert!(staged.join("src/main.rs").is_file());
+        assert!(!staged.join("sabi-work").exists());
+    }
+
+    /// Catches a second build with the same work folder compiling the source as it was at the first.
+    #[test]
+    fn an_edited_path_package_is_staged_again() {
+        let project = Project::new("edited");
+        let work = project.0.join("target/sabi");
+        project.staged(&work);
+        fs::write(project.0.join("src/main.rs"), "fn main() { edited() }").expect("main.rs");
+        let staged = project.staged(&work);
+
+        assert_eq!(fs::read_to_string(staged.join("src/main.rs")).expect("staged main.rs"), "fn main() { edited() }");
     }
 
     #[test]

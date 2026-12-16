@@ -11,11 +11,12 @@ mod cargo;
 mod emit;
 pub mod json;
 mod proc_macro;
+mod profile;
 
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::time::Instant;
@@ -25,7 +26,8 @@ use sabi_store::Store;
 use crate::command::workspace_root;
 use crate::toml_lite;
 use crate::verify;
-use cargo::GraphMode;
+use cargo::{CargoGraph, GraphMode};
+use profile::ProfileOverrides;
 
 const DEFAULT_TARGET: &str = "wasm32-wasip1";
 
@@ -44,7 +46,9 @@ pub struct GraphArgs {
     pub rustc: Option<PathBuf>,
     pub toolchain: Option<String>,
     pub target: String,
-    pub opt_level: String,
+    /// The optimization level, panic strategy and number of codegen units for every crate, in place of those of its
+    /// Cargo profile.
+    pub opt_level: Option<String>,
     pub panic: Option<String>,
     pub codegen_units: Option<u32>,
     /// `-C` and `-Z` flags given to every crate of the graph after the graph's own, each as its two words.
@@ -77,7 +81,7 @@ impl GraphArgs {
         let mut rustc = None;
         let mut toolchain = None;
         let mut target = DEFAULT_TARGET.to_owned();
-        let mut opt_level = "3".to_owned();
+        let mut opt_level = None;
         let mut panic = None;
         let mut codegen_units = None;
         let mut crate_flags = Vec::new();
@@ -102,7 +106,7 @@ impl GraphArgs {
                 "--rustc" => rustc = Some(PathBuf::from(value("--rustc")?)),
                 "--toolchain" => toolchain = Some(value("--toolchain")?),
                 "--target" => target = value("--target")?,
-                "--opt-level" => opt_level = value("--opt-level")?,
+                "--opt-level" => opt_level = Some(value("--opt-level")?),
                 "--panic" => panic = Some(value("--panic")?),
                 "--codegen-units" => {
                     codegen_units = Some(parse_positive("--codegen-units", &value("--codegen-units")?)?);
@@ -219,6 +223,15 @@ fn resolve_programs_path(repo_root: &Path, store_path: &Path, arguments: &GraphA
     fs::canonicalize(&candidate).map_err(|error| format!("cannot access {}: {error}", candidate.display()))
 }
 
+/// Says once that the profile's `lto` is not used: the Cranelift backend refuses `-C lto`, and the program it builds
+/// does the same without it.
+fn report_ignored_lto(graph: &CargoGraph, target: &str) {
+    let asking = graph.units.iter().find(|unit| unit.is_built_for(target) && unit.profile.asks_for_lto());
+    if let Some(unit) = asking {
+        let _ = writeln!(io::stdout(), "ignored profile-setting=lto value={}", unit.profile.lto);
+    }
+}
+
 pub fn run(arguments: &GraphArgs) -> Result<(), String> {
     let repo_root = workspace_root()?;
     fs::create_dir_all(&arguments.work_dir)
@@ -248,7 +261,7 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
         &cargo_graph,
         &host,
         &arguments.target,
-        &arguments.opt_level,
+        arguments.opt_level.as_deref(),
         &work_dir,
     )?;
 
@@ -261,12 +274,17 @@ pub fn run(arguments: &GraphArgs) -> Result<(), String> {
         toolchain.as_deref(),
     )?;
 
+    // The graph names each output file, and `sabi-pipe` reads a relative name from the graph's own folder.
     let out_dir = arguments.out_dir.clone().unwrap_or_else(|| work_dir.join("out"));
+    let out_dir = path::absolute(&out_dir).map_err(|error| format!("cannot resolve {}: {error}", out_dir.display()))?;
+    report_ignored_lto(&cargo_graph, &arguments.target);
     let emit_opts = emit::EmitOptions {
         target: &arguments.target,
-        opt_level: &arguments.opt_level,
-        panic: arguments.panic.as_deref(),
-        codegen_units: arguments.codegen_units,
+        profile: ProfileOverrides {
+            opt_level: arguments.opt_level.as_deref(),
+            panic: arguments.panic.as_deref(),
+            codegen_units: arguments.codegen_units,
+        },
         crate_flags: &arguments.crate_flags,
         sysroot_libraries: sysroot_libraries.as_deref(),
         work_dir: &work_dir,
