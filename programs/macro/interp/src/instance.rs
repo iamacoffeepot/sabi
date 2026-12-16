@@ -6,7 +6,7 @@
 //! store", and no thread and no second stack is needed: an expansion nested inside the answer to a call is simply
 //! another instance, started and finished while this one is suspended.
 
-use wasmi::{Engine, Instance, Linker, Module, ResumableCall, ResumableCallHostTrap, Store, Val};
+use wasmi::{Engine, Instance, Linker, Module, ResumableCall, ResumableCallHostTrap, Store, TrapCode, Val};
 
 use crate::preview1::{Leave, WaitingRead, World};
 
@@ -15,13 +15,6 @@ use crate::preview1::{Leave, WaitingRead, World};
 /// what a deep recursion runs out of, as it is under the runner, and never these.
 const MAX_RECURSION_DEPTH: usize = 1 << 20;
 const MAX_STACK_HEIGHT_BYTES: usize = 256 << 20;
-
-/// The most of the interpreter's fuel one expansion may spend, about one unit an instruction of the macro
-/// program. A macro that never ends is stopped here and reported on its invocation. Native rustc has no such
-/// limit and waits for ever, so this is a difference (`EXCLUSIONS.md`): an expansion that would end after more
-/// than this is refused too. The largest expansion of team macro's cases, one of `serde_derive`'s, spends
-/// 38 million units, a 260th of it (`bin/prove`, the `measured-fuel` line).
-pub const EXPANSION_FUEL: u64 = 10_000_000_000;
 
 /// An engine for macro programs.
 pub fn engine() -> Engine {
@@ -122,7 +115,7 @@ impl Running {
                 None => Standing::Stopped(Stopped::Trapped(suspended.host_error().to_string())),
             },
             Ok(ResumableCall::OutOfFuel(_)) => Standing::Stopped(Stopped::OutOfFuel(self.fuel)),
-            Err(error) => Standing::Stopped(Stopped::Trapped(error.to_string())),
+            Err(error) => Standing::Stopped(Stopped::Trapped(trap_text(&error))),
         };
 
         match self.standing {
@@ -150,8 +143,72 @@ impl Running {
     }
 }
 
+/// A trap's text, as the runner's Wasmtime has it (`sabi_wasi::expansion`). wasmi writes the same words for every
+/// trap but one, whose text ends in a stray number.
+fn trap_text(error: &wasmi::Error) -> String {
+    match error.as_trap_code() {
+        Some(TrapCode::IndirectCallToNull) => "uninitialized element".to_string(),
+        _ => error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// How a program that traps is told. `crates/sabi-run/tests/macro_host.rs` has the same programs and texts for
+    /// the other host.
+    mod ends {
+        use std::io;
+
+        use sabi_wasi::expansion::EXPANSION_FUEL;
+        use sabi_wasi::{Files, Wasi};
+        use wasmi::Module;
+
+        use super::super::{Running, Stopped, engine};
+        use crate::pipes::Pipe;
+        use crate::preview1::{self, World};
+
+        /// A module with a memory, a table of one null function, and the exported `_start` of these instructions.
+        fn start(code: &[u8]) -> Vec<u8> {
+            let body = u8::try_from(code.len() + 2).expect("a short body");
+            let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+            bytes.extend([1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 4, 4, 1, 0x70, 0, 1, 5, 3, 1, 0, 1]);
+            bytes.extend(b"\x07\x13\x02\x06memory\x02\0\x06_start\0\0");
+            bytes.extend([10, body + 2, 1, body, 0]);
+            bytes.extend(code);
+            bytes.push(0x0b);
+            bytes
+        }
+
+        fn stopped(code: &[u8]) -> Stopped {
+            let engine = engine();
+            let module = Module::new(&engine, &start(code)[..]).expect("the module written by hand is valid");
+            let linker = preview1::linker(&engine).expect("preview 1 links");
+            let input = Pipe::default();
+            let wasi = Wasi::new(Files::new(), Box::new(input.clone()), Box::new(io::sink()), Box::new(io::sink()));
+            let mut running =
+                Running::new(&linker, &module, World { wasi, input }, EXPANSION_FUEL).expect("the module starts");
+            running.run();
+            running.stopped().expect("the program stopped").clone()
+        }
+
+        /// Catches a trap told in wasmi's words where Wasmtime has others: the diagnostic, and so the result of the
+        /// same input, would depend on which of the two ran the macro.
+        #[test]
+        fn a_trap_is_told_as_the_runner_tells_it() {
+            let cases: [(&[u8], &str); 6] = [
+                (&[0x00], "wasm `unreachable` instruction executed"),
+                (&[0x41, 1, 0x41, 0, 0x6d, 0x1a], "integer divide by zero"),
+                (&[0x41, 0x7f, 0x28, 2, 0, 0x1a], "out of bounds memory access"),
+                (&[0x41, 7, 0x11, 0, 0], "undefined element: out of bounds table access"),
+                (&[0x41, 0, 0x11, 0, 0], "uninitialized element"),
+                (&[0x10, 0], "call stack exhausted"),
+            ];
+            for (code, text) in cases {
+                assert_eq!(stopped(code), Stopped::Trapped(text.to_string()));
+            }
+        }
+    }
+
     /// The interpreter makes the canonical NaN wherever analyse runs (wasmi's `deterministic` feature).
     mod nan {
         use wasmi::{Linker, Module, Store};

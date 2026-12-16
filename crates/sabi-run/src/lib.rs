@@ -38,6 +38,7 @@ use remembered::Remembered;
 use sabi_contracts::Tag;
 use sabi_digest::Digest;
 use sabi_store::{Store, StoreError};
+use sabi_wasi::expansion::EXPANSION_FUEL;
 use snapshot::Second;
 use std::collections::BTreeSet;
 use std::env;
@@ -319,6 +320,10 @@ fn mount_macro_host(
     if env::var_os("SABI_MACRO_INTERP").is_some_and(|value| !value.is_empty() && value != "0") {
         return Ok(());
     }
+    // An expansion has a bound of its own, as it has in the interpreter: a macro that never ends is stopped and
+    // reported on its invocation, where the run would otherwise never end.
+    let fuel = limits.fuel.map_or(EXPANSION_FUEL, |fuel| fuel.min(EXPANSION_FUEL));
+    let limits = Limits { fuel: Some(fuel), ..limits };
     let macro_engine = engine::cached_engine(engine::EngineKind::OnDemand, limits)?;
     let macro_store_root = store.root().to_path_buf();
     let macro_closure = closure.clone();

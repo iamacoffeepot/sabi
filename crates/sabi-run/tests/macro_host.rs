@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, reason = "integration tests")]
 
-use sabi_wasi::calls;
+use sabi_wasi::{calls, expansion};
 use sabi_wasi::{Files, MACRO_HOST_PATH, MacroHostConfig, SliceMemory, Wasi, WasmtimeMacroHost};
 use std::io;
 use wasmtime::{Config, Engine, Module};
@@ -322,6 +322,49 @@ fn macro_host_enforces_fuel_limit() {
     let chunks = open_macro_host_and_exchange(host, &encode_header(digest, &[]));
     assert_eq!(chunks.len(), 1);
     assert_eq!(chunks[0].0, CHUNK_FAULT);
-    let fault_text = String::from_utf8_lossy(&chunks[0].1);
-    assert!(fault_text.contains("fuel"), "expected fuel exhaustion fault, got: {fault_text}");
+    assert_eq!(String::from_utf8_lossy(&chunks[0].1), expansion::out_of_fuel(10_000));
+}
+
+/// A module with a memory, a table of one null function, and the exported `_start` of these instructions.
+fn start_wasm(code: &[u8]) -> Vec<u8> {
+    let types = section(1, &[1, 0x60, 0, 0]);
+    let functions = section(3, &[1, 0]);
+    let table = section(4, &[1, 0x70, 0, 1]);
+    let memory = section(5, &[1, 0x00, 1]);
+    let exports = section(7, &[vec![2], name("memory"), vec![0x02, 0], name("_start"), vec![0x00, 0]].concat());
+
+    let body = [&[0], code, &[0x0b]].concat();
+    let code = section(10, &[vec![1], unsigned(body.len() as u64), body].concat());
+    module(&[types, functions, table, memory, exports, code])
+}
+
+/// Catches a trap told with Wasmtime's prefix or backtrace, or in other words than the interpreter's: the diagnostic,
+/// and so the result of the same input, would depend on which of the two ran the macro. The test `ends` of
+/// `programs/macro/interp/src/instance.rs` has the same programs and texts for the interpreter.
+#[test]
+fn a_trap_is_told_as_the_interpreter_tells_it() {
+    let cases: [(&[u8], &str); 6] = [
+        (&[0x00], "wasm `unreachable` instruction executed"),
+        (&[0x41, 1, 0x41, 0, 0x6d, 0x1a], "integer divide by zero"),
+        (&[0x41, 0x7f, 0x28, 2, 0, 0x1a], "out of bounds memory access"),
+        (&[0x41, 7, 0x11, 0, 0], "undefined element: out of bounds table access"),
+        (&[0x41, 0, 0x11, 0, 0], "uninitialized element"),
+        (&[0x10, 0], "call stack exhausted"),
+    ];
+    for (code, text) in cases {
+        let engine = Engine::default();
+        let trapping = Module::new(&engine, start_wasm(code)).unwrap();
+        let host = WasmtimeMacroHost::new(MacroHostConfig {
+            engine,
+            load_module: Box::new(move |_| Ok(trapping.clone())),
+            memory_limit_bytes: None,
+            fuel_limit: None,
+            thread_stack_bytes: None,
+            stderr_factory: None,
+        })
+        .unwrap();
+
+        let chunks = open_macro_host_and_exchange(host, &encode_header([0x55; 32], &[]));
+        assert_eq!(chunks, vec![(CHUNK_FAULT, text.as_bytes().to_vec())]);
+    }
 }
