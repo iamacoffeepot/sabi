@@ -1,6 +1,7 @@
 //! The engine: Wasmtime, embedded. A program is compiled once per digest and set of settings into a cache beside
 //! the store, and run on a thread of its own with the stack a compiler needs.
 
+use crate::compiled_file;
 #[cfg(target_os = "linux")]
 use crate::hugepages;
 #[cfg(target_os = "linux")]
@@ -16,9 +17,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -345,10 +344,7 @@ pub fn compiled(
     let name = format!("{program}-{fuelled}{}-r{SETTINGS_REVISION}", kind.in_a_file_name());
     let path = cache.join(format!("{name}.cwasm"));
 
-    // SAFETY: the file was written by `precompile_module` below, by this runner or an earlier run of it, into a
-    // directory under the store that only the runner writes. Wasmtime refuses a file made by another version or
-    // with other settings; a refusal falls through to compiling again.
-    if let Ok(module) = unsafe { deserialize_cached_module(engine, &path) } {
+    if let Some(module) = cached_on_disk(engine, &path) {
         return Ok((module, load(false)));
     }
 
@@ -359,9 +355,9 @@ pub fn compiled(
     let lock = fs::File::create(cache.join(format!("{name}.lock"))).map_err(Fault::runner)?;
     lock.lock().map_err(Fault::runner)?;
 
-    // SAFETY: as above. Another process may have compiled the program while this one waited for the lock; the
-    // time waited is then this load's `millis`, and `compiled` is false because this process compiled nothing.
-    if let Ok(module) = unsafe { deserialize_cached_module(engine, &path) } {
+    // Another process may have compiled the program while this one waited for the lock; the time waited is then this
+    // load's `millis`, and `compiled` is false because this process compiled nothing.
+    if let Some(module) = cached_on_disk(engine, &path) {
         return Ok((module, load(false)));
     }
 
@@ -371,14 +367,23 @@ pub fn compiled(
         .precompile_module(wasm)
         .map_err(|error| Fault::new(FaultReason::ProgramInvalid, format!("{error:#}")))?;
 
-    let partial = cache.join(format!("{program}-{fuelled}-{}.partial", process::id()));
-    fs::write(&partial, &serialized).map_err(Fault::runner)?;
-    fs::rename(&partial, &path).map_err(Fault::runner)?;
+    compiled_file::write(&path, &serialized).map_err(Fault::runner)?;
 
-    // SAFETY: as above; these are the bytes `precompile_module` just returned.
+    // SAFETY: these are the bytes `precompile_module` just returned.
     let module = unsafe { deserialize_cached_module(engine, &path) }
         .map_err(|error| Fault::runner(format!("loading the compiled program: {error:#}")))?;
     Ok((module, load(true)))
+}
+
+/// The compiled form at `path`: none when there is none, when its bytes are not the ones the runner wrote, or when
+/// Wasmtime refuses it as made by another version or with other settings. The caller then compiles again.
+fn cached_on_disk(engine: &Engine, path: &Path) -> Option<Module> {
+    if !compiled_file::is_whole(path) {
+        return None;
+    }
+    // SAFETY: the file holds what `compiled` wrote there, which `precompile_module` returned to this runner or an
+    // earlier run of it.
+    unsafe { deserialize_cached_module(engine, path) }.ok()
 }
 
 /// Deserializes a trusted `.cwasm` from `path`, promoting large `.text` mappings to 2 MiB hugepages on Linux.
@@ -415,11 +420,7 @@ pub fn forget_compiled(store: &Store, program: Digest) -> Result<(), Fault> {
     for (fuelled, kind) in every_form {
         let name = format!("{program}-{fuelled}{}-r{SETTINGS_REVISION}.cwasm", kind.in_a_file_name());
         let path = store.root().join(".compiled").join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Fault::runner(format!("{}: {error}", path.display()))),
-        }
+        compiled_file::remove(&path).map_err(|error| Fault::runner(format!("{}: {error}", path.display())))?;
     }
     Ok(())
 }
@@ -799,6 +800,44 @@ mod tests {
             wasmtime::Module::deserialize(&on_demand, &from_pooled).expect("on-demand loads pooled .cwasm");
             wasmtime::Module::deserialize(&pooled, &from_on_demand).expect("pooled loads on-demand .cwasm");
         }
+    }
+
+    #[test]
+    fn a_damaged_compiled_form_is_compiled_again_and_a_copied_one_is_not() {
+        // The bugs this catches: a compiled form whose bytes were lost on disk handed to Wasmtime, which runs it and
+        // crashes the runner; and one that only moved, with its store, compiled again, which for the analyse module
+        // takes minutes.
+        let minimal_wasm: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let framed = [vec![0u8; super::TAG_BYTES], minimal_wasm.to_vec()].concat();
+        let digest = sabi_digest::Digest::of(b"a damaged compiled form");
+        let dir = env::temp_dir().join(format!("sabi-run-damaged-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = sabi_store::Store::at(&dir);
+        let limits = Limits { fuel: None, memory_limit_bytes: None };
+        let engine = engine(limits).expect("the engine builds");
+        let compiles = || {
+            let kind = super::EngineKind::OnDemand;
+            let (_, load) = super::compiled(&store, &engine, kind, digest, || Ok(framed.clone()), limits)
+                .expect("the program loads");
+            load.compiled
+        };
+        assert!(compiles());
+        assert!(!compiles());
+
+        let file = fs::read_dir(dir.join(".compiled"))
+            .expect("the cache")
+            .map(|entry| entry.expect("an entry").path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "cwasm"))
+            .expect("the compiled form");
+        let whole = fs::read(&file).expect("the compiled form");
+
+        fs::write(&file, vec![0; whole.len()]).expect("damage");
+        assert!(compiles(), "the zeroed file is not used");
+
+        fs::remove_file(&file).expect("remove");
+        fs::write(&file, &whole).expect("copy");
+        assert!(!compiles(), "the same bytes in another file are used");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
