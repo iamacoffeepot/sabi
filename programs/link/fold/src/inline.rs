@@ -701,6 +701,12 @@ fn inline_into_caller(
                     out_code.extend_from_slice(&bytes[op.start..op.end]);
                 }
             }
+            // A call to the caller itself, or one in dead code, stays as it is: it takes the constants before it, so
+            // none of them is an argument of the next call.
+            OpKind::Call(_) => {
+                trailing_i32_consts.clear();
+                out_code.extend_from_slice(&bytes[op.start..op.end]);
+            }
             _ => {
                 out_code.extend_from_slice(&bytes[op.start..op.end]);
             }
@@ -1207,5 +1213,48 @@ mod tests {
             !ops.iter().any(|op| matches!(op, Operator::I32Const { value: 0 })),
             "non-loop zero-init skipped: {ops:?}"
         );
+    }
+
+    /// The operators of function 0 after one first round over two functions: 0, exported, is `(i32) -> i32` with the
+    /// body `caller`, and 1 is of type `callee_type` with the body `callee`.
+    fn caller_after_a_round(caller: &[u8], callee_type: &[u8], callee: &[u8]) -> Vec<String> {
+        let types = [&[0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f], callee_type].concat();
+        let module = sections::write_module(&[
+            (1, types),
+            (3, vec![0x02, 0x00, 0x01]),
+            (7, counted(&[export("f", 0)])),
+            (10, counted(&[sized(caller), sized(callee)])),
+        ]);
+        Validator::new().validate_all(&module).unwrap();
+
+        let rewritten = optimized(&module).unwrap().expect("the second call is taken");
+        Validator::new().validate_all(&rewritten).unwrap();
+        let code = sections::sections(&rewritten).unwrap().into_iter().find(|section| section.id == sections::CODE);
+        let bodies = wasmparser::CodeSectionReader::new(BinaryReader::new(code.unwrap().payload, 0)).unwrap();
+        let body = bodies.into_iter().next().unwrap().unwrap();
+        body.get_operators_reader().unwrap().into_iter().map(|operator| format!("{:?}", operator.unwrap())).collect()
+    }
+
+    // Catches a constant that a call left standing has consumed being taken for an argument of the next call, which
+    // cuts the output back to the constant and so deletes the call that stood: `f(10)` handed to a small function.
+    #[test]
+    fn a_call_left_standing_keeps_the_constant_before_it() {
+        // i32.const 10; call 0; call 1; end
+        let caller = [0x00, 0x41, 0x0a, 0x10, 0x00, 0x10, 0x01, 0x0b];
+        // local.get 0; i32.const 1; i32.add; end
+        let callee = [0x00, 0x20, 0x00, 0x41, 0x01, 0x6a, 0x0b];
+        let operators = caller_after_a_round(&caller, &[0x60, 0x01, 0x7f, 0x01, 0x7f], &callee);
+
+        assert_eq!(operators[..2], ["I32Const { value: 10 }", "Call { function_index: 0 }"], "{operators:?}");
+    }
+
+    // The same before a callee with an empty body, whose call becomes a `drop` of its argument.
+    #[test]
+    fn a_call_left_standing_before_an_empty_callee_keeps_its_constant() {
+        // i32.const 10; call 0; call 1; local.get 0; end
+        let caller = [0x00, 0x41, 0x0a, 0x10, 0x00, 0x10, 0x01, 0x20, 0x00, 0x0b];
+        let operators = caller_after_a_round(&caller, &[0x60, 0x01, 0x7f, 0x00], &[0x00, 0x0b]);
+
+        assert_eq!(operators[..3], ["I32Const { value: 10 }", "Call { function_index: 0 }", "Drop"], "{operators:?}");
     }
 }
