@@ -12,6 +12,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PARTIAL: AtomicU64 = AtomicU64::new(0);
 
 fn record_of(path: &Path) -> PathBuf {
     path.with_extension("written")
@@ -20,7 +23,8 @@ fn record_of(path: &Path) -> PathBuf {
 /// Writes `bytes` at `path`, in place of whatever is there, and its record. The bytes are on the disk before the file
 /// has its name, so a crash leaves the whole file or none.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension(format!("{}.partial", process::id()));
+    let partial =
+        path.with_extension(format!("{}-{}.partial", process::id(), NEXT_PARTIAL.fetch_add(1, Ordering::Relaxed)));
     let mut file = fs::File::create(&partial)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -68,7 +72,11 @@ pub fn remove(path: &Path) -> io::Result<()> {
 
 fn record(path: &Path, digest: Digest) -> io::Result<()> {
     let standing = Standing::of(path).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    let partial = path.with_extension(format!("{}.written-partial", process::id()));
+    let partial = path.with_extension(format!(
+        "{}-{}.written-partial",
+        process::id(),
+        NEXT_PARTIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&partial, format!("{digest} {}", standing.text))?;
     fs::rename(&partial, record_of(path))
 }
