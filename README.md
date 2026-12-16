@@ -1,6 +1,6 @@
 # Sabi
 
-**Sabi** is a pure, deterministic WebAssembly (`wasm32-wasip1`) compiler for Rust split into three self-contained programs — no LLVM, no `lld`, and no native host callbacks — capable of compiling real multi-crate Rust workspaces (including `core`, `alloc`, `std`, SIMD128, and procedural macros) directly inside Wasmtime or a web browser tab.
+**Sabi** is a pure, deterministic WebAssembly (`wasm32-wasip1`) compiler for Rust split into three self-contained programs — no LLVM, no `lld`, and no imports beyond WASI — capable of compiling real multi-crate Rust workspaces (including `core`, `alloc`, `std`, SIMD128, and procedural macros) directly inside Wasmtime or a web browser tab.
 
 **[Try the Live Browser Playground →](https://iamacoffeepot.github.io/sabi/)** *(100% client-side in parallel Web Workers — turn off Wi-Fi after first boot and it still compiles 15 real `crates.io` crates locally!)*
 
@@ -24,13 +24,13 @@ See [`docs/architecture.md`](docs/architecture.md) for wire contracts, the patch
 
 | Dimension | Native `rustc 1.100.1` | **Sabi (`v0.1.0-rc1`)** |
 | :--- | :--- | :--- |
-| Compiler runtime | Native OS binary | **Pure WASI (`wasm32-wasip1`)**, zero host callbacks |
+| Compiler runtime | Native OS binary | **Pure WASI (`wasm32-wasip1`)**, no other imports |
 | Codegen backend | LLVM | `rustc_codegen_cranelift` → `clif-to-wasm` (`emit.wasm`, Opt+LTO) |
 | Linker | `rust-lld` | `libwild` (`link.wasm`) |
-| Proc-macros | Native `.so`/`.dylib` host plugins | Sandboxed WASI `.wasm` via embedded `wasmi` |
+| Proc-macros | Native `.so`/`.dylib` host plugins | Sandboxed WASI `.wasm`: in Wasmtime under `sabi-run`, in the embedded `wasmi` in a browser |
 | Runs in a browser | No (requires server) | **Yes — 100% client-side** across parallel Web Workers (`~62 MB gz`, `0 B` repeat via Cache API) |
 | Determinism | Best-effort | Bit-for-bit deterministic, content-addressed stages |
-| Targets | ~90 native + Wasm targets | `wasm32-unknown-unknown` and `wasm32-wasip1` |
+| Targets | ~90 native + Wasm targets | `wasm32-unknown-unknown`, `wasm32-wasip1`, and `x86_64-unknown-linux-musl` (static ELF, no `catch_unwind` yet) |
 
 ### Compile Speed
 

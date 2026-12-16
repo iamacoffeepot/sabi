@@ -1,8 +1,10 @@
 # Exclusions
 
-Everything rustc does that this experiment does not carry over. The scope rule is in `CHARTER.md`: all functionality except what the actor model makes unnecessary. A cut that is not listed here is a defect.
+Everything rustc does that Sabi does not carry over. The scope rule is: all functionality except what the actor model makes unnecessary. A cut that is not listed here is a defect.
 
 Add a row when you drop or stub something. Say what replaces it.
+
+Some rows name files under `teams/`, `contracts/`, `factory/bin/` or a program's `bin/`. Those belong to the experiment this repository grew out of and are not in it; the names are kept as the record of where each decision was made. "The charter" is that experiment's scope rule, given above.
 
 | What | Upstream location | Why it is not carried | What replaces it | Team |
 |---|---|---|---|---|
@@ -11,7 +13,7 @@ Add a row when you drop or stub something. Say what replaces it.
 | Dynamic library loading | `rustc_metadata/src/host_dylib.rs` | A sandbox cannot load native code | The proc macro program | charter |
 | Starting the linker as a process | `rustc_codegen_ssa/src/back/link.rs` | A sandbox cannot start processes | The link program | charter |
 | LLVM backend | `rustc_codegen_llvm`, `rustc_llvm` | Not needed to produce WASM modules for the engine | Cranelift IR, then the emit program | charter |
-| Output targets other than WASM | target specs | The engine runs WASM guests only | None | charter |
+| Output targets other than WASM and `x86_64-unknown-linux-musl` | target specs | The engine Sabi was made for runs WASM guests. The one native target is written as static ELF files, and does not catch a panic yet (`catch_unwind` needs exception tables that emit does not write) | None | charter |
 | Merging of equal strings in the linked module's `.debug_str` | `rust-lld` merges them at `-O1` and above | Our patch to Wild (`patches/wild/`) relocates and keeps every `.debug_*` section and the `producers` section, but concatenates `.debug_str` as it is; a size difference of 1.6 to 3.8 percent, nothing a reader of the debug information can see | The strings are all present, some more than once | link |
 | The exit status and command line in the "linking failed" diagnostic | `rustc_codegen_ssa/src/diagnostics.rs` (`LinkingFailed`) | There is no linker process, so there is neither | The same diagnostic shape with the linker's message as its note | link |
 | Loading a codegen backend by path or from the sysroot's `codegen-backends` | `rustc_interface/src/util.rs` (`load_backend_from_dylib`), `rustc_metadata/src/host_dylib.rs` | A sandbox cannot load native code | The backend is passed in through `make_codegen_backend` | analyse-host |
