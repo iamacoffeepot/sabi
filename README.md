@@ -85,7 +85,7 @@ python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 diffe
 
 ## Releases & Nightly CI
 
-- **PR CI (`.github/workflows/ci.yml`):** Runs workspace checks (`fmt`, `clippy`, `deny`, `provenance`, `locks`, `161` workspace tests) plus standalone `programs/emit` (210+ unit/lowering tests) and `programs/link` (27 unit tests).
+- **PR CI (`.github/workflows/ci.yml`):** Runs workspace checks (`fmt`, `clippy`, `deny`, `provenance`, `locks`, workspace tests) and the unit tests of `programs/emit`, `programs/link`, `programs/analyse`, and `programs/macro`. Then compiles the corpus and the 17-crate tree with the pull request's own `emit.wasm` and `link.wasm`. `analyse.wasm` comes from the newest nightly, or is built when the change reaches it.
 - **Nightly Release Gates (`.github/workflows/nightly.yml`):** Daily sharded GitHub Actions pipeline building all three `.wasm` programs once, running `browser-surface`, `corpus`, `tree`, `speed`, 4 SIMD/real-world crate shards, and 5+5 upstream `tests/ui` shards, and publishing a dated `nightly-YYYY-MM-DD` prerelease with `SHA256SUMS.txt` when all gates pass.
 - **One-Click Promotion (`.github/workflows/promote.yml`):** Promotes any passing nightly tag bit-for-bit (zero rebuild) to a versioned release tag and deploys the browser playground.
 
