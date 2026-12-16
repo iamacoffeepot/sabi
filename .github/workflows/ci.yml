@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: upstream/clif-to-wasm
           key: upstream-clif-to-wasm-${{ hashFiles('upstreams.toml') }}
@@ -93,6 +93,12 @@ jobs:
       - run: cargo xtask fetch clif-to-wasm
       - run: cargo xtask prepare emit
       - run: cargo test --manifest-path programs/emit/Cargo.toml --locked
+      - run: cargo xtask build emit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: program-emit
+          path: build/programs/emit.wasm
+          retention-days: 1
 
   link-tests:
     name: Link tests
@@ -100,7 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: upstream/wild
           key: upstream-wild-${{ hashFiles('upstreams.toml') }}
@@ -112,11 +118,159 @@ jobs:
       - run: cargo xtask fetch wild
       - run: cargo xtask prepare link
       - run: cargo test --manifest-path programs/link/Cargo.toml --locked
+      - run: cargo xtask build link
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: program-link
+          path: build/programs/link.wasm
+          retention-days: 1
+
+  front-end-tests:
+    name: Front end tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          workspaces: |
+            . -> target
+            factory -> factory/target
+      - run: cargo xtask fetch rust
+      - run: cargo xtask prepare rust
+      # The factory's lockfile and its patched crates are the ones analyse.wasm is built with. The lowering tests
+      # compile rustc's own crates for the host, which read their release from these variables.
+      - env:
+          RUSTC_BOOTSTRAP: "1"
+          CFG_RELEASE_CHANNEL: stable
+          CFG_COMPILER_HOST_TRIPLE: x86_64-unknown-linux-gnu
+        run: |
+          export CFG_RELEASE="$(rustc --version | cut -d' ' -f2)"
+          export CFG_VERSION="$CFG_RELEASE"
+          cargo test --manifest-path factory/Cargo.toml --locked -p sabi-analyse-lower
+          # Not members of the factory but dependencies of one, which cargo finds only when no member is named too.
+          cargo test --manifest-path factory/Cargo.toml --locked \
+            -p sabi-macro-abi -p sabi-macro-relay -p sabi-macro-interp
+
+  analyse:
+    name: Analyse program
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      # Building analyse.wasm takes over ten minutes, and few changes reach it. The newest nightly's is the same
+      # program when nothing it is built from has changed since that nightly's commit.
+      - name: Look for a nightly built from the same front end
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --limit 50 --json tagName \
+            --jq '[.[].tagName | select(startswith("nightly-"))] | first // empty')
+          if [ -n "$tag" ] && git diff --quiet "$tag" HEAD -- \
+              programs/analyse programs/macro factory sysroot upstreams.toml upstream-locks rust-toolchain.toml \
+              crates/sabi-contracts crates/sabi-digest crates/sabi-program crates/sabi-wasi \
+              patches ':!patches/clif-to-wasm' ':!patches/wild' \
+              xtask/src/build.rs xtask/src/build_analyse.rs xtask/src/build_sysroot.rs xtask/src/prepare_rust.rs; then
+            echo "front end unchanged since $tag: taking its analyse.wasm"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            echo "front end changed since ${tag:-any nightly}: building analyse.wasm"
+          fi
+
+      - name: Download the nightly's analyse.wasm
+        if: steps.nightly.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.nightly.outputs.tag }}
+        run: |
+          mkdir -p build/nightly build/programs
+          gh release download "$TAG" --dir build/nightly --pattern analyse.wasm.gz --pattern SHA256SUMS.txt
+          (cd build/nightly && sha256sum --check --ignore-missing SHA256SUMS.txt)
+          gzip -dc build/nightly/analyse.wasm.gz > build/programs/analyse.wasm
+          cargo xtask build sysroot
+
+      - name: Free runner disk space
+        if: steps.nightly.outputs.tag == ''
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.nightly.outputs.tag == ''
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      # Restored only: the nightly saves it, and a copy for every pull request would push the others out.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.nightly.outputs.tag == ''
+        with:
+          path: |
+            factory/target
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: factory-target-${{ hashFiles('upstreams.toml', 'patches/rust/**', 'programs/analyse/**', 'crates/**', 'factory/Cargo.lock') }}
+          restore-keys: |
+            factory-target-
+      - name: Build analyse.wasm
+        if: steps.nightly.outputs.tag == ''
+        run: |
+          cargo xtask fetch rust
+          cargo xtask build analyse
+
+      - name: Pack the compiler sysroot
+        run: tar --zstd -cf build/programs/compiler-sysroot.tar.zst -C build/sysroots wasm32-wasip1-compiler
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: program-analyse
+          path: |
+            build/programs/analyse.wasm
+            build/programs/compiler-sysroot.tar.zst
+          retention-days: 1
+
+  compile:
+    name: Compile (${{ matrix.gate }})
+    needs: [emit-tests, link-tests, analyse]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - gate: corpus
+            run: cargo xtask verify browser-surface && cargo xtask verify corpus
+          - gate: tree
+            run: cargo xtask verify tree && cargo xtask verify speed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: upstream/rust-1.100.1
+          key: upstream-rust-${{ hashFiles('upstreams.toml') }}
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: ${{ matrix.gate }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: program-*
+          merge-multiple: true
+          path: build/programs
+      - name: Unpack the compiler sysroot
+        run: |
+          mkdir -p build/sysroots
+          tar --zstd -xf build/programs/compiler-sysroot.tar.zst -C build/sysroots
+      - run: cargo xtask fetch rust
+      - run: ${{ matrix.run }}
 
   ci-pass:
     name: CI pass
     if: always()
-    needs: [fmt, provenance, locks, deny, clippy, test, emit-tests, link-tests]
+    needs: [fmt, provenance, locks, deny, clippy, test, emit-tests, link-tests, front-end-tests, analyse, compile]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs

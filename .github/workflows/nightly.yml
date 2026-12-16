@@ -371,8 +371,10 @@ jobs:
   publish-nightly:
     name: Publish nightly prerelease
     needs: [gate-core, gate-tree, gate-crates, gate-ui-run-pass, gate-ui-front-end]
+    # A run started by hand on another branch tests that branch and publishes nothing.
     if: >-
       always() &&
+      github.ref == 'refs/heads/main' &&
       needs.gate-core.result == 'success' &&
       needs.gate-tree.result == 'success' &&
       needs.gate-crates.result == 'success' &&
