@@ -10,6 +10,7 @@ const stripSelect = $('strip-select');
 const workersSelect = $('workers-select');
 const runBtn = $('run-btn');
 const runBtnLabel = $('run-btn-label');
+const stopBtn = $('stop-btn');
 const cleanBtn = $('clean-btn');
 const downloadBtn = $('download-btn');
 const themeToggleBtn = $('theme-toggle-btn');
@@ -81,25 +82,14 @@ let lastCompiledBytes = null;
 let animFrameId = null;
 let animPlaying = true;
 let animFrameCount = 0;
-let activeGuest = null;
+// The running program: its worker, when it started, and once its `main` has ended the canvas it draws on.
+let program = null;
+let pendingLines = [];
 let fpsSamples = [];
+let lastFrameMs = 0;
 let lastTickMs = 0;
-let badAppleBytesPromise = null;
 let activeTool = 0;
 let pointerDown = false;
-
-async function getBadAppleBytes() {
-  if (!badAppleBytesPromise) {
-    badAppleBytesPromise = (async () => {
-      const res = await fetch('assets/bad_apple.rle.gz');
-      if (!res.ok) throw new Error(`Failed to fetch assets/bad_apple.rle.gz: HTTP ${res.status}`);
-      const ds = new DecompressionStream('gzip');
-      const stream = res.body.pipeThrough(ds);
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    })();
-  }
-  return badAppleBytesPromise;
-}
 
 function formatClock(seconds) {
   const s = Math.max(0, Math.floor(seconds));
@@ -641,9 +631,7 @@ function renderCanvasTools(preset) {
       for (const el of canvasToolsEl.querySelectorAll('.tool-pill')) {
         el.classList.toggle('active', Number(el.dataset.toolId) === activeTool);
       }
-      if (activeGuest && typeof activeGuest.on_pointer === 'function') {
-        activeGuest.on_pointer(0, 0, 0, activeTool);
-      }
+      sendPointer(0, 0, 0);
     });
     canvasToolsEl.appendChild(btn);
   }
@@ -681,7 +669,7 @@ async function loadPreset(key, autoRun = false) {
 
   if (preset.bundleUrl && preset.appCrate) {
     isMultiCrate = true;
-    stopAnimation();
+    endProgram();
     renderCanvasTools(preset);
     clearConsole();
     resetBuildMetrics();
@@ -766,7 +754,7 @@ async function loadPreset(key, autoRun = false) {
   const entryCrate = workspaceCrates.find((c) => c.kind === 'cdylib') || workspaceCrates[0];
   selectFile(entryCrate.id, entryCrate.root);
   renderCanvasTools(preset);
-  stopAnimation();
+  endProgram();
   clearConsole();
   resetBuildMetrics();
   appendLog(`Loaded preset: ${preset.title} — ${preset.description}`, 'info');
@@ -780,10 +768,22 @@ function clearConsole() {
 }
 
 function appendLog(text, kind = 'stdout') {
-  const div = document.createElement('div');
-  div.className = `log-line ${kind}`;
-  div.textContent = text;
-  consoleOutput.appendChild(div);
+  pendingLines.push([text, kind]);
+  showPendingLines();
+}
+
+// A program can print thousands of lines at once: they go into the page together, with one layout for all of them.
+function showPendingLines() {
+  if (pendingLines.length === 0) return;
+  const lines = document.createDocumentFragment();
+  for (const [text, kind] of pendingLines) {
+    const div = document.createElement('div');
+    div.className = `log-line ${kind}`;
+    div.textContent = text;
+    lines.appendChild(div);
+  }
+  pendingLines = [];
+  consoleOutput.appendChild(lines);
   consoleOutput.scrollTop = consoleOutput.scrollHeight;
 }
 
@@ -831,127 +831,107 @@ function setStage(text, state = '') {
   stagePill.className = `stage-pill${state ? ` ${state}` : ''}`;
 }
 
-function stopAnimation() {
-  if (animFrameId !== null) {
-    cancelAnimationFrame(animFrameId);
-    animFrameId = null;
+function requestFrame(frame) {
+  if (!program?.canvas) return;
+  const { totalFrames } = program.canvas;
+  const wanted = totalFrames > 0 ? frame % totalFrames : frame;
+  // One frame at a time: a program slower than the screen would otherwise fall further behind with every tick.
+  if (program.drawing) {
+    program.nextFrame = wanted;
+    return;
   }
-  activeGuest = null;
-  pointerDown = false;
-  previewCanvas.classList.remove('interactive');
-  canvasSection.classList.add('hidden');
+  program.drawing = true;
+  program.worker.postMessage({ type: 'frame', frame: wanted });
 }
 
-function renderGuestFrame(frameIdx) {
-  if (!activeGuest) return;
-  const { render_frame, canvas_ptr, memory, ctx, imageData, w, h, totalFrames, targetFps } = activeGuest;
-  const f = totalFrames > 0 ? frameIdx % totalFrames : frameIdx;
-  render_frame(f);
-  const ptr = canvas_ptr();
-  const bytes = new Uint8Array(memory.buffer, ptr, w * h * 4);
-  imageData.data.set(bytes);
-  ctx.putImageData(imageData, 0, 0);
-  frameChip.textContent = totalFrames > 0 ? `frame ${f} / ${totalFrames}` : `frame ${f}`;
+function showFrame(frame, pixels) {
+  const { width, height, targetFps, totalFrames } = program.canvas;
+  previewCanvas.getContext('2d').putImageData(new ImageData(pixels, width, height), 0, 0);
+  frameChip.textContent = totalFrames > 0 ? `frame ${frame} / ${totalFrames}` : `frame ${frame}`;
   if (totalFrames > 0) {
-    frameScrubber.value = String(f);
-    timeNowEl.textContent = formatClock(f / (targetFps || 15));
+    frameScrubber.value = String(frame);
+    timeNowEl.textContent = formatClock(frame / (targetFps || 15));
+  }
+
+  const now = performance.now();
+  if (animPlaying && now > lastFrameMs) {
+    fpsSamples.push(now - lastFrameMs);
+    if (fpsSamples.length > 20) fpsSamples.shift();
+    const meanMillis = fpsSamples.reduce((sum, millis) => sum + millis, 0) / fpsSamples.length;
+    fpsChip.textContent = `${targetFps > 0 ? targetFps : Math.round(1000 / meanMillis)} fps`;
+  }
+  lastFrameMs = now;
+
+  program.drawing = false;
+  if (program.nextFrame !== null) {
+    const next = program.nextFrame;
+    program.nextFrame = null;
+    requestFrame(next);
   }
 }
 
-function startCanvasLoop(instance, preserveFrame = false) {
-  const {
-    render_frame,
-    canvas_ptr,
-    canvas_width,
-    canvas_height,
-    video_fps,
-    video_frame_count,
-    on_pointer,
-    memory,
-  } = instance.exports;
-  const w = canvas_width ? canvas_width() : 160;
-  const h = canvas_height ? canvas_height() : 120;
-  const targetFps = typeof video_fps === 'function' ? video_fps() : 0;
-  const totalFrames = typeof video_frame_count === 'function' ? video_frame_count() : 0;
-
-  previewCanvas.width = w;
-  previewCanvas.height = h;
-  previewCanvas.classList.toggle('interactive', typeof on_pointer === 'function');
-  const ctx = previewCanvas.getContext('2d');
-  const imageData = ctx.createImageData(w, h);
+function startCanvasLoop() {
+  const { width, height, targetFps, totalFrames, takesPointer } = program.canvas;
+  previewCanvas.width = width;
+  previewCanvas.height = height;
+  previewCanvas.classList.toggle('interactive', takesPointer);
 
   canvasSection.classList.remove('hidden');
+  scrubberRow.classList.toggle('hidden', totalFrames === 0);
   if (totalFrames > 0) {
-    scrubberRow.classList.remove('hidden');
-    frameScrubber.max = String(Math.max(0, totalFrames - 1));
+    frameScrubber.max = String(totalFrames - 1);
     timeTotalEl.textContent = formatClock(totalFrames / (targetFps || 15));
-  } else {
-    scrubberRow.classList.add('hidden');
   }
 
   animPlaying = true;
-  if (!preserveFrame) {
-    animFrameCount = totalFrames > 0 ? 18 : 0;
-  }
+  animFrameCount = totalFrames > 0 ? 18 : 0;
   fpsSamples = [];
-  lastTickMs = performance.now();
-  let accumulatorMs = 0;
+  lastFrameMs = performance.now();
+  lastTickMs = lastFrameMs;
   playPauseBtn.textContent = '❚❚ Pause';
-  activeGuest = { render_frame, canvas_ptr, on_pointer, memory, ctx, imageData, w, h, totalFrames, targetFps };
 
-  if (typeof on_pointer === 'function') {
-    on_pointer(0, 0, 0, activeTool);
-  }
-  renderGuestFrame(animFrameCount);
-  if (totalFrames === 0) {
-    animFrameCount += 1;
-  }
+  sendPointer(0, 0, 0);
+  requestFrame(animFrameCount);
+  if (totalFrames === 0) animFrameCount += 1;
 
   const frameIntervalMs = targetFps > 0 ? 1000 / targetFps : 0;
-
+  let accumulatorMs = 0;
   const tick = (now) => {
-    if (!activeGuest) return;
     const dt = Math.min(250, now - lastTickMs);
     lastTickMs = now;
-    if (animPlaying) {
-      if (frameIntervalMs > 0) {
-        accumulatorMs += dt;
-        if (accumulatorMs >= frameIntervalMs) {
-          const steps = Math.floor(accumulatorMs / frameIntervalMs);
-          accumulatorMs -= steps * frameIntervalMs;
-          animFrameCount = (animFrameCount + steps) % totalFrames;
-          renderGuestFrame(animFrameCount);
-          fpsChip.textContent = `${targetFps} fps`;
-        }
-      } else {
-        if (dt > 0) {
-          fpsSamples.push(1000 / dt);
-          if (fpsSamples.length > 20) fpsSamples.shift();
-        }
-        renderGuestFrame(animFrameCount);
-        animFrameCount += 1;
-        const avgFps = fpsSamples.length
-          ? Math.round(fpsSamples.reduce((a, b) => a + b, 0) / fpsSamples.length)
-          : 0;
-        fpsChip.textContent = `${avgFps} fps`;
+    if (animPlaying && frameIntervalMs > 0) {
+      accumulatorMs += dt;
+      const steps = Math.floor(accumulatorMs / frameIntervalMs);
+      if (steps > 0) {
+        accumulatorMs -= steps * frameIntervalMs;
+        animFrameCount = (animFrameCount + steps) % totalFrames;
+        requestFrame(animFrameCount);
       }
+    } else if (animPlaying && !program.drawing) {
+      requestFrame(animFrameCount);
+      animFrameCount += 1;
     }
     animFrameId = requestAnimationFrame(tick);
   };
   animFrameId = requestAnimationFrame(tick);
 }
 
+function sendPointer(x, y, down) {
+  if (!program?.canvas?.takesPointer) return;
+  program.worker.postMessage({ type: 'pointer', x, y, down, tool: activeTool });
+}
+
 function forwardCanvasPointer(event, isDown) {
-  if (!activeGuest || typeof activeGuest.on_pointer !== 'function') return;
+  if (!program?.canvas) return;
   const rect = previewCanvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return;
-  const x = ((event.clientX - rect.left) / rect.width) * activeGuest.w;
-  const y = ((event.clientY - rect.top) / rect.height) * activeGuest.h;
-  activeGuest.on_pointer(x, y, isDown ? 1 : 0, activeTool);
+  const x = ((event.clientX - rect.left) / rect.width) * program.canvas.width;
+  const y = ((event.clientY - rect.top) / rect.height) * program.canvas.height;
+  sendPointer(x, y, isDown ? 1 : 0);
 }
 
 previewCanvas.addEventListener('pointerdown', (e) => {
-  if (!activeGuest || typeof activeGuest.on_pointer !== 'function') return;
+  if (!program?.canvas?.takesPointer) return;
   pointerDown = true;
   previewCanvas.setPointerCapture(e.pointerId);
   forwardCanvasPointer(e, true);
@@ -969,80 +949,116 @@ previewCanvas.addEventListener('pointercancel', () => {
   pointerDown = false;
 });
 
-async function runCompiledWasm(wasmBytes, preserveFrame = false) {
-  const prevFrame = animFrameCount;
-  stopAnimation();
-  if (preserveFrame) {
-    animFrameCount = prevFrame;
+// How long a program runs before the page says that it is running: most end sooner, and the words would only flash.
+const RUNNING_NOTE_MILLIS = 400;
+
+// The streams of the playground's runtime (`worker.js`): output, errors, and a panic's message.
+const STREAM_KINDS = ['stdout', 'stderr', 'error'];
+
+// Ends the running program, if there is one, and takes its canvas away.
+function endProgram() {
+  if (animFrameId !== null) {
+    cancelAnimationFrame(animFrameId);
+    animFrameId = null;
   }
-  let guestMemory = null;
-  const lineBuffers = { 0: '', 1: '', 2: '' };
-
-  const streamKind = (stream) => (stream === 2 ? 'error' : stream === 1 ? 'stderr' : 'stdout');
-
-  const flushStream = (stream, chunk) => {
-    const buf = (lineBuffers[stream] || '') + chunk;
-    const parts = buf.split('\n');
-    lineBuffers[stream] = parts.pop();
-    for (const line of parts) {
-      appendLog(line, streamKind(stream));
-    }
-  };
-
-  const flushAll = () => {
-    for (const stream of [0, 1, 2]) {
-      if (lineBuffers[stream]) {
-        appendLog(lineBuffers[stream], streamKind(stream));
-        lineBuffers[stream] = '';
-      }
-    }
-  };
-
-  const imports = {
-    env: {
-      host_log(ptr, len) {
-        if (!guestMemory) return;
-        const text = decoder.decode(new Uint8Array(guestMemory.buffer, ptr, len));
-        appendLog(text, 'stdout');
-      },
-      host_write(stream, ptr, len) {
-        if (!guestMemory) return;
-        const text = decoder.decode(new Uint8Array(guestMemory.buffer, ptr, len));
-        flushStream(stream, text);
-      },
-    },
-  };
-
-  try {
-    const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
-    guestMemory = instance.exports.memory || null;
-
-    if (
-      typeof instance.exports.load_video === 'function' &&
-      typeof instance.exports.alloc === 'function' &&
-      guestMemory
-    ) {
-      const videoBytes = await getBadAppleBytes();
-      const ptr = instance.exports.alloc(videoBytes.length);
-      new Uint8Array(guestMemory.buffer, ptr, videoBytes.length).set(videoBytes);
-      instance.exports.load_video(ptr, videoBytes.length);
-    }
-
-    if (typeof instance.exports.__pg_main === 'function') {
-      instance.exports.__pg_main();
-    } else if (typeof instance.exports.main_run === 'function') {
-      instance.exports.main_run();
-    }
-    flushAll();
-
-    if (typeof instance.exports.render_frame === 'function' && typeof instance.exports.canvas_ptr === 'function') {
-      startCanvasLoop(instance, preserveFrame);
-    }
-  } catch (err) {
-    flushAll();
-    appendLog(`Runtime error: ${err instanceof Error ? err.message : String(err)}`, 'error');
+  if (program) {
+    clearTimeout(program.runningNote);
+    clearTimeout(program.linesTimer);
+    program.worker.terminate();
+    program = null;
   }
+  showPendingLines();
+  stopBtn.disabled = true;
+  pointerDown = false;
+  previewCanvas.classList.remove('interactive');
+  canvasSection.classList.add('hidden');
 }
+
+function runTime() {
+  return formatDuration(Math.round(performance.now() - program.startedAt));
+}
+
+function queueOutput(stream, text) {
+  const lines = (program.partialLines[stream] + text).split('\n');
+  program.partialLines[stream] = lines.pop();
+  for (const line of lines) pendingLines.push([line, STREAM_KINDS[stream]]);
+  program.linesTimer ??= setTimeout(() => {
+    program.linesTimer = null;
+    showPendingLines();
+  }, 16);
+}
+
+// What the program printed after its last line break.
+function queuePartialLines() {
+  program.partialLines.forEach((text, stream) => {
+    if (text) pendingLines.push([text, STREAM_KINDS[stream]]);
+  });
+  program.partialLines = ['', '', ''];
+}
+
+function runCompiledWasm(wasmBytes) {
+  endProgram();
+  const running = {
+    worker: new Worker('program-worker.js', { type: 'module' }),
+    startedAt: performance.now(),
+    partialLines: ['', '', ''],
+    linesTimer: null,
+    noted: false,
+    runningNote: null,
+    canvas: null,
+    drawing: false,
+    nextFrame: null,
+  };
+  program = running;
+  stopBtn.disabled = false;
+  running.runningNote = setTimeout(() => {
+    running.noted = true;
+    setStage('Running…');
+  }, RUNNING_NOTE_MILLIS);
+
+  const fail = (message) => {
+    queuePartialLines();
+    endProgram();
+    setStage('Program failed', 'err');
+    appendLog(`Runtime error: ${message}`, 'error');
+  };
+  running.worker.onerror = (event) => fail(event.message || 'the program could not be started');
+  running.worker.onmessage = ({ data }) => {
+    // A message already on its way when the program was ended.
+    if (program !== running) return;
+    if (data.type === 'output') {
+      queueOutput(data.stream, data.text);
+    } else if (data.type === 'output-limit') {
+      queuePartialLines();
+      appendLog('The program has printed more than fits here. What it prints from now on is not shown.', 'info');
+    } else if (data.type === 'frame') {
+      showFrame(data.frame, data.pixels);
+    } else if (data.type === 'main-ended') {
+      queuePartialLines();
+      showPendingLines();
+      clearTimeout(running.runningNote);
+      if (running.noted) setStage(`Ran in ${runTime()}`, 'ok');
+      if (data.canvas) {
+        running.canvas = data.canvas;
+        startCanvasLoop();
+      } else {
+        endProgram();
+      }
+    } else if (data.type === 'failed') {
+      fail(data.message);
+    }
+  };
+  running.worker.postMessage({ type: 'start', wasmBytes });
+}
+
+stopBtn.addEventListener('click', () => {
+  if (!program) return;
+  const time = runTime();
+  queuePartialLines();
+  endProgram();
+  setStage('Stopped');
+  appendLog(`Stopped after ${time}.`, 'info');
+});
 
 // Compiler worker lifecycle
 const worker = new Worker('worker.js', { type: 'module' });
@@ -1054,7 +1070,7 @@ function startCompilerDownload() {
   worker.postMessage({ type: 'init' });
 }
 
-worker.onmessage = async (event) => {
+worker.onmessage = (event) => {
   const msg = event.data;
   if (msg.type === 'cache-status') {
     if (msg.manifest && msg.manifest.assets) {
@@ -1165,7 +1181,7 @@ worker.onmessage = async (event) => {
           `[${crateNote}${formatDuration(t.analyseMillis)} analyse CPU · ${formatDuration(t.emitMillis)} emit CPU (${t.units} CGU) · ${formatDuration(t.linkMillis)} link${cacheTag}]`,
         'success'
       );
-      await runCompiledWasm(lastCompiledBytes, false);
+      runCompiledWasm(lastCompiledBytes);
     } else {
       lastCompiledBytes = null;
       downloadBtn.disabled = true;
@@ -1176,6 +1192,7 @@ worker.onmessage = async (event) => {
     }
   } else if (msg.type === 'error') {
     compiling = false;
+    delete document.body.dataset.compiling;
     if (msg.fatal) {
       bootOptIn.classList.add('hidden');
       bootProgressBox.classList.remove('hidden');
@@ -1200,6 +1217,9 @@ worker.onmessage = async (event) => {
 
 function triggerCompile(fresh = false) {
   if (!compilerReady || compiling) return;
+  // A canvas stays live until the new program takes its place. A program still in its `main` would only hold the
+  // processor the compiler needs, and print into the new build's console.
+  if (program && !program.canvas) endProgram();
   compiling = true;
   document.body.dataset.compiling = 'true';
   runBtn.disabled = true;
@@ -1290,15 +1310,15 @@ playPauseBtn.addEventListener('click', () => {
 
 resetFrameBtn.addEventListener('click', () => {
   animFrameCount = 0;
-  renderGuestFrame(0);
-  if (activeGuest && activeGuest.totalFrames === 0) {
+  requestFrame(0);
+  if (program?.canvas?.totalFrames === 0) {
     animFrameCount = 1;
   }
 });
 
 frameScrubber.addEventListener('input', () => {
   animFrameCount = Number(frameScrubber.value) || 0;
-  renderGuestFrame(animFrameCount);
+  requestFrame(animFrameCount);
 });
 
 codeInputEl.addEventListener('input', syncEditor);
