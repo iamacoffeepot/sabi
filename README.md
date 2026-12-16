@@ -78,7 +78,7 @@ python3 -m http.server 8765 --directory build/web
 cargo xtask verify browser-surface              # WASI-only import audit + raw/compressed sizes
 cargo xtask verify corpus                       # 95 differential programs vs native rustc 1.100.1
 cargo xtask verify tree                         # 17-crate tree (regex, serde + serde_derive, serde_json, hashbrown)
-cargo xtask verify speed                        # Output size + runtime benchmark on rp_tree_large.wasm
+cargo xtask verify speed                        # rp_tree_large.wasm: size and work within limits of native's
 cargo xtask verify ui run-pass --shard 1/5      # Sharded upstream tests/ui parity check
 python3 tools/crates-verify.py --simd128        # Real crates.io + SIMD128 differential verification
 ```

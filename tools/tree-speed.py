@@ -2,15 +2,34 @@
 """Benchmark a compiled tree program (native rustc vs sabi pipeline) under sabi-run exec.
 
 Reports module size, median wall time, median work time (minus startup), and work ratio.
+
+Fails when the two sides print something else, and when the pipeline's program has become slower or larger than the
+limits below allow. The limits are on fuel (about one unit a WebAssembly instruction) and on size, which the same
+compiler gives exactly on every machine. The times are only reported: they follow the machine and its load.
 """
 
 import argparse
 import os
+import re
 import resource
 import statistics
 import subprocess
 import sys
 import time
+
+
+# The most the pipeline's program may spend and weigh, as a ratio to native rustc's at -O3. Lower a limit when a change
+# improves on it, so that the gain is kept. Raise one only with the reason in the same commit.
+MOST_WORK_FUEL_RATIO = 1.42
+MOST_MODULE_BYTES_RATIO = 1.23
+
+
+def fuel_spent(runner: str, module: str, rounds: int) -> int:
+    finished = subprocess.run([runner, "fuel", module, "--", str(rounds)], capture_output=True, text=True)
+    found = re.match(r"exited status=\d+ fuel=(\d+) ", finished.stdout)
+    if not found:
+        raise SystemExit(f"sabi-run fuel gave no count for {module}: {finished.stdout}{finished.stderr}")
+    return int(found[1])
 
 
 def children_cpu_millis() -> int:
@@ -32,6 +51,7 @@ def main() -> int:
     parser.add_argument("--program", default="rp_tree_large")
     parser.add_argument("--rounds", type=int, default=500)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--fuel-rounds", type=int, default=50)
     arguments = parser.parse_args()
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -82,7 +102,26 @@ def main() -> int:
         f"load_average={os.getloadavg()[0]:.1f}",
         flush=True,
     )
-    return 0 if status == "same" else 1
+
+    # Counting fuel slows a run, so it is done on runs of their own and with fewer rounds: the ratio does not need more.
+    work_fuel = {
+        side: fuel_spent(runner, module, arguments.fuel_rounds) - fuel_spent(runner, module, 0)
+        for side, module in modules.items()
+    }
+    ratios = {
+        "work_fuel": (work_fuel["pipeline"] / work_fuel["native"], MOST_WORK_FUEL_RATIO),
+        "module_bytes": (
+            os.path.getsize(modules["pipeline"]) / os.path.getsize(modules["native"]),
+            MOST_MODULE_BYTES_RATIO,
+        ),
+    }
+    within = True
+    for measure, (ratio, most) in ratios.items():
+        verdict = "within" if ratio <= most else "over"
+        within = within and ratio <= most
+        print(f"{verdict} limit={measure} ratio={ratio:.4f} most={most}", flush=True)
+
+    return 0 if status == "same" and within else 1
 
 
 if __name__ == "__main__":
