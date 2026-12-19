@@ -4,6 +4,9 @@
 //!
 //! Exit status 0 means a result was written, and a unit emit refuses is such a result. A non-zero status is a
 //! fault: the input could not be read or is not a `UnitIr`, or an output could not be written.
+//!
+//! A function compiled without an optional pass (`guard.rs`) is one line on standard error, which is no part of
+//! the result.
 
 use std::process::ExitCode;
 
@@ -29,6 +32,9 @@ fn run() -> Result<(), String> {
     let input = std::fs::read(INPUT_PATH).map_err(|error| format!("cannot read {INPUT_PATH}: {error}"))?;
     let output = sabi_emit::run(&input).map_err(|error| format!("input: {error}"))?;
 
+    for fallback in &output.fallbacks {
+        eprintln!("emit: note: {fallback}");
+    }
     for staged in &output.staged {
         let path = format!("{STAGED_DIRECTORY}/{}", staged.name);
         std::fs::write(&path, &staged.framed).map_err(|error| format!("cannot write {path}: {error}"))?;

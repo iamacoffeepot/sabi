@@ -271,6 +271,11 @@ switches! {
     /// after the last step, when any step rewrote it, and the refusal names every step that did; the inliner's
     /// cleaning keeps its own check either way.
     VerifyEach => "verify_each",
+    /// The guard on this program's own steps (`guard.rs`): a step does not run on a function over the budget the
+    /// `guard_` limits set, and a step that fails, or leaves a function the check refuses, is undone and noted,
+    /// and the function compiled without it. Off, there is no budget, and such a step refuses the function by
+    /// name: for finding a fault in a pass.
+    Guard => "guard",
 }
 
 limits! {
@@ -308,6 +313,15 @@ limits! {
     /// Counted fills (`counted_fill.rs`): the fewest turns a fill is called for. A fill is a call into the host,
     /// so a loop about to make fewer turns runs as it is.
     CountedFillTurns => "counted_fill_turns" = 16,
+    /// The guard (`guard.rs`): this program's own steps do not run on a function of more instructions than this,
+    /// counted as its table has them, removed ones among them. The three `guard_` limits are set seven to nine
+    /// times above the largest function of the tree and its macro crate (34,043 instructions, 5,669 blocks, 2,324
+    /// slots, over 232 units), so that they turn away only a body no person wrote.
+    GuardInstructions => "guard_instructions" = 250_000,
+    /// The guard: the most blocks of a function the steps run on.
+    GuardBlocks => "guard_blocks" = 50_000,
+    /// The guard: the most frame slots of a function the steps run on.
+    GuardStackSlots => "guard_stack_slots" = 20_000,
 }
 
 /// The set holds one bit for each switch.

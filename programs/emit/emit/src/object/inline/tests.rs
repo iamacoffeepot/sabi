@@ -33,11 +33,17 @@ fn calls_left(function: &ir::Function) -> usize {
     instructions.filter(|&inst| function.dfg.insts[inst].opcode().is_call()).count()
 }
 
+/// Plans for the body in `context`, as the function with module id 0, and carries the plan out, as the step does.
+fn plan_and_carry_out(inlinable: &Inlinable, context: &mut Context) -> cranelift_codegen::CodegenResult<bool> {
+    let plan = inlinable.plan(0, &context.func);
+    inlinable.carry_out(plan, context)
+}
+
 fn inline_into(caller: ir::Function, offered: &[Prepared]) -> ir::Function {
     let flags = Flags::new(cranelift_codegen::settings::builder());
     let inlinable = Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, Switches::default());
     let mut context = Context::for_function(caller);
-    inlinable.inline_into(0, &mut context).unwrap();
+    plan_and_carry_out(&inlinable, &mut context).unwrap();
     context.func
 }
 
@@ -77,7 +83,7 @@ fn a_callee_above_the_limit_a_unit_sets_keeps_its_calls() {
         let switches = super::super::switches::tell(unit_flags).unwrap().switches;
         let inlinable = Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, switches);
         let mut context = Context::for_function(caller.clone());
-        inlinable.inline_into(0, &mut context).unwrap();
+        plan_and_carry_out(&inlinable, &mut context).unwrap();
         calls_left(&context.func)
     };
 
@@ -256,7 +262,7 @@ fn compiled_with(text: &str, local: bool, switches: Switches) -> ir::Function {
     let inlinable = Inlinable::of(unit.iter(), &BTreeSet::new(), &flags, switches);
     let caller = unit.iter().find(|function| function.id.as_u32() == 0).unwrap();
     let mut context = Context::for_function(caller.body.clone());
-    inlinable.inline_into(0, &mut context).unwrap();
+    plan_and_carry_out(&inlinable, &mut context).unwrap();
     cranelift_codegen::verify_function(&context.func, &flags).unwrap();
     context.func
 }
@@ -454,6 +460,6 @@ fn a_callee_whose_address_is_taken_is_not_a_single_call() {
     let unit = [prepared(0, &caller, false), prepared(1, &callee, false)];
     let inlinable = Inlinable::of(unit.iter(), &BTreeSet::from([1]), &flags, Switches::default());
     let mut context = Context::for_function(caller);
-    inlinable.inline_into(0, &mut context).unwrap();
+    plan_and_carry_out(&inlinable, &mut context).unwrap();
     assert_eq!(calls_left(&context.func), 1);
 }

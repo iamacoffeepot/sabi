@@ -93,6 +93,16 @@ struct Callee {
     tier: Tier,
 }
 
+/// What inlining is to do to one caller, decided from its body without writing to it ([`Inlinable::plan`]).
+pub(super) enum Plan<'a> {
+    /// Nothing: no call of the body is taken in.
+    Nothing,
+    /// The caller took callees in while the unit was expanded: this is the body it is compiled from.
+    Expanded(&'a ir::Function),
+    /// Each call to take in, by the caller's instruction, and the module id of its callee.
+    Sites(BTreeMap<ir::Inst, u32>),
+}
+
 /// The bodies that may be inlined, by module function id, expanded and cleaned as above (not yet optimised).
 pub(super) struct Inlinable {
     bodies: BTreeMap<u32, Callee>,
@@ -142,14 +152,29 @@ impl Inlinable {
         inlinable
     }
 
-    /// Inlines into the body of the function with module id `caller` what the rules above allow. Returns whether
-    /// anything was inlined.
-    pub(super) fn inline_into(&self, caller: u32, context: &mut Context) -> CodegenResult<bool> {
+    /// What the rules above allow taking into `func`, the body of the function with module id `caller`. The body
+    /// is only read: a caller with nothing to take in is known before anything is written to it.
+    pub(super) fn plan(&self, caller: u32, func: &ir::Function) -> Plan<'_> {
         if let Some(expanded) = self.expanded.get(&caller) {
-            context.func = expanded.clone();
-            return Ok(true);
+            return Plan::Expanded(expanded);
         }
-        self.take_in(caller, context)
+        let sites = plan::sites(&self.bodies, caller, func, self.switches);
+        match sites.is_empty() {
+            true => Plan::Nothing,
+            false => Plan::Sites(sites),
+        }
+    }
+
+    /// Does to the body in `context` what `plan`, made for that body, says. Returns whether anything was inlined.
+    pub(super) fn carry_out(&self, plan: Plan<'_>, context: &mut Context) -> CodegenResult<bool> {
+        match plan {
+            Plan::Nothing => Ok(false),
+            Plan::Expanded(expanded) => {
+                context.func = expanded.clone();
+                Ok(true)
+            }
+            Plan::Sites(sites) => self.take_sites(sites, context),
+        }
     }
 
     /// The body cleaned, with the callees offered so far taken in and cleaned again, or nothing when the result fails
@@ -174,6 +199,11 @@ impl Inlinable {
         if planned.is_empty() {
             return Ok(false);
         }
+        self.take_sites(planned, context)
+    }
+
+    /// Takes the callees on offer into the body at the sites `planned`, which is not empty.
+    fn take_sites(&self, planned: BTreeMap<ir::Inst, u32>, context: &mut Context) -> CodegenResult<bool> {
         let mut inliner = UnitInliner { bodies: &self.bodies, planned, inlined: Vec::new() };
         let inlined = context.inline(&mut inliner)?;
         inliner.rename_symbols(&mut context.func);

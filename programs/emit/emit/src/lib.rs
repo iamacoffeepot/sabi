@@ -7,12 +7,13 @@
 //! that crate's `cranelift_module::Module`.
 
 pub mod alloc;
+pub mod guard;
 pub mod object;
 pub mod plain;
 pub mod result;
 pub mod unit_ir;
 
-pub use object::{EmitError, emit_object};
+pub use object::{EmitError, emit_object, emit_object_with_fallbacks};
 
 use result::EmitResult;
 use sabi_digest::Digest;
@@ -27,6 +28,9 @@ pub struct Output {
     pub result: Vec<u8>,
     /// The artifacts the result refers to: the object when the unit was emitted, nothing when it was refused.
     pub staged: Vec<Staged>,
+    /// Each time a function was compiled without optional passes (`guard.rs`), in the unit's order: notes for
+    /// the build, which are no part of the result.
+    pub fallbacks: Vec<guard::FunctionFallback>,
 }
 
 /// One artifact to stage beside the result.
@@ -44,11 +48,12 @@ pub struct Staged {
 pub fn run(input: &[u8]) -> Result<Output, unit_ir::DecodeError> {
     let unit = unit_ir::decode(input)?;
 
-    let object = match emit_object(&unit) {
+    let mut fallbacks = Vec::new();
+    let object = match emit_object_with_fallbacks(&unit, &mut fallbacks) {
         Ok(object) => object,
         Err(refusals) => {
             let result = result::encode(&EmitResult::Refused { refusals });
-            return Ok(Output { result, staged: Vec::new() });
+            return Ok(Output { result, staged: Vec::new(), fallbacks });
         }
     };
 
@@ -59,5 +64,5 @@ pub fn run(input: &[u8]) -> Result<Output, unit_ir::DecodeError> {
     let name = String::from_utf8(digest.hex().to_vec()).expect("hexadecimal digits are ASCII");
 
     let result = result::encode(&EmitResult::Emitted { object: *digest.bytes() });
-    Ok(Output { result, staged: vec![Staged { name, framed }] })
+    Ok(Output { result, staged: vec![Staged { name, framed }], fallbacks })
 }

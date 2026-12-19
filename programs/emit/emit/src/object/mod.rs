@@ -37,6 +37,7 @@ mod wide_compare;
 pub use error::EmitError;
 pub use left::{After, SlotLeft, bodies, slots_left};
 
+use crate::guard::FunctionFallback;
 use crate::result::Refusal;
 use crate::unit_ir::{SymbolKind, UnitIr};
 use clif_to_wasm::AddressType;
@@ -69,6 +70,15 @@ const DECLARED_FEATURES: &[&str] = &[
 /// The reasons list every data object and function that could not be defined, not only the first, in symbol-table
 /// order. A reason with no symbol refuses the unit as a whole, and is then the only one.
 pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
+    emit_object_with_fallbacks(unit, &mut Vec::new())
+}
+
+/// As [`emit_object`], and adds to `fallbacks` each time a function was compiled without optional passes
+/// (`guard.rs`), in the unit's order. A unit with fallbacks is emitted all the same.
+pub fn emit_object_with_fallbacks(
+    unit: &UnitIr,
+    fallbacks: &mut Vec<FunctionFallback>,
+) -> Result<Vec<u8>, Vec<Refusal>> {
     let whole_unit = |error: EmitError| vec![refusal(None, &error)];
 
     let version_matches = unit.cranelift_version == crate::CRANELIFT_VERSION;
@@ -134,8 +144,9 @@ pub fn emit_object(unit: &UnitIr) -> Result<Vec<u8>, Vec<Refusal>> {
             true => function::define_uncalled(&mut module, one),
             false => function::define(&mut module, one, &optimisation),
         };
-        if let Err(error) = defined {
-            refusals.push(refusal(Some(symbol), &error));
+        match defined {
+            Ok(found) => fallbacks.extend(found),
+            Err(error) => refusals.push(refusal(Some(symbol), &error)),
         }
     }
     if refusals.is_empty() {
@@ -245,4 +256,72 @@ fn options(address_type: AddressType, unit: &UnitIr, switches: Switches) -> Obje
     options.features = DECLARED_FEATURES.iter().map(|&feature| feature.to_owned()).collect();
     options.stub_unsupported = false;
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guard::{Cause, Measure};
+    use crate::unit_ir::{Function, FunctionEncoding, Linkage, Symbol};
+
+    /// One exported function whose slot promotion makes a value, in a unit optimised under `flags`.
+    fn unit_with_a_confined_slot(flags: &[(&str, &str)]) -> UnitIr {
+        let body = "function u0:0(i32) -> i32 system_v {
+            ss0 = explicit_slot 4, align = 4
+        block0(v0: i32):
+            v1 = stack_addr.i32 ss0
+            store notrap v0, v1
+            v2 = load.i32 notrap v1
+            return v2
+        }";
+        let mut all_flags = vec![("opt_level".to_owned(), "speed_and_size".to_owned())];
+        all_flags.extend(flags.iter().map(|&(name, value)| (name.to_owned(), value.to_owned())));
+        UnitIr {
+            name: "guarded".to_owned(),
+            target: "wasm32-wasip1".to_owned(),
+            cranelift_version: crate::CRANELIFT_VERSION.to_owned(),
+            flags: all_flags,
+            symbols: vec![Symbol {
+                name: "confined".to_owned(),
+                linkage: Linkage::Export,
+                kind: SymbolKind::Function { signature: "(i32) -> i32 system_v".to_owned(), import: None },
+            }],
+            functions: vec![Function {
+                symbol: 0,
+                location: None,
+                encoding: FunctionEncoding::ClifText,
+                body: body.as_bytes().to_vec(),
+            }],
+            data: Vec::new(),
+            source_files: Vec::new(),
+            source_locations: Vec::new(),
+            debug: None,
+        }
+    }
+
+    /// Catches a function over the budget refusing its unit, its fallbacks being lost on the way out of the
+    /// object, or the budget being read and then not kept: the object must be another than the one promotion
+    /// gives, and each note must name the function.
+    #[test]
+    fn a_function_over_the_budget_is_emitted_without_the_steps_and_noted() {
+        let mut none = Vec::new();
+        let promoted = emit_object_with_fallbacks(&unit_with_a_confined_slot(&[]), &mut none).unwrap();
+        assert_eq!(none, []);
+
+        let mut fallbacks = Vec::new();
+        let no_slots = unit_with_a_confined_slot(&[("emit.guard_stack_slots", "0")]);
+        let kept = emit_object_with_fallbacks(&no_slots, &mut fallbacks).unwrap();
+
+        assert_ne!(kept, promoted);
+        assert!(!fallbacks.is_empty());
+        for noted in &fallbacks {
+            assert_eq!(noted.function, "confined");
+            let Cause::OverBudget(excess) = &noted.fallback.cause else {
+                panic!("{noted}");
+            };
+            assert_eq!((excess.measure, excess.limit), (Measure::StackSlots, 0));
+        }
+        let passes: Vec<_> = fallbacks.iter().flat_map(|noted| &noted.fallback.passes).collect();
+        assert!(passes.contains(&&"promote"), "{passes:?}");
+    }
 }
