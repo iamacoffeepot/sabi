@@ -34,6 +34,7 @@ mod promote;
 mod scratch;
 mod sections;
 mod settings;
+mod slp;
 mod sroa;
 mod switches;
 mod symbols;

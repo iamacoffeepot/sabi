@@ -206,6 +206,23 @@ switches! {
     /// constants or values already computed for the block where they meet becomes a jump. With `columns`, it takes
     /// 0.05% off the tree's fuel and 0.16% off its module.
     DiamondsLate => "diamonds_late",
+    /// Adjacent stores written as fewer and wider ones, and adjacent loads joined into one value loaded as that
+    /// value (`slp/`), after the late load elimination and the dead-store sweep, with which it shares the
+    /// verifier's run. Each kind is a part below. Over the tree it takes 0.73% off the large program's fuel and
+    /// 1.27% off its module, for 1.5% of the time this program's steps take.
+    Slp => "slp",
+    /// The part of `slp` that takes a run of stores of constants: the constants of its wider pieces are stored.
+    /// Alone it takes 0.38% off the tree's fuel and 0.52% off its module.
+    SlpConstants => "slp_constants",
+    /// The part of `slp` that takes a run of loads stored at once, a copy: wider loads and stores move it. Alone
+    /// it takes 0.27% off the tree's fuel and 0.71% off its module.
+    SlpCopies => "slp_copies",
+    /// The part of `slp` that takes a run of stores of the parts one value was cut into: the value is stored. It
+    /// takes 0.04% off the tree's fuel and 0.02% off its module.
+    SlpSplit => "slp_split",
+    /// The part of `slp` that takes two adjacent loads joined by an extension, a shift and a `bor`: one load. It
+    /// takes 0.04% off the tree's fuel and 0.01% off its module.
+    SlpJoined => "slp_joined",
     /// Cranelift's mid-end, the run before the lowering, on the bodies a step rewrote since the first run. Off
     /// unless named: over a build of jaq it is 2.4% of this program's and the link's work, for 0.03% of the tree's
     /// instructions and none of jaq's.
@@ -347,9 +364,14 @@ limits! {
     /// of the branch a run takes: at 1, in the run after the mid-end alone, the tree's module is 0.25% smaller and
     /// its program spends 0.12% more fuel.
     DiamondSelects => "diamond_selects" = 0,
-    /// Unrolling (`unroll.rs`): the most turns a loop that is written out may make.
+    /// Unrolling (`unroll.rs`): the most turns a loop that is written out may make. The counted loops the tree's
+    /// crates still hold above it are mostly of ten turns and six to nine instructions; at 16 they are written out,
+    /// the tree's program spends the same fuel and its module is 21 bytes larger.
     UnrollTurns => "unroll_turns" = 8,
-    /// Unrolling: the most instructions the turns of one loop may hold, its own instructions times its turns.
+    /// Unrolling: the most instructions the turns of one loop may hold, its own instructions times its turns. The
+    /// tree's program spends the same fuel at 256, which lets in loops of six turns and some thirty instructions
+    /// and makes its module 360 bytes larger, and at 600, which lets in loops of four turns and a hundred
+    /// instructions and more and makes it 7,738 bytes larger.
     UnrollSize => "unroll_size" = 128,
     /// Counted fills (`counted_fill.rs`): the fewest turns a fill is called for. A fill is a call into the host,
     /// so a loop about to make fewer turns runs as it is.

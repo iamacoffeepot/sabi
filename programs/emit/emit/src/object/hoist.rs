@@ -648,6 +648,26 @@ impl Location {
         self.base == other.base && apart == 0 && self.size == other.size
     }
 
+    /// Whether the two are offsets from one base, so that their starts can be told apart by [`Location::start`].
+    pub(super) fn same_base(&self, other: &Self) -> bool {
+        self.base == other.base && self.width == other.width
+    }
+
+    /// Where the bytes start from the base, as a signed distance at the width of an address: `base + 0xffff_fffc`
+    /// starts at -4 in 32 bits. `None` at a width no address has.
+    pub(super) fn start(&self) -> Option<i64> {
+        let known = (1..=64).contains(&self.width);
+        known.then(|| {
+            let unused = u64::BITS - self.width;
+            (self.offset << unused) >> unused
+        })
+    }
+
+    /// How many bytes there are.
+    pub(super) fn bytes(&self) -> i64 {
+        self.size
+    }
+
     /// How the load `inst` of these bytes leaves its loop. One whose address the loop computes can only be a load
     /// from a frame slot, and takes a new address with it.
     fn frame_move(&self, inst: Inst, address_outside: bool) -> Move {
