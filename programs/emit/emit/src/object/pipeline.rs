@@ -38,8 +38,8 @@ use super::inline::{Inlinable, Plan};
 use super::scratch::Scratch;
 use super::switches::{Limit, Switch, Switches};
 use super::{
-    bounds_fold, columns, const_loads, counted_fill, diamonds, hoist, load_cse, loop_idiom, narrow_i128, promote,
-    slp, sroa, thread, unroll, wide_compare,
+    bounds_fold, columns, const_loads, counted_fill, diamonds, hoist, load_cse, loop_idiom, loop_opt, narrow_i128,
+    promote, slp, sroa, thread, unroll, wide_compare,
 };
 use crate::guard::{Budget, Checked, Fallback, Guard};
 use cranelift_codegen::Context;
@@ -330,6 +330,8 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::CountedFill, run: counted_fill, check: Check::Verified },
     Step { switch: Switch::Columns, run: columns, check: Check::WithStepAfter },
     Step { switch: Switch::DiamondsLate, run: diamonds, check: Check::Verified },
+    Step { switch: Switch::Rotate, run: rotate, check: Check::WithStepAfter },
+    Step { switch: Switch::Carried, run: carried, check: Check::Verified },
     Step { switch: Switch::MidEndLate, run: mid_end, check: Check::Own },
     Step { switch: Switch::Hoist, run: hoist, check: Check::Verified },
 ];
@@ -763,6 +765,49 @@ fn slp(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     }
     slp::write(body.func(), &found);
     Ok(Change::Rewrote)
+}
+
+/// Loops tested at their head, rotated for the step after: `carried` moves a load only from the top of a loop's
+/// header, and rotation makes the top of the body that. It runs after the loop idioms, the counted fills and the
+/// unrolling, which read a loop as tested at its head, and shares the verifier's run with `carried`, which
+/// rewrites what it rotated. Off unless the unit names it, as the part of `carried` it works for is
+/// (`switches.rs`). A body with no branch back is left before it is copied for the guard.
+fn rotate(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    if !hoist::branches_back(body.function()) {
+        return Ok(Change::Nothing);
+    }
+    let limits = loop_opt::rotate::Limits { header: unit.switches.limit(Limit::RotateHeader) };
+    let wanted = match unit.switches.on(Switch::RotateEvery) {
+        true => loop_opt::rotate::Wanted::Every,
+        false => loop_opt::rotate::Wanted::ForLoads,
+    };
+    let rotated = loop_opt::rotate::rotate(body.func(), limits, wanted);
+    let change = match rotated.loops {
+        0 => Change::Nothing,
+        _ => Change::Restructured,
+    };
+    Ok(change)
+}
+
+/// Loads taken out of loops: known before the loop, moved before it, or carried from turn to turn. Only the first
+/// is on unless the unit names the others: it adds no instruction, and the other two cost the tree's program more
+/// than they saved it (`switches.rs`). A body with no branch back is left before it is copied for the guard.
+fn carried(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    if !hoist::branches_back(body.function()) {
+        return Ok(Change::Nothing);
+    }
+    let parts = loop_opt::carried::Parts {
+        known: unit.switches.on(Switch::CarriedKnown),
+        moved: unit.switches.on(Switch::CarriedMoved),
+        carried: unit.switches.on(Switch::CarriedTurns),
+    };
+    let taken = loop_opt::carried::carry(body.func(), parts);
+    let change = match (taken.any(), taken.restructured()) {
+        (false, _) => Change::Nothing,
+        (true, false) => Change::Rewrote,
+        (true, true) => Change::Restructured,
+    };
+    Ok(change)
 }
 
 /// Loads of the frame's own bytes and conditional traps a loop repeats the same on every turn, moved to the block

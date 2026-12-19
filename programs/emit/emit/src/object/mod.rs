@@ -28,6 +28,7 @@ mod leb;
 mod left;
 mod load_cse;
 mod loop_idiom;
+mod loop_opt;
 mod narrow_i128;
 mod pipeline;
 mod promote;
