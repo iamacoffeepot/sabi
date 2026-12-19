@@ -185,7 +185,7 @@ pub(super) fn hoist_parts(func: &mut Function, parts: Parts) -> Hoisted {
 /// Whether some block ends in a branch to itself or to a block laid out before it. Every loop has one, however
 /// its blocks are laid out: no cycle goes only forward through an order. It costs one look at each block's last
 /// instruction.
-fn branches_back(func: &Function) -> bool {
+pub(super) fn branches_back(func: &Function) -> bool {
     let mut laid_out: SecondaryMap<Block, bool> = SecondaryMap::new();
     for block in func.layout.blocks() {
         laid_out[block] = true;
@@ -201,7 +201,7 @@ fn branches_back(func: &Function) -> bool {
     false
 }
 
-fn depth(nest: &LoopAnalysis, lp: Loop) -> usize {
+pub(super) fn depth(nest: &LoopAnalysis, lp: Loop) -> usize {
     let mut depth = 0;
     let mut enclosing = nest.loop_parent(lp);
     while let Some(outer) = enclosing {
@@ -405,7 +405,7 @@ fn twin(func: &Function, moved: &[(Location, Inst)], location: &Location, inst: 
 }
 
 /// Whether two loads read in the same way: one opcode, one result type, one set of flags.
-fn same_read(func: &Function, one: Inst, other: Inst) -> bool {
+pub(super) fn same_read(func: &Function, one: Inst, other: Inst) -> bool {
     let (
         InstructionData::Load { opcode, flags, .. },
         InstructionData::Load { opcode: other_opcode, flags: other_flags, .. },
@@ -419,7 +419,7 @@ fn same_read(func: &Function, one: Inst, other: Inst) -> bool {
 }
 
 /// Whether `value` is defined outside the loop, or by an instruction already planned to leave it.
-fn defined_outside(
+pub(super) fn defined_outside(
     func: &Function,
     inside: &SecondaryMap<Block, bool>,
     leaving: &SecondaryMap<Value, bool>,
@@ -439,7 +439,7 @@ fn defined_outside(
 
 /// The header and the blocks it runs into without a branch: each is entered only by the unconditional jump that
 /// ends the one before. Whatever the loop does, entering the header runs these in order.
-fn header_chain(
+pub(super) fn header_chain(
     func: &Function,
     cfg: &ControlFlowGraph,
     header: Block,
@@ -711,14 +711,14 @@ fn constant(func: &Function, value: Value) -> Option<i64> {
 }
 
 /// What a loop may write.
-struct Effects {
+pub(super) struct Effects {
     /// A call, or an instruction that writes memory in a way this pass does not follow: it may write anything.
     anything: bool,
     stores: Vec<Location>,
 }
 
 impl Effects {
-    fn of(func: &Function, blocks: &[Block]) -> Self {
+    pub(super) fn of(func: &Function, blocks: &[Block]) -> Self {
         let mut effects = Self { anything: false, stores: Vec::new() };
         for &block in blocks {
             for inst in func.layout.block_insts(block) {
@@ -736,13 +736,13 @@ impl Effects {
         effects
     }
 
-    fn may_write(&self, func: &Function, read: &Location) -> bool {
+    pub(super) fn may_write(&self, func: &Function, read: &Location) -> bool {
         self.anything || self.stores.iter().any(|store| !store.apart_from(read, func))
     }
 }
 
 /// The one block that enters the loop, when it does nothing else afterwards: it ends in a jump to the header.
-fn existing_preheader(
+pub(super) fn existing_preheader(
     func: &Function,
     cfg: &ControlFlowGraph,
     header: Block,
@@ -758,7 +758,7 @@ fn existing_preheader(
 }
 
 /// Puts a new block on every edge that enters the loop: it takes the header's parameters and passes them on.
-fn make_preheader(
+pub(super) fn make_preheader(
     func: &mut Function,
     cfg: &ControlFlowGraph,
     header: Block,

@@ -223,6 +223,32 @@ switches! {
     /// The part of `slp` that takes two adjacent loads joined by an extension, a shift and a `bor`: one load. It
     /// takes 0.04% off the tree's fuel and 0.01% off its module.
     SlpJoined => "slp_joined",
+    /// Loop rotation (`loop_opt/rotate.rs`): a loop tested at its head becomes a test before the loop and a loop
+    /// tested at its foot, so that the top of the body runs on every entry and `carried_moved` can take loads from
+    /// it. It runs after the last step that reads a loop tested at its head. Off unless named: with every part of
+    /// `carried` on it adds 0.001% to the tree's fuel and 0.04% to its module, and without it those parts add
+    /// 0.036% to the fuel. The lowered program runs one `if` and one `br` a turn whichever end the loop is tested
+    /// at, so a rotation saves nothing by itself.
+    Rotate => "rotate" off,
+    /// Rotation of every loop of the shape. Off, only a loop whose body begins with a load that `carried_moved`
+    /// then moves is rotated. Off unless named: it adds 0.70% to the tree's fuel and 0.64% to its module, for the
+    /// copies of the headers and for the values each turn then passes to the body's first block.
+    RotateEvery => "rotate_every" off,
+    /// Loads taken out of loops (`loop_opt/carried.rs`), after rotation: each of its three ways is a part below.
+    Carried => "carried",
+    /// The part of `carried` that replaces a load the loop leaves alone by the value the code before the loop
+    /// already holds of its bytes. It adds no instruction anywhere: 0.0014% off the tree's fuel and 72 bytes off
+    /// its module.
+    CarriedKnown => "carried_known",
+    /// The part of `carried` that moves a load the loop leaves alone from the top of the header to the block
+    /// before the loop. Off unless named: alone it adds 0.015% to the tree's fuel. A load in the loop is two
+    /// instructions a turn and a moved one is three before the loop and one a turn, so the move pays from the
+    /// fourth turn on, and the tree's loops mostly turn less.
+    CarriedMoved => "carried_moved" off,
+    /// The part of `carried` that makes a load at the top of the header, of bytes every path back to the header
+    /// knows the value of, a parameter of the header. Off unless named: alone it adds 0.015% to the tree's fuel,
+    /// and with `rotate` and the other parts on it takes 0.006% off.
+    CarriedTurns => "carried_turns" off,
     /// Cranelift's mid-end, the run before the lowering, on the bodies a step rewrote since the first run. Off
     /// unless named: over a build of jaq it is 2.4% of this program's and the link's work, for 0.03% of the tree's
     /// instructions and none of jaq's.
@@ -373,6 +399,9 @@ limits! {
     /// and makes its module 360 bytes larger, and at 600, which lets in loops of four turns and a hundred
     /// instructions and more and makes it 7,738 bytes larger.
     UnrollSize => "unroll_size" = 128,
+    /// Loop rotation (`loop_opt/rotate.rs`): the most instructions a header may hold before its branch for its
+    /// loop to be rotated. Each is copied to the test before the loop.
+    RotateHeader => "rotate_header" = 8,
     /// Counted fills (`counted_fill.rs`): the fewest turns a fill is called for. A fill is a call into the host,
     /// so a loop about to make fewer turns runs as it is.
     CountedFillTurns => "counted_fill_turns" = 16,
