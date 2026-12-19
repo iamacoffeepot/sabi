@@ -1,6 +1,7 @@
 //! Defining the unit's functions.
 
 use super::EmitError;
+use super::data::Tables;
 use super::inline;
 use super::pipeline::{self, Body, Unit};
 use super::switches::Switch;
@@ -127,17 +128,25 @@ pub(super) fn uncalled(
 /// Compiles one function after the inlining step, through the steps after it as `optimisation` says.
 ///
 /// The module only lowers: its flags have no optimisation level (`settings.rs`), so the mid-end runs where
-/// `pipeline.rs` places it and nowhere else. What is returned is each time the function went without steps.
+/// `pipeline.rs` places it and nowhere else. The lookup tables the steps wrote are defined in `tables`, and what is
+/// returned is each time the function went without steps.
 pub(super) fn define(
     module: &mut WasmObjectModule,
     taken_in: TakenIn,
     optimisation: &Optimisation<'_>,
+    tables: &mut Tables,
 ) -> Result<Vec<FunctionFallback>, EmitError> {
     let TakenIn { name, mut body, .. } = taken_in;
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
 
     if let Optimisation::On(unit) = optimisation {
         pipeline::after_take_in(unit, &mut body).map_err(failed)?;
+    }
+    // A lookup table the steps wrote is data of the object from here on, and the body names it as any other.
+    for table in body.take_tables() {
+        let data = tables.define(module, &table).map_err(|reason| failed(format!("lookup table: {reason}")))?;
+        let module_name = UserExternalName::new(DATA_NAMESPACE, data.as_u32());
+        body.func().params.reset_user_func_name(table.name, module_name);
     }
     let id = body.id;
     module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))?;

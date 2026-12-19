@@ -172,6 +172,9 @@ switches! {
     NarrowI128Memory => "narrow_i128_memory",
     /// Pre-mid-end lowering of `i128` shifts, multiplies, and split ops into `i64` pairs (`narrow_i128.rs`).
     NarrowI128 => "narrow_i128",
+    /// Diamond flattening (`diamonds.rs`), the run before the mid-end, which folds what the flattened branches
+    /// decided into the code after them. It takes 0.05% off the tree's fuel and 0.01% off its module.
+    DiamondsEarly => "diamonds_early",
     /// Cranelift's mid-end, the run between the two bounds folds.
     MidEndEarly => "mid_end_early",
     /// The bounds fold's run after the mid-end.
@@ -194,6 +197,15 @@ switches! {
     /// of turns (`counted_fill.rs`), after the loop idioms. It takes 1.4 to 1.8% off the tree's instructions and
     /// leaves jaq's as they are, for 0.1% of this program's work.
     CountedFill => "counted_fill",
+    /// Lookup tables (`columns/`): a `br_table` or a ladder of tests whose arms only give constants to the block
+    /// where they meet becomes a lookup of each constant by the key. It runs after the loop steps, on what the
+    /// mid-end left; before the mid-end it found nothing more. A destination Rust marks unreachable is a row that
+    /// holds anything when `lower_unreachable_edges` is on, which leaves the same branches out.
+    Columns => "columns",
+    /// Diamond flattening (`diamonds.rs`), the run after the lookup tables: a two-way branch whose sides only pick
+    /// constants or values already computed for the block where they meet becomes a jump. With `columns`, it takes
+    /// 0.05% off the tree's fuel and 0.16% off its module.
+    DiamondsLate => "diamonds_late",
     /// Cranelift's mid-end, the run before the lowering, on the bodies a step rewrote since the first run. Off
     /// unless named: over a build of jaq it is 2.4% of this program's and the link's work, for 0.03% of the tree's
     /// instructions and none of jaq's.
@@ -323,6 +335,18 @@ limits! {
     /// Edge threading: the most instructions copied onto one edge, from the blocks it no longer goes through.
     /// Two is where the gain stops growing: from 4 to 32 the tree's instructions rise again and the module grows.
     ThreadCopies => "thread_copies" = 2,
+    /// Lookup tables (`columns/`): the most WebAssembly instructions a lookup may run above the branch it replaces,
+    /// by the count of `columns/cost.rs`. From 2 a table whose rows all lead to one block is one test of the range,
+    /// and from 4 a switch on constants is a lookup behind such a test. With every lookup taken the tree's module
+    /// is 0.04% smaller and its program spends 0.10% more fuel: such a lookup has no indirect jump, and is more
+    /// instructions than a `br_table` and one arm's constant.
+    ColumnsExtra => "columns_extra" = 0,
+    /// Diamond flattening (`diamonds.rs`): the most `select`s written for one branch, one for each parameter its
+    /// two sides give different values that are not the truth values one and zero. At 0 a branch is flattened
+    /// only when its sides differ in nothing or in truth values. A `select` is one instruction more than the side
+    /// of the branch a run takes: at 1, in the run after the mid-end alone, the tree's module is 0.25% smaller and
+    /// its program spends 0.12% more fuel.
+    DiamondSelects => "diamond_selects" = 0,
     /// Unrolling (`unroll.rs`): the most turns a loop that is written out may make.
     UnrollTurns => "unroll_turns" = 8,
     /// Unrolling: the most instructions the turns of one loop may hold, its own instructions times its turns.

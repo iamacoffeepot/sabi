@@ -1,12 +1,14 @@
 //! Defining the unit's data objects.
 
 use super::EmitError;
+use super::columns;
 use super::custom_section::CustomSections;
 use super::initialisers::{self, Initialisers};
 use super::symbols::{Declared, Symbols};
 use crate::unit_ir::{DataContents, DataObject, UnitIr};
 use clif_to_wasm::object_module::WasmObjectModule;
-use cranelift_module::{DataDescription, Module};
+use cranelift_module::{DataDescription, DataId, Module};
+use std::collections::BTreeMap;
 
 /// Where the data objects of a unit put what is not their bytes.
 #[derive(Default)]
@@ -89,4 +91,90 @@ pub(super) fn define(
     }
 
     module.define_data(*id, &description).map_err(|error| failed(error.to_string()))
+}
+
+/// The lookup tables the unit's bodies read (`columns/`), each defined once: read-only data with no name, which
+/// only the bodies that asked for the same bytes name.
+#[derive(Default)]
+pub(super) struct Tables {
+    /// The data object of each table defined so far, by its bytes and alignment.
+    defined: BTreeMap<(Vec<u8>, u8), DataId>,
+}
+
+impl Tables {
+    /// The data object that holds the table's bytes, defined now unless a body before asked for the same.
+    pub(super) fn define(&mut self, module: &mut WasmObjectModule, table: &columns::Table) -> Result<DataId, String> {
+        let key = (table.bytes.clone(), table.align_bytes);
+        if let Some(&id) = self.defined.get(&key) {
+            return Ok(id);
+        }
+        let id = module.declare_anonymous_data(false, false).map_err(|error| error.to_string())?;
+        let mut description = DataDescription::new();
+        description.define(table.bytes.clone().into_boxed_slice());
+        description.set_align(u64::from(table.align_bytes));
+        module.define_data(id, &description).map_err(|error| error.to_string())?;
+        self.defined.insert(key, id);
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::unit_ir::{Function, FunctionEncoding, Linkage, Symbol, SymbolKind, UnitIr};
+
+    /// A switch on a byte whose every arm, and its default, gives a number: a lookup in a table of 256 rows.
+    fn classes(symbol: u32) -> Function {
+        let body = format!(
+            "function u0:{symbol}(i32) -> i32 system_v {{
+            block0(v0: i32):
+                v7 = load.i8 notrap v0
+                v1 = uextend.i32 v7
+                br_table v1, block4, [block1, block2, block1, block3]
+            block1:
+                v2 = iconst.i32 10
+                jump block5(v2)
+            block2:
+                v3 = iconst.i32 11
+                jump block5(v3)
+            block3:
+                v4 = iconst.i32 200
+                jump block5(v4)
+            block4:
+                v5 = iconst.i32 12
+                jump block5(v5)
+            block5(v6: i32):
+                return v6
+            }}"
+        );
+        Function { symbol, location: None, encoding: FunctionEncoding::ClifText, body: body.into_bytes() }
+    }
+
+    /// Would catch a table a body reads that the object never defines, whose name the lowering could then not
+    /// place, and the same bytes defined once for each body that reads them.
+    #[test]
+    fn a_lookup_table_two_bodies_read_is_data_of_the_object_once() {
+        let exported = |name: &str| Symbol {
+            name: name.to_owned(),
+            linkage: Linkage::Export,
+            kind: SymbolKind::Function { signature: "(i32) -> i32 system_v".to_owned(), import: None },
+        };
+        let unit = UnitIr {
+            name: "classes".to_owned(),
+            target: "wasm32-wasip1".to_owned(),
+            cranelift_version: crate::CRANELIFT_VERSION.to_owned(),
+            flags: vec![("opt_level".to_owned(), "speed_and_size".to_owned())],
+            symbols: vec![exported("class_of"), exported("class_of_again")],
+            functions: vec![classes(0), classes(1)],
+            data: Vec::new(),
+            source_files: Vec::new(),
+            source_locations: Vec::new(),
+            debug: None,
+        };
+        let object = crate::emit_object(&unit).expect("the unit is emitted");
+
+        let mut table = vec![12; 256];
+        table[..4].copy_from_slice(&[10, 11, 10, 200]);
+        let found = object.windows(table.len()).filter(|window| *window == table.as_slice()).count();
+        assert_eq!(found, 1);
+    }
 }

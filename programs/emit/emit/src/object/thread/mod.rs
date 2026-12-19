@@ -121,6 +121,12 @@ pub(super) fn thread(func: &mut Function, limits: Limits) -> Threaded {
     threaded
 }
 
+/// The greatest number the value can be, read unsigned, as its own instruction and a few of its operands say:
+/// what the pass knows of a value no edge decided. `None` for a value that is not an integer of at most 64 bits.
+pub(super) fn greatest(func: &Function, value: Value) -> Option<u64> {
+    known::of(func, &known::Decided::new(), value).map(|span| span.most)
+}
+
 /// The blocks an edge can be taken through: each block one of `edges` enters, and each block one of those leads
 /// to, that is no loop header and holds no more instructions to copy than one edge may carry. A way starts at one
 /// of the edges and goes on only through such blocks or through blocks made on an edge taken before it, and a

@@ -10,8 +10,8 @@
 //! notes, and the steps run again without that one. So a fault in a pass costs a function that pass and never the
 //! build, and never gives a wrong module. A unit that turns `guard` off gets the fault as a refusal that names
 //! the pass instead, which is what a bisection wants. Cranelift's own mid-end is the exception to all of it: it
-//! is not optional, and it checks itself when the unit's flags ask. Edge threading is checked in one run with the
-//! step after it ([`Check::WithStepAfter`]), and the two are then undone together.
+//! is not optional, and it checks itself when the unit's flags ask. Edge threading and the lookup tables are each
+//! checked in one run with the step after ([`Check::WithStepAfter`]), and the two are then undone together.
 //!
 //! The mid-end is in the order twice, and its second run takes only a body a step rewrote since the first
 //! ([`MidEnd`]): run again on what it left itself, it moved no workload's instruction count and cost a ninth of
@@ -32,8 +32,8 @@
 use super::inline::{Inlinable, Plan};
 use super::switches::{Limit, Switch, Switches};
 use super::{
-    bounds_fold, const_loads, counted_fill, hoist, load_cse, loop_idiom, narrow_i128, promote, sroa, thread,
-    unroll, wide_compare,
+    bounds_fold, columns, const_loads, counted_fill, diamonds, hoist, load_cse, loop_idiom, narrow_i128, promote,
+    sroa, thread, unroll, wide_compare,
 };
 use crate::guard::{Budget, Checked, Fallback, Guard};
 use cranelift_codegen::Context;
@@ -101,6 +101,8 @@ pub(super) struct Body {
     guarding: bool,
     /// Each time the body went without steps, in the order it happened.
     fallbacks: Vec<Fallback>,
+    /// The lookup tables the body reads, for the object to define (`columns/`).
+    tables: Vec<columns::Table>,
 }
 
 /// A body with its control-flow graph and dominator tree.
@@ -130,12 +132,18 @@ impl Body {
             guard: Guard::default(),
             guarding: false,
             fallbacks: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
     /// Each time the body went without steps so far, which the body then no longer holds.
     pub(super) fn take_fallbacks(&mut self) -> Vec<Fallback> {
         std::mem::take(&mut self.fallbacks)
+    }
+
+    /// The lookup tables the steps wrote, each under the name the body reads it by. The body has none after.
+    pub(super) fn take_tables(&mut self) -> Vec<columns::Table> {
+        std::mem::take(&mut self.tables)
     }
 
     /// The function as it now is, to read. A step that can tell from this that it has nothing to do costs the
@@ -262,6 +270,7 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::LoadCseEarly, run: load_cse, check: Check::WithStepAfter },
     Step { switch: Switch::BoundsFoldEarly, run: bounds_fold, check: Check::Verified },
     Step { switch: Switch::NarrowI128, run: narrow_i128, check: Check::WithStepAfter },
+    Step { switch: Switch::DiamondsEarly, run: diamonds, check: Check::Verified },
     Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
     Step { switch: Switch::Unroll, run: unroll, check: Check::Verified },
     Step { switch: Switch::LoadCseLate, run: load_cse, check: Check::WithStepAfter },
@@ -269,6 +278,8 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::BoundsFoldLate, run: bounds_fold, check: Check::Verified },
     Step { switch: Switch::LoopIdiom, run: loop_idiom, check: Check::Verified },
     Step { switch: Switch::CountedFill, run: counted_fill, check: Check::Verified },
+    Step { switch: Switch::Columns, run: columns, check: Check::WithStepAfter },
+    Step { switch: Switch::DiamondsLate, run: diamonds, check: Check::Verified },
     Step { switch: Switch::MidEndLate, run: mid_end, check: Check::Own },
     Step { switch: Switch::Hoist, run: hoist, check: Check::Verified },
 ];
@@ -312,9 +323,11 @@ enum Attempt {
 /// withholds at least one step more, so the last run through is of the steps the body takes without a fault.
 fn run_steps(steps: &[Step], unit: &Unit<'_>, body: &mut Body) -> Result<(), String> {
     let mid_end_before = body.mid_end;
+    let tables_before = body.tables.len();
     while let Attempt::WentBack = attempt(steps, unit, body)? {
         body.restructured();
         body.mid_end = mid_end_before;
+        body.tables.truncate(tables_before);
     }
     // Nothing is left to undo, and a body may wait long for its next step: it does not keep a copy meanwhile.
     let guard = std::mem::take(&mut body.guard);
@@ -644,6 +657,35 @@ fn counted_fill(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     Ok(Change::Restructured)
 }
 
+/// Lookups in place of the switches whose arms only give constants. It runs on what the mid-end and the loop
+/// steps leave, where an arm is a block of constants and a jump, and before the second run of diamond
+/// flattening, which takes the two-way branches a lookup leaves alone and shares the verifier's run with it. The
+/// arms nothing enters any more are removed here.
+fn columns(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let parts = columns::Parts { unreachable: unit.switches.on(Switch::LowerUnreachableEdges) };
+    let limits = columns::Limits { extra: unit.switches.limit(Limit::ColumnsExtra) };
+    let looked = columns::look_up(&mut body.context.func, unit.pointer_type, parts, limits, &mut body.tables);
+    if looked.switches == 0 {
+        return Ok(Change::Nothing);
+    }
+    body.remove_unreachable_blocks(unit).map_err(|reason| format!("removing unreachable blocks: {reason}"))?;
+    Ok(Change::Rewrote)
+}
+
+/// Either run of diamond flattening: jumps in place of the two-way branches whose sides only pick values. The
+/// run before the mid-end leaves it the picks to fold into the code after them; the run after it takes what the
+/// mid-end and the loop steps laid bare, and the two-way branches the lookup tables left. The sides nothing
+/// enters any more are removed here.
+fn diamonds(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let limits = diamonds::Limits { selects: unit.switches.limit(Limit::DiamondSelects) };
+    let flattened = diamonds::flatten(body.func(), limits);
+    if flattened.branches == 0 {
+        return Ok(Change::Nothing);
+    }
+    body.remove_unreachable_blocks(unit).map_err(|reason| format!("removing unreachable blocks: {reason}"))?;
+    Ok(Change::Rewrote)
+}
+
 /// Loads of the frame's own bytes and conditional traps a loop repeats the same on every turn, moved to the block
 /// before it. Two parts are left off. Operations with no effect: moved, they cost less fuel and no less time,
 /// because the runner's own compiler hoists them again (0.09% less fuel on the tree and 0.11% more instructions
@@ -798,6 +840,7 @@ mod tests {
         let isa = isa();
         let mut body = body_that_returns_its_parameter();
         let steps = [
+            Step { switch: Switch::DiamondsEarly, run: diamonds, check: Check::Verified },
             Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
             Step { switch: Switch::LoopIdiom, run: add_zero_to_the_result, check: Check::Verified },
             Step { switch: Switch::MidEndLate, run: mid_end, check: Check::Own },
