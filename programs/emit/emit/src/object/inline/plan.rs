@@ -44,11 +44,11 @@ pub(super) fn sites(
     let mut looped = Vec::new();
     let mut straight = Vec::new();
     for (block, inst, callee) in calls {
-        let cold_block = cold.contains(&block) || func.layout.is_cold(block);
+        let cold_block = cold.contains(block) || func.layout.is_cold(block);
         if cold_block {
             continue;
         }
-        let loop_block = in_loop.contains(&block);
+        let loop_block = in_loop.contains(block);
         match (loop_block, bodies[&callee].tier) {
             (true, _) => looped.push((inst, callee)),
             (false, Tier::AnyHotSite | Tier::OnlyCall) => straight.push((inst, callee)),

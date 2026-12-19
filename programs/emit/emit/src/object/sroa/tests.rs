@@ -62,7 +62,7 @@ fn prepared(text: &str) -> (Prepared, Function) {
 /// Runs the pass and then promotion, as the pipeline does, and verifies after each.
 fn split(text: &str) -> (Prepared, promote::Promoted, Function) {
     let (prepared, mut func) = prepared(text);
-    let promoted = promote::promote(&mut func, Switches::default());
+    let promoted = promote::promote(&mut func, Switches::default(), &mut promote::Scratch::default());
     verified(&func);
     (prepared, promoted, func)
 }

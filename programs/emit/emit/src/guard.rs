@@ -23,7 +23,8 @@
 //!   check, to go back only that far, was three and a half copies a function and 2% of this program's time over
 //!   the units of the tree; one copy is 1%.
 //! - The copy is taken by [`Guard::snapshot`], which a caller may put off until an admitted pass first asks to
-//!   write: a function no pass has anything to do on is never copied.
+//!   write: a function no pass has anything to do on is never copied. A pass that replaces the function whole
+//!   hands the one it replaced to [`Guard::keep`], which is then that copy without copying.
 //! - A pass that says it changed nothing is not checked.
 //! - Passes that usually rewrite the same functions can share one check: note each with [`Guard::rewrote`] and
 //!   call [`Guard::check`] once. They are then withheld together.
@@ -209,6 +210,14 @@ impl Guard {
         }
     }
 
+    /// As [`Guard::snapshot`], of a function the caller no longer needs: `func` as it was before an admitted pass
+    /// replaced it whole. It is kept when no copy is held, and nothing is copied.
+    pub fn keep(&mut self, func: Function) {
+        if self.snapshot.is_none() {
+            self.snapshot = Some(func);
+        }
+    }
+
     /// Call when an admitted pass says it rewrote the function: the next [`Guard::check`] is of its work. A pass
     /// that says it changed nothing needs no call, and costs no check.
     pub fn rewrote(&mut self, pass: &'static str) {
@@ -335,6 +344,29 @@ mod tests {
             return v5
         }";
         cranelift_reader::parse_functions(text).unwrap().pop().unwrap()
+    }
+
+    /// Catches a function handed over to keep taking the place of the copy the guard already holds, which is of
+    /// the function before the first pass and is what an undone pass must give back; and one handed over when no
+    /// copy is held being dropped, so that an undone pass would leave what it wrote.
+    #[test]
+    fn a_function_kept_is_gone_back_to_unless_a_copy_was_held() {
+        let original = function();
+        let mut replaced = function();
+        replaced.signature.params.clear();
+
+        let mut guard = Guard::default();
+        guard.keep(original.clone());
+        let mut func = replaced.clone();
+        guard.failed("promote", "no room".to_owned(), &mut func);
+        assert_eq!(func.display().to_string(), original.display().to_string());
+
+        let mut guard = Guard::default();
+        guard.snapshot(&original);
+        guard.keep(replaced.clone());
+        let mut func = replaced;
+        guard.failed("promote", "no room".to_owned(), &mut func);
+        assert_eq!(func.display().to_string(), original.display().to_string());
     }
 
     fn text(func: &Function) -> String {

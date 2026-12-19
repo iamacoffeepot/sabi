@@ -41,7 +41,8 @@ fn plan_and_carry_out(inlinable: &Inlinable, context: &mut Context) -> cranelift
 
 fn inline_into(caller: ir::Function, offered: &[Prepared]) -> ir::Function {
     let flags = Flags::new(cranelift_codegen::settings::builder());
-    let inlinable = Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, Switches::default());
+    let inlinable =
+        Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, Switches::default(), &mut Scratch::default());
     let mut context = Context::for_function(caller);
     plan_and_carry_out(&inlinable, &mut context).unwrap();
     context.func
@@ -81,7 +82,7 @@ fn a_callee_above_the_limit_a_unit_sets_keeps_its_calls() {
     let offered = [prepared(1, &callee, false)];
     let calls_with = |unit_flags: &[(String, String)]| {
         let switches = super::super::switches::tell(unit_flags).unwrap().switches;
-        let inlinable = Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, switches);
+        let inlinable = Inlinable::of(offered.iter(), &BTreeSet::new(), &flags, switches, &mut Scratch::default());
         let mut context = Context::for_function(caller.clone());
         plan_and_carry_out(&inlinable, &mut context).unwrap();
         calls_left(&context.func)
@@ -247,6 +248,11 @@ fn compiled(text: &str, local: bool) -> ir::Function {
 
 /// As [`compiled`], by a unit of the given settings.
 fn compiled_with(text: &str, local: bool, switches: Switches) -> ir::Function {
+    compiled_in(text, local, switches, &mut Scratch::default())
+}
+
+/// As [`compiled_with`], by a unit whose callees are cleaned in `scratch`.
+fn compiled_in(text: &str, local: bool, switches: Switches, scratch: &mut Scratch) -> ir::Function {
     let functions = cranelift_reader::parse_functions(text).unwrap();
     let unit: Vec<Prepared> = functions
         .iter()
@@ -259,7 +265,7 @@ fn compiled_with(text: &str, local: bool, switches: Switches) -> ir::Function {
         })
         .collect();
     let flags = Flags::new(cranelift_codegen::settings::builder());
-    let inlinable = Inlinable::of(unit.iter(), &BTreeSet::new(), &flags, switches);
+    let inlinable = Inlinable::of(unit.iter(), &BTreeSet::new(), &flags, switches, scratch);
     let caller = unit.iter().find(|function| function.id.as_u32() == 0).unwrap();
     let mut context = Context::for_function(caller.body.clone());
     plan_and_carry_out(&inlinable, &mut context).unwrap();
@@ -294,6 +300,27 @@ fn adder(id: u32, adds: u32, calls: Option<u32>) -> String {
 fn a_callee_is_offered_with_its_own_callees_taken_in() {
     let text = [adder(0, 1, Some(1)), adder(1, 1, Some(2)), adder(2, 1, None)].concat();
     assert_eq!(calls_left(&compiled(&text, false)), 0);
+}
+
+/// Catches a callee cleaned in what the scratch held for the callee before it, and a scratch the inliner hands on
+/// to the unit's bodies with a callee or its analyses still in it: a unit is expanded after another in the same
+/// scratch, and must give the caller it gives in a scratch of its own.
+#[test]
+fn a_unit_expanded_in_a_used_scratch_is_as_expanded_in_a_new_one() {
+    let chain = [adder(0, 1, Some(1)), adder(1, 1, Some(2)), adder(2, 1, None)].concat();
+    let cycle = [adder(0, 2, Some(1)), adder(1, 3, Some(2)), adder(2, 1, Some(1))].concat();
+    for (first, second) in [(&chain, &cycle), (&cycle, &chain)] {
+        let alone = compiled(second, false);
+
+        let mut scratch = Scratch::default();
+        compiled_in(first, false, Switches::default(), &mut scratch);
+        let after = compiled_in(second, false, Switches::default(), &mut scratch);
+
+        assert_eq!(after.display().to_string(), alone.display().to_string());
+        assert!(!scratch.context.cfg.is_valid());
+        assert!(!scratch.context.domtree.is_valid());
+        assert_eq!(scratch.context.func.layout.blocks().count(), 0);
+    }
 }
 
 /// Catches a callee measured as read: `u0:1` is three instructions until it takes in `u0:2`, small on its own, and
@@ -339,7 +366,7 @@ fn a_call_in_a_loop_is_taken_before_the_calls_ahead_of_the_loop() {
     let instructions = caller.layout.blocks().flat_map(|block| caller.layout.block_insts(block));
     let calls: Vec<ir::Inst> = instructions.filter(|&inst| caller.dfg.insts[inst].opcode().is_call()).collect();
     let call_blocks: Vec<bool> =
-        calls.iter().map(|&inst| in_loop.contains(&caller.layout.inst_block(inst).unwrap())).collect();
+        calls.iter().map(|&inst| in_loop.contains(caller.layout.inst_block(inst).unwrap())).collect();
     assert_eq!(call_blocks, [false]);
 }
 
@@ -458,7 +485,8 @@ fn a_callee_whose_address_is_taken_is_not_a_single_call() {
     let callee = functions.next().unwrap();
     let flags = Flags::new(cranelift_codegen::settings::builder());
     let unit = [prepared(0, &caller, false), prepared(1, &callee, false)];
-    let inlinable = Inlinable::of(unit.iter(), &BTreeSet::from([1]), &flags, Switches::default());
+    let inlinable =
+        Inlinable::of(unit.iter(), &BTreeSet::from([1]), &flags, Switches::default(), &mut Scratch::default());
     let mut context = Context::for_function(caller);
     plan_and_carry_out(&inlinable, &mut context).unwrap();
     assert_eq!(calls_left(&context.func), 1);

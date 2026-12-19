@@ -43,6 +43,7 @@ mod uncalled;
 
 use super::function::Prepared;
 use super::promote;
+use super::scratch::Scratch;
 use super::switches::{Limit, Switch, Switches};
 use cranelift_codegen::CodegenResult;
 use cranelift_codegen::Context;
@@ -54,6 +55,7 @@ pub(super) use uncalled::uncalled;
 use shape::{cold_blocks, hot_instruction_count, instruction_count, plain_body, single_calls};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// The namespace `cranelift_module` gives functions in a body's names (as in `function.rs`).
 const FUNCTION_NAMESPACE: u32 = 0;
@@ -87,7 +89,8 @@ enum Tier {
 
 /// One cleaned, expanded callee offered to callers in the same unit.
 struct Callee {
-    body: ir::Function,
+    /// Shared with [`Inlinable::expanded`] when the callee took in callees of its own: one copy serves both.
+    body: Rc<ir::Function>,
     hot_size: usize,
     total_size: usize,
     tier: Tier,
@@ -108,7 +111,7 @@ pub(super) struct Inlinable {
     bodies: BTreeMap<u32, Callee>,
     /// Each function that took in a callee while the unit was expanded, by module id: the body it is compiled
     /// from. A function missing here is expanded when it is compiled.
-    expanded: BTreeMap<u32, ir::Function>,
+    expanded: BTreeMap<u32, Rc<ir::Function>>,
     /// The unit's settings, for the limits a caller's growth keeps to.
     switches: Switches,
 }
@@ -116,12 +119,13 @@ pub(super) struct Inlinable {
 impl Inlinable {
     /// The unit's functions that pass the rules above, each expanded and cleaned; `addressed` are the module ids of
     /// the functions whose address the unit's data holds, `flags` are the unit's, for the verifier, and `switches`
-    /// the unit's, for the passes the cleaning runs.
+    /// the unit's, for the passes the cleaning runs. Every body is cleaned in `scratch`, which is left at rest.
     pub(super) fn of<'a>(
         functions: impl Iterator<Item = &'a Prepared>,
         addressed: &BTreeSet<u32>,
         flags: &Flags,
         switches: Switches,
+        scratch: &mut Scratch,
     ) -> Self {
         let functions: Vec<&'a Prepared> = functions.collect();
         let single = single_calls(&functions, addressed);
@@ -142,13 +146,14 @@ impl Inlinable {
         let mut inlinable = Self { bodies: BTreeMap::new(), expanded: BTreeMap::new(), switches };
         for id in order::callees_first(&readable) {
             let function = readable[&id];
-            let Some(body) = inlinable.expand(id, &function.body, flags, switches) else {
+            let Some(body) = inlinable.expand(id, &function.body, flags, switches, scratch) else {
                 continue;
             };
             if let Some(callee) = offered(body, single_local_call(function), switches) {
                 inlinable.bodies.insert(id, callee);
             }
         }
+        scratch.rest();
         inlinable
     }
 
@@ -170,7 +175,7 @@ impl Inlinable {
         match plan {
             Plan::Nothing => Ok(false),
             Plan::Expanded(expanded) => {
-                context.func = expanded.clone();
+                context.func.clone_from(expanded);
                 Ok(true)
             }
             Plan::Sites(sites) => self.take_sites(sites, context),
@@ -181,14 +186,28 @@ impl Inlinable {
     /// the verifier. A body that took a callee in is kept for its own compilation. The first cleaning is checked
     /// only when nothing was taken in: otherwise the verifier sees the expanded body, cleaned again, and a fault of
     /// the first cleaning is caught there.
-    fn expand(&mut self, id: u32, body: &ir::Function, flags: &Flags, switches: Switches) -> Option<ir::Function> {
-        let mut context = Context::for_function(cleaned(body, flags, switches)?);
-        let took_any = self.take_in(id, &mut context).ok()?;
-        if !took_any {
-            return verified(context.func, flags, switches);
+    ///
+    /// The body is copied once, into `scratch`, and cleaned, expanded and cleaned again there: what comes out is
+    /// the function alone, and the scratch keeps its tables for the next body.
+    fn expand(
+        &mut self,
+        id: u32,
+        body: &ir::Function,
+        flags: &Flags,
+        switches: Switches,
+        scratch: &mut Scratch,
+    ) -> Option<Rc<ir::Function>> {
+        scratch.context.func.clone_from(body);
+        clean(scratch, flags, switches)?;
+        let took_any = self.take_in(id, &mut scratch.context).ok()?;
+        if took_any {
+            clean(scratch, flags, switches)?;
         }
-        let expanded = verified(cleaned(&context.func, flags, switches)?, flags, switches)?;
-        self.expanded.insert(id, expanded.clone());
+        let cleaned = std::mem::replace(&mut scratch.context.func, ir::Function::new());
+        let expanded = Rc::new(verified(cleaned, flags, switches)?);
+        if took_any {
+            self.expanded.insert(id, Rc::clone(&expanded));
+        }
         Some(expanded)
     }
 
@@ -213,10 +232,10 @@ impl Inlinable {
 
 /// What a cleaned, expanded body is offered as, or nothing when it is too large by the unit's limits or holds what
 /// the rules keep out.
-fn offered(body: ir::Function, single_local_call: bool, switches: Switches) -> Option<Callee> {
+fn offered(body: Rc<ir::Function>, single_local_call: bool, switches: Switches) -> Option<Callee> {
     let entry = body.layout.entry_block()?;
     let cold = cold_blocks(&body, &ControlFlowGraph::with_function(&body));
-    if cold.contains(&entry) {
+    if cold.contains(entry) {
         return None;
     }
     let total_size = instruction_count(&body);
@@ -285,22 +304,22 @@ impl Inline for UnitInliner<'_> {
         };
         let start = u32::try_from(caller.global_values.len()).expect("global values are numbered in 32 bits");
         self.inlined.push((start, index));
-        InlineCommand::Inline { callee: Cow::Borrowed(&self.bodies[&index].body), visit_callee: false }
+        InlineCommand::Inline { callee: Cow::Borrowed(&*self.bodies[&index].body), visit_callee: false }
     }
 }
 
-/// A copy of the body without the blocks its entry never reaches and with its confined slots promoted (unless the
-/// unit turned the promotion off, which turns it off here too), not yet checked; nothing when the unreachable code
-/// cannot be removed.
-fn cleaned(body: &ir::Function, flags: &Flags, switches: Switches) -> Option<ir::Function> {
-    let mut context = Context::for_function(body.clone());
+/// Cleans the body in `scratch` where it is: takes out the blocks its entry never reaches and promotes its confined
+/// slots (unless the unit turned the promotion off, which turns it off here too). The body is not yet checked.
+/// Nothing when the unreachable code cannot be removed.
+fn clean(scratch: &mut Scratch, flags: &Flags, switches: Switches) -> Option<()> {
+    let context = &mut scratch.context;
     context.compute_cfg();
     context.compute_domtree();
     context.eliminate_unreachable_code(flags).ok()?;
     if switches.on(Switch::Promote) {
-        promote::promote(&mut context.func, switches);
+        promote::promote(&mut context.func, switches, &mut scratch.promote);
     }
-    Some(context.func)
+    Some(())
 }
 
 /// The body, when Cranelift's verifier accepts it; a unit that turned the verifier off does not ask.

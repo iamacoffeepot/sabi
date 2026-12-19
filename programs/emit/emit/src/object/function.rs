@@ -100,7 +100,8 @@ pub(super) fn take_in(prepared: Prepared, optimisation: &Optimisation<'_>) -> Re
 
     let mut body = Body::new(id, body);
     if let Optimisation::On(unit) = optimisation {
-        pipeline::take_in(unit, &mut body).map_err(|reason| EmitError::Function { symbol: name.clone(), reason })?;
+        let taken = body.with_scratch(unit, |body| pipeline::take_in(unit, body));
+        taken.map_err(|reason| EmitError::Function { symbol: name.clone(), reason })?;
     }
     Ok(TakenIn { name, local, body })
 }
@@ -137,11 +138,21 @@ pub(super) fn define(
     tables: &mut Tables,
 ) -> Result<Vec<FunctionFallback>, EmitError> {
     let TakenIn { name, mut body, .. } = taken_in;
-    let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
-
-    if let Optimisation::On(unit) = optimisation {
-        pipeline::after_take_in(unit, &mut body).map_err(failed)?;
+    match optimisation {
+        // The steps and the lowering work in the unit's scratch, one after the other.
+        Optimisation::On(unit) => body.with_scratch(unit, |body| {
+            let stepped = pipeline::after_take_in(unit, body);
+            let stepped = stepped.map_err(|reason| EmitError::Function { symbol: name.clone(), reason });
+            stepped.and_then(|()| lower(module, &name, body, tables))
+        })?,
+        Optimisation::Off => lower(module, &name, &mut body, tables)?,
     }
+    Ok(fallbacks(&name, &mut body))
+}
+
+/// Defines the lookup tables the steps wrote for the body, then lowers the body into the module.
+fn lower(module: &mut WasmObjectModule, name: &str, body: &mut Body, tables: &mut Tables) -> Result<(), EmitError> {
+    let failed = |reason: String| EmitError::Function { symbol: name.to_owned(), reason };
     // A lookup table the steps wrote is data of the object from here on, and the body names it as any other.
     for table in body.take_tables() {
         let data = tables.define(module, &table).map_err(|reason| failed(format!("lookup table: {reason}")))?;
@@ -149,8 +160,7 @@ pub(super) fn define(
         body.func().params.reset_user_func_name(table.name, module_name);
     }
     let id = body.id;
-    module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))?;
-    Ok(fallbacks(&name, &mut body))
+    module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))
 }
 
 /// Defines a function [`uncalled`] found as one trap, so that its symbol stays defined for the object's symbol
