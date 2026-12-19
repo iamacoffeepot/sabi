@@ -8,6 +8,7 @@
 use super::function::{self, Prepared};
 use super::pipeline::{self, Body, Unit};
 use super::promote::{self, Between, Callee, Kept, Reason};
+use super::scratch::Scratch;
 use super::switches::Switch;
 use super::symbols::{self, Declared};
 use super::{settings, switches};
@@ -16,6 +17,7 @@ use clif_to_wasm::AddressType;
 use clif_to_wasm::object_module::{WasmObjectModule, frontend_isa};
 use cranelift_codegen::ir::Function;
 use cranelift_codegen::settings::OptLevel;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The step after which the slots are counted.
@@ -153,15 +155,19 @@ fn each_body(unit: &UnitIr, settings: &[(String, String)], visit: &mut dyn FnMut
         AddressType::I32 => cranelift_codegen::ir::types::I32,
         AddressType::I64 => cranelift_codegen::ir::types::I64,
     };
+    let mut scratch = Scratch::default();
+    let inlinable = super::inlinable(
+        &prepared,
+        &super::addressed_in_data(unit, &symbols),
+        &*pass_isa,
+        settings.switches,
+        &mut scratch,
+    );
     let pipeline_unit = Unit {
         isa: &*pass_isa,
         switches: settings.switches,
-        inlinable: super::inlinable(
-            &prepared,
-            &super::addressed_in_data(unit, &symbols),
-            &*pass_isa,
-            settings.switches,
-        ),
+        inlinable,
+        scratch: RefCell::new(scratch),
         pointer_type,
         memset_id: symbols.global_function_id("memset"),
         memcmp_id: symbols.global_function_id("memcmp"),

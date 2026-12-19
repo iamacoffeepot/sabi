@@ -58,7 +58,7 @@ use super::switches::{Switch, Switches};
 use bits::{Held, Piece, Slices};
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::dominator_tree::DominatorTree;
-use cranelift_codegen::entity::PrimaryMap;
+use cranelift_codegen::entity::{EntitySet, PrimaryMap};
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{
     Block, ConstantData, Function, Inst, InstBuilder, InstructionData, JumpTable, MemFlagsData, Opcode, StackSlot,
@@ -186,14 +186,39 @@ struct Round {
     again: bool,
 }
 
+/// The tables a round works in, kept from one round to the next and from one function to the next
+/// (`scratch.rs`). A round computes each anew before it reads it, so what an earlier round left is never read.
+pub(super) struct Scratch {
+    cfg: ControlFlowGraph,
+    domtree: DominatorTree,
+    /// The instructions a round has an entry for: an access of a slot that goes, a bulk copy, or a wide load to
+    /// make in pieces. Nearly every instruction of a function is none of them, and is known as such by one bit
+    /// here, without a search of the round's maps.
+    entered: EntitySet<Inst>,
+    /// The `iadd`s that only compute a slot address, as the survey's `derived` has them: the same one bit.
+    derived: EntitySet<Inst>,
+}
+
+impl Default for Scratch {
+    /// Tables that hold nothing yet: making them allocates nothing.
+    fn default() -> Self {
+        Self {
+            cfg: ControlFlowGraph::new(),
+            domtree: DominatorTree::new(),
+            entered: EntitySet::new(),
+            derived: EntitySet::new(),
+        }
+    }
+}
+
 /// Promotes every slot of the function that the rules above allow, with the parts the unit's switches leave on.
-/// Returns what it did; nothing when it changed nothing.
-pub(super) fn promote(func: &mut Function, switches: Switches) -> Promoted {
-    promote_parts(func, Parts::of(switches))
+/// Returns what it did; nothing when it changed nothing. It works in `scratch`, whatever that held before.
+pub(super) fn promote(func: &mut Function, switches: Switches, scratch: &mut Scratch) -> Promoted {
+    promote_parts(func, Parts::of(switches), scratch)
 }
 
 /// Promotes every slot of the function that the rules allow with only `parts` on.
-fn promote_parts(func: &mut Function, parts: Parts) -> Promoted {
+fn promote_parts(func: &mut Function, parts: Parts, scratch: &mut Scratch) -> Promoted {
     let rounds = if parts.rounds {
         ROUNDS
     } else {
@@ -212,7 +237,7 @@ fn promote_parts(func: &mut Function, parts: Parts) -> Promoted {
 
     let mut total = Promoted::default();
     for _ in 0..rounds {
-        let round = promote_once(func, parts, copies);
+        let round = promote_once(func, parts, copies, scratch);
         copies = Copies::Leave;
         total.slots += round.promoted.slots;
         total.accesses += round.promoted.accesses;
@@ -232,7 +257,7 @@ enum Copies {
     Leave,
 }
 
-fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
+fn promote_once(func: &mut Function, parts: Parts, copies: Copies, scratch: &mut Scratch) -> Round {
     let nothing = Round { promoted: Promoted::default(), again: false };
     let Some(entry) = func.layout.entry_block() else {
         return nothing;
@@ -250,8 +275,21 @@ fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
     let touches = touches(&survey, &laid);
     let splits = planned_splits(func, &survey, &laid, &touches);
 
-    let cfg = ControlFlowGraph::with_function(func);
-    let domtree = DominatorTree::with_function(func, &cfg);
+    let Scratch { cfg, domtree, entered, derived } = scratch;
+    cfg.compute(func);
+    domtree.compute(func, cfg);
+    let (cfg, domtree) = (&*cfg, &*domtree);
+    entered.clear();
+    entered.ensure_capacity(func.dfg.num_insts());
+    for &inst in touches.keys().chain(survey.bulk.keys()).chain(splits.keys()) {
+        entered.insert(inst);
+    }
+    derived.clear();
+    derived.ensure_capacity(func.dfg.num_insts());
+    for &inst in survey.derived.keys() {
+        derived.insert(inst);
+    }
+    let (entered, derived) = (&*entered, &*derived);
 
     // Per block: the variables it writes, and those it reads before writing them.
     let blocks = func.dfg.num_blocks();
@@ -259,7 +297,7 @@ fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
     let mut exposed = Sets::new(blocks, pieces.len());
     let mut read = vec![false; pieces.len()];
     for block in func.layout.blocks() {
-        for inst in func.layout.block_insts(block) {
+        for inst in func.layout.block_insts(block).filter(|&inst| entered.contains(inst)) {
             effects(inst, &survey, &laid, &touches, &pieces, |variable, reads, writes| {
                 read[variable] |= reads;
                 if reads && !written.contains(block, variable) {
@@ -271,8 +309,8 @@ fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
             });
         }
     }
-    let live = ssa::liveness(&domtree, &cfg, &written, &exposed);
-    let parameters = ssa::parameters(func, &cfg, &domtree, pieces.len(), &written, &live);
+    let live = ssa::liveness(domtree, cfg, &written, &exposed);
+    let parameters = ssa::parameters(func, cfg, domtree, pieces.len(), &written, &live);
     if !parameters[index(entry)].is_empty() {
         return nothing;
     }
@@ -308,6 +346,8 @@ fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
         survey: &survey,
         laid: &laid,
         touches: &touches,
+        entered,
+        derived,
         splits: &splits,
         split_stores: &split_stores,
         pieces: &pieces,
@@ -339,7 +379,7 @@ fn promote_once(func: &mut Function, parts: Parts, copies: Copies) -> Round {
     }
     let Rewrite { removed, again, .. } = rewrite;
 
-    drop_carried(func, &cfg, &survey, &laid);
+    drop_carried(func, cfg, &survey, &laid);
     drop_slots(func, &laid);
     Round { promoted: Promoted { slots: laid.len(), accesses: removed }, again }
 }
@@ -643,6 +683,10 @@ struct Rewrite<'a> {
     survey: &'a Survey,
     laid: &'a BTreeMap<StackSlot, Laid>,
     touches: &'a BTreeMap<Inst, Touch>,
+    /// The keys of `touches`, of the survey's bulk copies and of `splits`, and the keys of the survey's `derived`
+    /// ([`Scratch`]).
+    entered: &'a EntitySet<Inst>,
+    derived: &'a EntitySet<Inst>,
     /// Wide loads from memory to make piece by piece, by load and by the store that uses each.
     splits: &'a BTreeMap<Inst, Inst>,
     split_stores: &'a BTreeMap<Inst, Inst>,
@@ -703,24 +747,7 @@ impl Rewrite<'_> {
     }
 
     fn instruction(&mut self, func: &mut Function, inst: Inst) {
-        if let Some(&touch) = self.touches.get(&inst) {
-            let access = self.survey.accesses[&inst];
-            if access.store {
-                self.store(func, inst, access, touch);
-            } else {
-                self.load(func, inst, access, touch);
-            }
-            func.layout.remove_inst(inst);
-            self.removed += 1;
-            return;
-        }
-        if let Some(&copy) = self.survey.bulk.get(&inst)
-            && self.copy(func, inst, copy)
-        {
-            return;
-        }
-        if let Some(&store) = self.splits.get(&inst) {
-            self.load_pieces(func, inst, store);
+        if self.entered.contains(inst) && self.entry(func, inst) {
             return;
         }
         if self.store_pieces(func, inst) {
@@ -728,7 +755,8 @@ impl Rewrite<'_> {
         }
         let names = match func.dfg.insts[inst] {
             InstructionData::StackAddr { stack_slot, .. } => Some(stack_slot),
-            _ => self.survey.derived.get(&inst).copied(),
+            _ if self.derived.contains(inst) => self.survey.derived.get(&inst).copied(),
+            _ => None,
         };
         let address_gone = names.is_some_and(|slot| self.laid.contains_key(&slot));
         if address_gone {
@@ -743,6 +771,32 @@ impl Rewrite<'_> {
                 call.append_argument(value, &mut dfg.value_lists);
             }
         }
+    }
+
+    /// Rewrites an instruction the round has an entry for. Returns whether that was all there is to do at it: a
+    /// bulk copy that stays a call is still to be looked at as any other instruction.
+    fn entry(&mut self, func: &mut Function, inst: Inst) -> bool {
+        if let Some(&touch) = self.touches.get(&inst) {
+            let access = self.survey.accesses[&inst];
+            if access.store {
+                self.store(func, inst, access, touch);
+            } else {
+                self.load(func, inst, access, touch);
+            }
+            func.layout.remove_inst(inst);
+            self.removed += 1;
+            return true;
+        }
+        if let Some(&copy) = self.survey.bulk.get(&inst)
+            && self.copy(func, inst, copy)
+        {
+            return true;
+        }
+        if let Some(&store) = self.splits.get(&inst) {
+            self.load_pieces(func, inst, store);
+            return true;
+        }
+        false
     }
 
     fn store(&mut self, func: &mut Function, inst: Inst, access: Access, touch: Touch) {

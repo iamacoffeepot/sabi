@@ -28,8 +28,14 @@
 //! them asks [`Body::flow`] or [`Body::loops`], which compute them only when no step has done so since the body's
 //! blocks last changed. A step keeps them for the next by returning [`Change::Rewrote`], which it may only when
 //! every block, every branch instruction and every branch destination is as it found them.
+//!
+//! The tables those analyses, the mid-end and the passes work in are the unit's, not the body's: a body takes the
+//! unit's [`Scratch`] for its steps and its lowering and gives it back at rest ([`Body::with_scratch`],
+//! `scratch.rs`), so one function's tables are cleared for the next and not freed and grown again. A body run
+//! outside [`Body::with_scratch`] works in tables of its own and comes out the same.
 
 use super::inline::{Inlinable, Plan};
+use super::scratch::Scratch;
 use super::switches::{Limit, Switch, Switches};
 use super::{
     bounds_fold, columns, const_loads, counted_fill, diamonds, hoist, load_cse, loop_idiom, narrow_i128, promote,
@@ -44,6 +50,7 @@ use cranelift_codegen::ir::{self, ExternalName, LibCall, Type, UserExternalName}
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::loop_analysis::LoopAnalysis;
 use cranelift_module::FuncId;
+use std::cell::RefCell;
 
 /// The namespace `cranelift_module` gives a function's name in a body.
 const FUNCTION_NAMESPACE: u32 = 0;
@@ -65,6 +72,9 @@ pub(super) struct Unit<'a> {
     pub(super) memcmp_id: Option<FuncId>,
     /// Unit-local read-only data objects eligible for constant load folding.
     pub(super) const_data: const_loads::ReadOnlyData<'a>,
+    /// The tables the unit's functions are compiled in, one function at a time (`scratch.rs`): at rest here
+    /// between two bodies.
+    pub(super) scratch: RefCell<Scratch>,
 }
 
 /// Whether the control-flow graph and dominator tree a body holds, or its loop nest, describe it as it now is.
@@ -90,7 +100,9 @@ enum MidEnd {
 pub(super) struct Body {
     /// The function's id in the module.
     pub(super) id: FuncId,
-    context: Context,
+    /// The function, in the tables its steps work in: its own, which hold nothing until a step fills them, or
+    /// the unit's while [`Body::with_scratch`] runs.
+    scratch: Scratch,
     flow: Analysis,
     loops: Analysis,
     mid_end: MidEnd,
@@ -125,7 +137,7 @@ impl Body {
     pub(super) fn new(id: FuncId, function: ir::Function) -> Self {
         Self {
             id,
-            context: Context::for_function(function),
+            scratch: Scratch::for_function(function),
             flow: Analysis::Stale,
             loops: Analysis::Stale,
             mid_end: MidEnd::Behind,
@@ -134,6 +146,24 @@ impl Body {
             fallbacks: Vec::new(),
             tables: Vec::new(),
         }
+    }
+
+    /// Runs `work` on the body with the unit's scratch in place of the body's own tables, and gives the scratch
+    /// back at rest for the unit's next body. What `work` leaves in the body is the function alone: the body
+    /// counts its analyses as not computed before and after, as they are in tables it has just been given.
+    pub(super) fn with_scratch<Done>(&mut self, unit: &Unit<'_>, work: impl FnOnce(&mut Body) -> Done) -> Done {
+        self.exchange_tables(unit);
+        let done = work(self);
+        self.exchange_tables(unit);
+        done
+    }
+
+    /// Exchanges the body's tables with the ones the unit holds, and puts those the unit then holds at rest.
+    fn exchange_tables(&mut self, unit: &Unit<'_>) {
+        let mut kept = unit.scratch.borrow_mut();
+        self.scratch.exchange_tables(&mut kept);
+        kept.rest();
+        self.restructured();
     }
 
     /// Each time the body went without steps so far, which the body then no longer holds.
@@ -149,20 +179,35 @@ impl Body {
     /// The function as it now is, to read. A step that can tell from this that it has nothing to do costs the
     /// body no copy for the guard.
     pub(super) fn function(&self) -> &ir::Function {
-        &self.context.func
+        &self.scratch.context.func
     }
 
     /// The function alone, to rewrite, for a pass that needs no analysis or computes its own.
     pub(super) fn func(&mut self) -> &mut ir::Function {
         self.before_a_write();
-        &mut self.context.func
+        &mut self.scratch.context.func
+    }
+
+    /// The function alone, to rewrite, with the tables slot promotion works in.
+    pub(super) fn func_to_promote(&mut self) -> (&mut ir::Function, &mut promote::Scratch) {
+        self.before_a_write();
+        (&mut self.scratch.context.func, &mut self.scratch.promote)
+    }
+
+    /// Makes `function` the body's function. Under the guard, the function it takes the place of is what the
+    /// guard goes back to when it holds no copy yet: it is kept, where a write to it would have copied it first.
+    pub(super) fn replace_function(&mut self, function: ir::Function) {
+        let replaced = std::mem::replace(&mut self.scratch.context.func, function);
+        if self.guarding {
+            self.guard.keep(replaced);
+        }
     }
 
     /// The whole compilation context, for the mid-end, the inliner and the lowering. What they leave of the
     /// analyses is not relied on: a step that hands this out returns [`Change::Restructured`] when it rewrote.
     pub(super) fn context(&mut self) -> &mut Context {
         self.before_a_write();
-        &mut self.context
+        &mut self.scratch.context
     }
 
     /// The function with its control-flow graph and dominator tree, computed now unless a step computed them and
@@ -170,7 +215,11 @@ impl Body {
     pub(super) fn flow(&mut self) -> Flow<'_> {
         self.before_a_write();
         self.compute_flow();
-        Flow { func: &mut self.context.func, cfg: &self.context.cfg, domtree: &self.context.domtree }
+        Flow {
+            func: &mut self.scratch.context.func,
+            cfg: &self.scratch.context.cfg,
+            domtree: &self.scratch.context.domtree,
+        }
     }
 
     /// As [`Body::flow`], with the loop nest.
@@ -179,14 +228,14 @@ impl Body {
         self.before_a_write();
         self.compute_flow();
         if self.loops == Analysis::Stale {
-            self.context.compute_loop_analysis();
+            self.scratch.context.compute_loop_analysis();
             self.loops = Analysis::Current;
         }
         Loops {
-            func: &mut self.context.func,
-            cfg: &self.context.cfg,
-            domtree: &self.context.domtree,
-            loops: &self.context.loop_analysis,
+            func: &mut self.scratch.context.func,
+            cfg: &self.scratch.context.cfg,
+            domtree: &self.scratch.context.domtree,
+            loops: &self.scratch.context.loop_analysis,
         }
     }
 
@@ -197,21 +246,21 @@ impl Body {
         self.before_a_write();
         self.restructured();
         self.compute_flow();
-        self.context.eliminate_unreachable_code(unit.isa.flags()).map_err(|error| error.to_string())
+        self.scratch.context.eliminate_unreachable_code(unit.isa.flags()).map_err(|error| error.to_string())
     }
 
     /// Every way a step gets the function to write to comes through here: under the guard, the function is
     /// copied first, unless the guard holds its copy already.
     fn before_a_write(&mut self) {
         if self.guarding {
-            self.guard.snapshot(&self.context.func);
+            self.guard.snapshot(&self.scratch.context.func);
         }
     }
 
     fn compute_flow(&mut self) {
         if self.flow == Analysis::Stale {
-            self.context.compute_cfg();
-            self.context.compute_domtree();
+            self.scratch.context.compute_cfg();
+            self.scratch.context.compute_domtree();
             self.flow = Analysis::Current;
         }
     }
@@ -381,7 +430,7 @@ fn attempt(steps: &[Step], unit: &Unit<'_>, body: &mut Body) -> Result<Attempt, 
 /// budget, having changed nothing. `None` when the step failed: the body went back.
 fn run_guarded(step: &Step, unit: &Unit<'_>, body: &mut Body, budget: &Budget) -> Option<Change> {
     let name = step.switch.name();
-    if !body.guard.admit(name, budget, &body.context.func) {
+    if !body.guard.admit(name, budget, &body.scratch.context.func) {
         return Some(Change::Nothing);
     }
     body.guarding = true;
@@ -390,7 +439,7 @@ fn run_guarded(step: &Step, unit: &Unit<'_>, body: &mut Body, budget: &Budget) -
     match ran {
         Ok(change) => Some(change),
         Err(reason) => {
-            body.guard.failed(name, reason, &mut body.context.func);
+            body.guard.failed(name, reason, &mut body.scratch.context.func);
             None
         }
     }
@@ -400,7 +449,7 @@ fn run_guarded(step: &Step, unit: &Unit<'_>, body: &mut Body, budget: &Budget) -
 /// guard held nothing to go back to, which is so in a unit that turned the guard off: the finding is then a
 /// refusal that names the steps.
 fn check(unit: &Unit<'_>, body: &mut Body) -> Result<Attempt, String> {
-    match body.guard.check(&mut body.context.func, unit.isa) {
+    match body.guard.check(&mut body.scratch.context.func, unit.isa) {
         Checked::Sound => Ok(Attempt::Finished),
         Checked::Undone => Ok(Attempt::WentBack),
         Checked::Refused(fallback) => Err(fallback.to_string()),
@@ -412,6 +461,11 @@ fn inline(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     let plan = unit.inlinable.plan(caller, body.function());
     if matches!(plan, Plan::Nothing) {
         return Ok(Change::Nothing);
+    }
+    // A body expanded with the unit takes the place of the one read, which the guard keeps without a copy.
+    if let Plan::Expanded(expanded) = plan {
+        body.replace_function(expanded.clone());
+        return Ok(Change::Restructured);
     }
     let inlined = unit.inlinable.carry_out(plan, body.context()).map_err(|error| error.to_string())?;
     let change = if inlined {
@@ -439,7 +493,8 @@ fn wide_compare(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 }
 
 fn promote(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
-    let promoted = promote::promote(body.func(), unit.switches);
+    let (func, scratch) = body.func_to_promote();
+    let promoted = promote::promote(func, unit.switches, scratch);
     let change = if promoted.slots > 0 {
         Change::Restructured
     } else {
@@ -490,7 +545,8 @@ fn thread(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 
     let promotes_again = unit.switches.on(Switch::ThreadPromote) && unit.switches.on(Switch::Promote);
     if promotes_again {
-        promote::promote(body.func(), unit.switches);
+        let (func, scratch) = body.func_to_promote();
+        promote::promote(func, unit.switches, scratch);
     }
     Ok(Change::Restructured)
 }
@@ -664,7 +720,7 @@ fn counted_fill(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 fn columns(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     let parts = columns::Parts { unreachable: unit.switches.on(Switch::LowerUnreachableEdges) };
     let limits = columns::Limits { extra: unit.switches.limit(Limit::ColumnsExtra) };
-    let looked = columns::look_up(&mut body.context.func, unit.pointer_type, parts, limits, &mut body.tables);
+    let looked = columns::look_up(&mut body.scratch.context.func, unit.pointer_type, parts, limits, &mut body.tables);
     if looked.switches == 0 {
         return Ok(Change::Nothing);
     }
@@ -729,11 +785,13 @@ mod tests {
     }
 
     fn unit(isa: &dyn TargetIsa, switches: Switches) -> Unit<'_> {
-        let inlinable = Inlinable::of(std::iter::empty(), &Default::default(), isa.flags(), switches);
+        let mut scratch = Scratch::default();
+        let inlinable = Inlinable::of(std::iter::empty(), &Default::default(), isa.flags(), switches, &mut scratch);
         Unit {
             isa,
             switches,
             inlinable,
+            scratch: RefCell::new(scratch),
             pointer_type: types::I32,
             memset_id: None,
             memcmp_id: None,
@@ -766,6 +824,107 @@ mod tests {
         }";
         let function = cranelift_reader::parse_functions(text).unwrap().pop().unwrap();
         Body::new(FuncId::from_u32(0), function)
+    }
+
+    /// A function with a loop, a join and two slots, one of which is written on both sides of the join: every
+    /// table of the scratch is filled for it, and for more blocks and instructions than the bodies above have.
+    fn body_with_a_loop_and_a_join() -> Body {
+        let text = "function u0:0(i32, i32) -> i32 system_v {
+            ss0 = explicit_slot 8, align = 4
+            ss1 = explicit_slot 4, align = 4
+        block0(v0: i32, v1: i32):
+            v2 = stack_addr.i32 ss0
+            v3 = stack_addr.i32 ss1
+            store notrap v0, v2
+            store notrap v1, v3
+            brif v0, block1, block2
+        block1:
+            store notrap v1, v2+4
+            jump block3
+        block2:
+            store notrap v0, v2+4
+            jump block3
+        block3:
+            v4 = load.i32 notrap v2+4
+            v5 = load.i32 notrap v3
+            v6 = iadd v4, v5
+            store notrap v6, v3
+            v11 = iconst.i32 100
+            v7 = icmp ult v6, v11
+            brif v7, block3, block4
+        block4:
+            v8 = load.i32 notrap v3
+            v9 = load.i32 notrap v2
+            v10 = iadd v8, v9
+            return v10
+        }";
+        let function = cranelift_reader::parse_functions(text).unwrap().pop().unwrap();
+        Body::new(FuncId::from_u32(0), function)
+    }
+
+    /// Catches a table of the unit's scratch that is read before it is computed anew: an analysis or a pass table
+    /// left by the function before would then steer the steps of the next one, and a unit's object would depend
+    /// on the order of its functions. Each body is taken through every step after a body of another shape, in
+    /// the same scratch, and must come out as it does alone in a scratch of its own.
+    #[test]
+    fn a_body_stepped_after_another_in_the_units_scratch_is_as_stepped_alone() {
+        let isa = isa();
+        let makers: [fn() -> Body; 2] = [body_with_a_confined_slot, body_with_a_loop_and_a_join];
+        for (first, second) in [(0, 1), (1, 0)] {
+            let mut alone = makers[second]();
+            run(&unit(&*isa, Switches::default()), &mut alone).unwrap();
+
+            let shared = unit(&*isa, Switches::default());
+            let mut before = makers[first]();
+            before.with_scratch(&shared, |body| run(&shared, body)).unwrap();
+            let mut after = makers[second]();
+            after.with_scratch(&shared, |body| run(&shared, body)).unwrap();
+
+            assert_eq!(after.function().display().to_string(), alone.function().display().to_string());
+            assert_eq!(after.take_fallbacks(), alone.take_fallbacks());
+        }
+    }
+
+    /// Catches a body that leaves its function or its analyses in the unit's scratch, where the next body's
+    /// lowering would check them against another function, and a body that comes back without its own function.
+    #[test]
+    fn a_body_gives_the_units_scratch_back_at_rest_and_keeps_its_function() {
+        let isa = isa();
+        let unit = unit(&*isa, Switches::default());
+        let mut body = body_with_a_loop_and_a_join();
+        let signature = body.function().signature.clone();
+
+        body.with_scratch(&unit, |body| {
+            body.flow();
+        });
+
+        let scratch = unit.scratch.borrow();
+        assert!(!scratch.context.cfg.is_valid());
+        assert!(!scratch.context.domtree.is_valid());
+        assert_eq!(scratch.context.func.layout.blocks().count(), 0);
+        assert_eq!(body.function().signature, signature);
+        assert_eq!(body.function().layout.blocks().count(), 5);
+        assert_eq!(body.flow, Analysis::Stale);
+    }
+
+    /// Catches a body that replaces its function under the guard without the guard holding the one replaced: a
+    /// step undone after it would then leave the function the step wrote.
+    #[test]
+    fn a_function_replaced_under_the_guard_comes_back_when_the_step_is_undone() {
+        fn replace_and_give_up(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+            let replacement = body_that_returns_its_parameter().scratch.context.func;
+            body.replace_function(replacement);
+            Err("no room".to_owned())
+        }
+        let isa = isa();
+        let mut body = body_with_a_confined_slot();
+        let before = body.function().display().to_string();
+        let steps = [Step { switch: Switch::Inline, run: replace_and_give_up, check: Check::Verified }];
+
+        run_steps(&steps, &unit(&*isa, Switches::default()), &mut body).unwrap();
+
+        assert_eq!(body.function().display().to_string(), before);
+        assert_eq!(body.take_fallbacks().len(), 1);
     }
 
     /// The loads and stores left in the body.

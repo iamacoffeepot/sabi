@@ -3,6 +3,7 @@
 use super::FUNCTION_NAMESPACE;
 use crate::object::function::Prepared;
 use cranelift_codegen::dominator_tree::DominatorTree;
+use cranelift_codegen::entity::EntitySet;
 use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::{self, Block, ExternalName, Opcode};
 use cranelift_codegen::traversals::Dfs;
@@ -63,10 +64,14 @@ pub(super) fn unit_callee(caller: &ir::Function, callee: ir::FuncRef) -> Option<
 }
 
 /// Blocks that belong to at least one natural loop (determined by backedges `u -> h` where `h` dominates `u`);
-/// `cfg` is the body's.
-pub(super) fn loop_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeSet<Block> {
+/// `cfg` is the body's. The sets here and in [`cold_blocks`] are one bit a block: every block of a body is put in
+/// and asked for, which in ordered sets was the larger part of what the inliner's measuring cost.
+pub(super) fn loop_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> EntitySet<Block> {
     let domtree = DominatorTree::with_function(body, cfg);
-    let mut in_loop: BTreeSet<Block> = BTreeSet::new();
+    let blocks = body.dfg.num_blocks();
+    let mut in_loop: EntitySet<Block> = EntitySet::with_capacity(blocks);
+    let mut loop_body: EntitySet<Block> = EntitySet::with_capacity(blocks);
+    let mut stack = Vec::new();
 
     for block in body.layout.blocks() {
         if !domtree.is_reachable(block) {
@@ -74,20 +79,21 @@ pub(super) fn loop_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeS
         }
         for succ in cfg.succ_iter(block) {
             if domtree.dominates(succ, block, &body.layout) {
-                let mut loop_body: BTreeSet<Block> = BTreeSet::new();
+                loop_body.clear();
                 loop_body.insert(succ);
-                let mut stack = Vec::new();
+                in_loop.insert(succ);
                 if loop_body.insert(block) {
+                    in_loop.insert(block);
                     stack.push(block);
                 }
                 while let Some(node) = stack.pop() {
                     for pred in cfg.pred_iter(node) {
                         if domtree.is_reachable(pred.block) && loop_body.insert(pred.block) {
+                            in_loop.insert(pred.block);
                             stack.push(pred.block);
                         }
                     }
                 }
-                in_loop.extend(loop_body);
             }
         }
     }
@@ -96,12 +102,14 @@ pub(super) fn loop_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeS
 
 /// Blocks that are only reachable through a `cold` block or cannot reach any return instruction (e.g. panic / trap
 /// paths); `cfg` is the body's.
-pub(super) fn cold_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeSet<Block> {
+pub(super) fn cold_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> EntitySet<Block> {
+    let blocks = body.dfg.num_blocks();
+    let mut cold: EntitySet<Block> = EntitySet::with_capacity(blocks);
     let Some(entry) = body.layout.entry_block() else {
-        return BTreeSet::new();
+        return cold;
     };
 
-    let mut hot_reachable: BTreeSet<Block> = BTreeSet::new();
+    let mut hot_reachable: EntitySet<Block> = EntitySet::with_capacity(blocks);
     if !body.layout.is_cold(entry) {
         let mut stack = vec![entry];
         hot_reachable.insert(entry);
@@ -114,7 +122,7 @@ pub(super) fn cold_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeS
         }
     }
 
-    let mut can_return: BTreeSet<Block> = BTreeSet::new();
+    let mut can_return: EntitySet<Block> = EntitySet::with_capacity(blocks);
     let mut rev_stack = Vec::new();
     for block in body.layout.blocks() {
         let returns = body.layout.last_inst(block).is_some_and(|inst| body.dfg.insts[inst].opcode().is_return());
@@ -130,7 +138,12 @@ pub(super) fn cold_blocks(body: &ir::Function, cfg: &ControlFlowGraph) -> BTreeS
         }
     }
 
-    body.layout.blocks().filter(|block| !hot_reachable.contains(block) || !can_return.contains(block)).collect()
+    for block in body.layout.blocks() {
+        if !hot_reachable.contains(block) || !can_return.contains(block) {
+            cold.insert(block);
+        }
+    }
+    cold
 }
 
 /// The instructions in the body's layout.
@@ -139,10 +152,10 @@ pub(super) fn instruction_count(body: &ir::Function) -> usize {
 }
 
 /// Instructions in non-cold blocks, excluding `nop`s and single-instruction jump forwarders.
-pub(super) fn hot_instruction_count(body: &ir::Function, cold: &BTreeSet<Block>) -> usize {
+pub(super) fn hot_instruction_count(body: &ir::Function, cold: &EntitySet<Block>) -> usize {
     let mut count = 0;
     for block in body.layout.blocks() {
-        if cold.contains(&block) {
+        if cold.contains(block) {
             continue;
         }
         let mut block_non_nop = 0usize;

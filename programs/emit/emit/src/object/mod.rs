@@ -31,6 +31,7 @@ mod loop_idiom;
 mod narrow_i128;
 mod pipeline;
 mod promote;
+mod scratch;
 mod sections;
 mod settings;
 mod sroa;
@@ -54,6 +55,8 @@ use data::Placed;
 use function::Optimisation;
 use inline::Inlinable;
 use pipeline::Unit;
+use scratch::Scratch;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use switches::{Switch, Switches};
 use symbols::{Declared, Symbols};
@@ -124,15 +127,21 @@ pub fn emit_object_with_fallbacks(
     };
     let addressed = addressed_in_data(unit, &symbols);
     let optimisation = match optimising {
-        true => Optimisation::On(Box::new(Unit {
-            isa: &*pass_isa,
-            switches: settings.switches,
-            inlinable: inlinable(&prepared, &addressed, &*pass_isa, settings.switches),
-            pointer_type,
-            memset_id: symbols.global_function_id("memset"),
-            memcmp_id: symbols.global_function_id("memcmp"),
-            const_data: const_loads::ReadOnlyData::from_unit(unit, &symbols),
-        })),
+        true => {
+            // One scratch for the unit: the inliner cleans the callees in it, then each body takes it in turn.
+            let mut scratch = Scratch::default();
+            let inlinable = inlinable(&prepared, &addressed, &*pass_isa, settings.switches, &mut scratch);
+            Optimisation::On(Box::new(Unit {
+                isa: &*pass_isa,
+                switches: settings.switches,
+                inlinable,
+                scratch: RefCell::new(scratch),
+                pointer_type,
+                memset_id: symbols.global_function_id("memset"),
+                memcmp_id: symbols.global_function_id("memcmp"),
+                const_data: const_loads::ReadOnlyData::from_unit(unit, &symbols),
+            }))
+        }
         false => Optimisation::Off,
     };
     // Every body goes through the inlining step before any is compiled, so that a local function whose every call
@@ -176,9 +185,10 @@ fn inlinable(
     addressed: &BTreeSet<u32>,
     isa: &dyn TargetIsa,
     switches: Switches,
+    scratch: &mut Scratch,
 ) -> Inlinable {
     let candidates = prepared.iter().map(|(_, one)| one).filter(|_| switches.on(Switch::Inline));
-    Inlinable::of(candidates, addressed, isa.flags(), switches)
+    Inlinable::of(candidates, addressed, isa.flags(), switches, scratch)
 }
 
 /// The module ids of the functions whose address some data object of the unit holds (a vtable, a function

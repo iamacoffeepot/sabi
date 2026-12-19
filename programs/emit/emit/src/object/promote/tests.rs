@@ -23,9 +23,63 @@ fn memory_accesses(func: &Function) -> usize {
 /// Promotes and verifies; returns what the pass did and the accesses it left.
 fn promoted(text: &str) -> (Promoted, usize, Function) {
     let mut func = parse(text);
-    let promoted = promote_parts(&mut func, Parts::ALL);
+    let promoted = promote_parts(&mut func, Parts::ALL, &mut Scratch::default());
     verified(&func);
     (promoted, memory_accesses(&func), func)
+}
+
+/// Catches a table of the scratch that a round reads as the function before left it: the graph or the dominator
+/// tree of another function would place the parameters, and its instructions' marks would be taken for this
+/// one's. Each function is promoted after one of another shape in the same scratch, and must come out as it does
+/// in a scratch of its own.
+#[test]
+fn a_function_promoted_in_a_used_scratch_is_as_promoted_in_a_new_one() {
+    let joined = "function u0:0(i32, i32) -> i32 system_v {
+            ss0 = explicit_slot 4, align = 4
+        block0(v0: i32, v1: i32):
+            brif v0, block1, block2
+        block1:
+            v2 = stack_addr.i32 ss0
+            store notrap v1, v2
+            jump block3
+        block2:
+            v3 = iconst.i32 7
+            v4 = stack_addr.i32 ss0
+            store notrap v3, v4
+            jump block3
+        block3:
+            v5 = stack_addr.i32 ss0
+            v6 = load.i32 notrap v5
+            return v6
+        }";
+    let offset = "function u0:0(i32) -> i32 system_v {
+            ss0 = explicit_slot 8, align = 4
+        block0(v0: i32):
+            v1 = stack_addr.i32 ss0
+            v2 = iconst.i32 4
+            v3 = iadd v1, v2
+            store notrap v0, v3
+            v4 = iconst.i32 1
+            v5 = iadd v0, v4
+            store notrap v5, v1
+            v6 = load.i32 notrap v3
+            v7 = load.i32 notrap v1
+            v8 = iadd v6, v7
+            return v8
+        }";
+    for (first, second) in [(joined, offset), (offset, joined)] {
+        let mut alone = parse(second);
+        let alone_promoted = promote_parts(&mut alone, Parts::ALL, &mut Scratch::default());
+
+        let mut scratch = Scratch::default();
+        promote_parts(&mut parse(first), Parts::ALL, &mut scratch);
+        let mut after = parse(second);
+        let after_promoted = promote_parts(&mut after, Parts::ALL, &mut scratch);
+
+        assert_eq!(after_promoted, alone_promoted);
+        assert_eq!(alone_promoted.slots, 1);
+        assert_eq!(after.display().to_string(), alone.display().to_string());
+    }
 }
 
 #[test]
@@ -475,7 +529,7 @@ fn fields_that_overlap_without_one_containing_the_other_keep_the_slot() {
 /// Promotes with only `parts` on and verifies.
 fn promoted_with(text: &str, parts: Parts) -> Function {
     let mut func = parse(text);
-    promote_parts(&mut func, parts);
+    promote_parts(&mut func, parts, &mut Scratch::default());
     verified(&func);
     func
 }
@@ -823,7 +877,7 @@ fn part_cases() -> [(&'static str, String, usize, usize); 6] {
 /// Promotes with only `parts` on and verifies; returns how many slots went.
 fn slots_gone(text: &str, parts: Parts) -> usize {
     let mut func = parse(text);
-    let promoted = promote_parts(&mut func, parts);
+    let promoted = promote_parts(&mut func, parts, &mut Scratch::default());
     verified(&func);
     promoted.slots
 }
