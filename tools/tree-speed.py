@@ -20,8 +20,8 @@ import time
 
 # The most the pipeline's program may spend and weigh, as a ratio to native rustc's at -O3. Lower a limit when a change
 # improves on it, so that the gain is kept. Raise one only with the reason in the same commit.
-MOST_WORK_FUEL_RATIO = 1.42
-MOST_MODULE_BYTES_RATIO = 1.23
+MOST_WORK_FUEL_RATIO = 1.38
+MOST_MODULE_BYTES_RATIO = 1.20
 
 
 def fuel_spent(runner: str, module: str, rounds: int) -> int:
