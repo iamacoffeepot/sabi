@@ -1,9 +1,9 @@
 //! Runs the linker on in-memory inputs.
 
 use crate::files::ArtifactFiles;
+use crate::settings::Passes;
 use sabi_link_arguments::OUTPUT_NAME;
 use sabi_link_arguments::Target;
-use sabi_link_fold::Switches;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -19,14 +19,9 @@ pub struct Refused {
     pub warnings: Vec<String>,
 }
 
-/// Links with the arguments given, which follow the linker's name and flavour. `switches` are the link's own: the
-/// passes over the linked module that it left on.
-pub fn link(
-    files: &ArtifactFiles,
-    target: Target,
-    arguments: &[String],
-    switches: Switches,
-) -> Result<Linked, Refused> {
+/// Links with the arguments given, which follow the linker's name and flavour. `passes` are the link's own: the
+/// passes over the linked module that it left on, and the profile that guides them.
+pub fn link(files: &ArtifactFiles, target: Target, arguments: &[String], passes: &Passes) -> Result<Linked, Refused> {
     // Wild falls back to running on the calling thread when it is told there are none to start.
     let command: Vec<&str> =
         target.linker_words().iter().copied().chain(arguments.iter().map(String::as_str)).collect();
@@ -45,7 +40,7 @@ pub fn link(
             module: if target.is_elf() {
                 module
             } else {
-                sabi_link_fold::folded(module, switches)
+                sabi_link_fold::folded_by(module, passes.switches, &passes.profile)
             },
             warnings,
         }),

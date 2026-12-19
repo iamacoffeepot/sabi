@@ -38,9 +38,11 @@ mod direct;
 mod inline;
 mod leb;
 mod module;
+mod profile;
 mod sections;
 mod switches;
 
+pub use profile::Profile;
 pub use switches::Limit;
 pub use switches::Switch;
 pub use switches::Switches;
@@ -120,19 +122,25 @@ pub struct Report {
 /// the pass does not apply. `switches` are the link's: a pass or a part it turned off does not run.
 #[must_use]
 pub fn folded(module: Vec<u8>, switches: Switches) -> Vec<u8> {
-    let Ok(passed) = fold_and_inline(&module, switches, Validation::Rewritten) else {
+    folded_by(module, switches, &Profile::none())
+}
+
+/// [`folded`], with step 11 guided by `profile`: what ran when the program was last measured (`profile.rs`). The
+/// profile reaches only what is taken into which caller, so the module does what it does without one, and the same
+/// module, switches and profile always give the same bytes.
+#[must_use]
+pub fn folded_by(module: Vec<u8>, switches: Switches, profile: &Profile) -> Vec<u8> {
+    let Ok(passed) = fold_and_inline(&module, switches, profile, Validation::Rewritten) else {
         return module;
     };
     let unwrap = switches.on(Switch::UnwrapBlocks);
 
     // Written once with its blocks unwrapped as each body is written, and checked once: the bytes the steps below
     // give whenever the module written without unwrapping is valid, for one write and one check fewer.
-    if unwrap {
-        if let Ok(written) = passed.carried.emitted_through(Through::Unwrapped) {
-            let unchecked = !passed.inlined && written.removed_blocks == 0;
-            if unchecked || valid(&written.module) {
-                return written.module;
-            }
+    if unwrap && let Ok(written) = passed.carried.emitted_through(Through::Unwrapped) {
+        let unchecked = !passed.inlined && written.removed_blocks == 0;
+        if unchecked || valid(&written.module) {
+            return written.module;
         }
     }
 
@@ -144,7 +152,7 @@ pub fn folded(module: Vec<u8>, switches: Switches) -> Vec<u8> {
         true => written.module,
         // The rounds checked each body they rewrote and left the module invalid all the same: run them again, each
         // checking its whole module as written, as they did before the module was carried between them.
-        false => match fold_and_inline(&module, switches, Validation::Every) {
+        false => match fold_and_inline(&module, switches, profile, Validation::Every) {
             Ok(passed) => match passed.carried.emitted_through(Through::Module) {
                 Ok(written) => written.module,
                 Err(_) => return module,
@@ -166,8 +174,14 @@ struct Passed<'a> {
 
 /// The module read once, folded, then with small callees taken into their callers and folded again, round after
 /// round until a round takes nothing or the rounds (`inline_rounds`) are spent.
-fn fold_and_inline(module: &[u8], switches: Switches, validation: Validation) -> Result<Passed<'_>, Refusal> {
+fn fold_and_inline<'a>(
+    module: &'a [u8],
+    switches: Switches,
+    profile: &Profile,
+    validation: Validation,
+) -> Result<Passed<'a>, Refusal> {
     let mut carried = Module::read(module)?;
+    carried.heat_by(profile, switches)?;
     if switches.on(Switch::DirectCalls) {
         carried.direct_calls()?;
     }

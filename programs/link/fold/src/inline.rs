@@ -14,6 +14,10 @@
 //! - non-pinned functions made unreachable by inlining are removed, and the resulting module is checked with
 //!   `wasmparser::Validator`.
 //!
+//! A link given a profile (`profile.rs`) decides a call it knows more of otherwise: a hot callee (`<= 480` code
+//! bytes) is taken at its hot calls whether or not a loop holds them, and a call in a function that never ran, or
+//! to one, takes no copy of a callee that has other calls. The profile reaches nothing but these choices.
+//!
 //! One run splices each callee as its body was before the run, so the calls inside a spliced body are not looked
 //! at; with `inline_rounds` above 1, `lib.rs` runs the step again on its own output to take them.
 
@@ -28,6 +32,7 @@ use crate::body::Template;
 use crate::leb;
 use crate::module::Module;
 use crate::module::Now;
+use crate::profile::Heat;
 use wasmparser::BinaryReader;
 use wasmparser::Chunk;
 use wasmparser::CompositeInnerType;
@@ -61,6 +66,12 @@ pub(crate) struct Limits {
     moved_bytes: usize,
     /// The most code bytes a caller reaches by taking moved callees.
     moved_caller_bytes: usize,
+    /// The most code bytes of a hot callee taken at a hot call, however many calls it has.
+    hot_bytes: usize,
+    /// The most code bytes one caller takes in over all its calls in the round, at a hot call.
+    hot_caller_added_bytes: usize,
+    /// The most code bytes of a callee with more than one call that is taken at a cold call.
+    cold_bytes: usize,
 }
 
 impl Limits {
@@ -83,6 +94,9 @@ impl Limits {
             caller_added_locals: switches.limit(Limit::InlineCallerAddedLocals),
             moved_bytes,
             moved_caller_bytes: switches.limit(Limit::InlineMovedCallerBytes),
+            hot_bytes: switches.limit(Limit::InlineHotBytes),
+            hot_caller_added_bytes: switches.limit(Limit::InlineHotCallerAddedBytes),
+            cold_bytes: switches.limit(Limit::InlineColdBytes),
         };
         if round == 0 {
             return first;
@@ -109,6 +123,8 @@ enum Tier {
     EmptyVoid,
     AnySite,
     LoopOnly,
+    /// A hot callee past what a loop takes: taken at hot calls alone.
+    HotOnly,
     /// One call, not pinned, above the one-call size: moved into its caller, which it does not grow the module by.
     Moved,
 }
@@ -152,6 +168,10 @@ struct Callee {
     /// One call, not pinned, within `inline_moved_bytes`: when its tier does not take it, it may move into its
     /// caller within the caller's cap.
     moves: bool,
+    /// One call, not pinned: taking it removes its body, so the module does not grow by it.
+    single_call: bool,
+    /// What the link's profile says of it.
+    heat: Heat,
 }
 
 /// How a round checks the module it leaves.
@@ -184,6 +204,7 @@ pub(crate) fn optimize(module: &Module<'_>, limits: Limits, validation: Validati
     let defined = read.templates.len();
     let total = read.imported + defined;
     let identity: Vec<u32> = (0..total as u32).collect();
+    let heats = module.heats();
 
     // Reconstruct raw function bodies in the current function index space.
     let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(defined);
@@ -218,6 +239,7 @@ pub(crate) fn optimize(module: &Module<'_>, limits: Limits, validation: Validati
             &bodies[def_index],
             read.pinned[func_index as usize],
             call_counts[func_index as usize],
+            heats[func_index as usize],
             limits,
         )?;
         callees.push(callee);
@@ -235,8 +257,13 @@ pub(crate) fn optimize(module: &Module<'_>, limits: Limits, validation: Validati
         if !calls_a_callee(template, read.imported, &callees) {
             continue;
         }
-        let inlined =
-            inline_into_caller(caller_index, sig.params.len(), &bodies[def_index], read.imported, &callees, limits)?;
+        let caller = CallerIn {
+            index: caller_index,
+            params: sig.params.len(),
+            bytes: &bodies[def_index],
+            heat: heats[caller_index as usize],
+        };
+        let inlined = inline_into_caller(&caller, read.imported, &callees, limits)?;
         if let Some(rewritten_body) = inlined {
             rewritten.push((def_index, body::function_body(&rewritten_body)?));
         }
@@ -476,6 +503,7 @@ fn analyse_callee(
     bytes: &[u8],
     pinned: bool,
     call_count: usize,
+    heat: Heat,
     limits: Limits,
 ) -> Result<Option<Callee>, Refusal> {
     if sig.results.len() > 1 {
@@ -489,9 +517,14 @@ fn analyse_callee(
     };
     let code_bytes = bytes.len().saturating_sub(code_start);
     let single_call = !pinned && call_count == 1;
+    let hot_bytes = match heat {
+        Heat::Hot => limits.hot_bytes,
+        Heat::Unlisted | Heat::Cold | Heat::Ran => 0,
+    };
+    let multiple_calls_limit = limits.loop_bytes.max(limits.tiny_bytes).max(hot_bytes);
     let max_limit = match single_call {
-        true => limits.single_call_bytes.max(limits.moved_bytes).max(limits.loop_bytes).max(limits.tiny_bytes),
-        false => limits.loop_bytes.max(limits.tiny_bytes),
+        true => limits.single_call_bytes.max(limits.moved_bytes).max(multiple_calls_limit),
+        false => multiple_calls_limit,
     };
     if code_bytes > max_limit {
         return Ok(None);
@@ -531,6 +564,8 @@ fn analyse_callee(
         Tier::Moved
     } else if loop_fits {
         Tier::LoopOnly
+    } else if code_bytes <= hot_bytes {
+        Tier::HotOnly
     } else {
         return Ok(None);
     };
@@ -588,17 +623,39 @@ fn analyse_callee(
         code_bytes,
         tier,
         moves,
+        single_call,
+        heat,
     }))
 }
 
+/// A caller a round reads for calls to take.
+struct CallerIn<'a> {
+    /// Its index among all functions, imports first.
+    index: u32,
+    params: usize,
+    /// Its body.
+    bytes: &'a [u8],
+    /// What the link's profile says of it.
+    heat: Heat,
+}
+
+/// What a caller took so far in a round, and what it was before.
+struct Taken {
+    /// The caller's code bytes before the round.
+    caller_bytes: usize,
+    caller_heat: Heat,
+    added_bytes: usize,
+    moved_bytes: usize,
+    added_locals: usize,
+}
+
 fn inline_into_caller(
-    caller_index: u32,
-    caller_params: usize,
-    bytes: &[u8],
+    caller: &CallerIn<'_>,
     imported: usize,
     callees: &[Option<Callee>],
     limits: Limits,
 ) -> Result<Option<Vec<u8>>, Refusal> {
+    let CallerIn { index: caller_index, params: caller_params, bytes, .. } = *caller;
     let Some((mut caller_locals, code_start)) = read_locals(bytes)? else {
         return Ok(None);
     };
@@ -611,10 +668,13 @@ fn inline_into_caller(
     let mut block_is_loop: Vec<bool> = Vec::new();
     let mut loop_depth: u32 = 0;
     let mut dead_at_depth: Option<usize> = None;
-    let caller_bytes = bytes.len() - code_start;
-    let mut added_bytes = 0usize;
-    let mut moved_bytes = 0usize;
-    let mut added_locals = 0usize;
+    let mut taken = Taken {
+        caller_bytes: bytes.len() - code_start,
+        caller_heat: caller.heat,
+        added_bytes: 0,
+        moved_bytes: 0,
+        added_locals: 0,
+    };
     let mut changed = false;
     let mut may_fold_consts = false;
 
@@ -670,9 +730,7 @@ fn inline_into_caller(
                     .and_then(|def_idx| callees.get(def_idx))
                     .and_then(Option::as_ref);
                 let take = match callee {
-                    Some(callee) => {
-                        taken_as(callee, loop_depth, caller_bytes, added_bytes, moved_bytes, added_locals, limits)
-                    }
+                    Some(callee) => taken_as(callee, loop_depth, &taken, limits),
                     None => Take::Left,
                 };
                 if let (Take::Spliced | Take::Moved | Take::Dropped, Some(callee)) = (take, callee) {
@@ -688,12 +746,12 @@ fn inline_into_caller(
                     }
                     trailing_i32_consts.clear();
                     match take {
-                        Take::Moved => moved_bytes += callee.code_bytes,
-                        Take::Spliced => added_bytes += callee.code_bytes,
+                        Take::Moved => taken.moved_bytes += callee.code_bytes,
+                        Take::Spliced => taken.added_bytes += callee.code_bytes,
                         Take::Dropped | Take::Left => {}
                     }
                     if callee.tier != Tier::EmptyVoid {
-                        added_locals += callee.sig.params.len() + callee.extra_locals.len();
+                        taken.added_locals += callee.sig.params.len() + callee.extra_locals.len();
                     }
                     changed = true;
                 } else {
@@ -739,27 +797,42 @@ enum Take {
 
 /// How the caller takes a call to `callee`, given what it took so far: within its budget if the callee's tier allows
 /// it there, else moved within its cap if the callee has one call and is within `inline_moved_bytes`.
-fn taken_as(
-    callee: &Callee,
-    loop_depth: u32,
-    caller_bytes: usize,
-    added_bytes: usize,
-    moved_bytes: usize,
-    added_locals: usize,
-    limits: Limits,
-) -> Take {
-    let extra = callee.sig.params.len() + callee.extra_locals.len();
-    let locals_fit = added_locals + extra <= limits.caller_added_locals;
-    let budget_fits = added_bytes + callee.code_bytes <= limits.caller_added_bytes && locals_fit;
-    let cap_fits = caller_bytes + added_bytes + moved_bytes + callee.code_bytes <= limits.moved_caller_bytes;
-    let moves = callee.moves && cap_fits && locals_fit;
+///
+/// A link with a profile knows more of the call. At a hot call (a hot callee, in a loop of a caller that ran or
+/// anywhere in a hot caller) a loop's callee is taken outside a loop too, a hot callee past a loop's size is taken,
+/// and the caller's budget is `inline_hot_caller_added_bytes`. At a cold call (the caller or the callee never ran) a
+/// callee is taken only where that adds no code: its one call, or within `inline_cold_bytes`.
+fn taken_as(callee: &Callee, loop_depth: u32, taken: &Taken, limits: Limits) -> Take {
     let in_loop = loop_depth > 0;
-    match callee.tier {
-        Tier::EmptyVoid => Take::Dropped,
-        Tier::AnySite if budget_fits => Take::Spliced,
-        Tier::LoopOnly if in_loop && budget_fits => Take::Spliced,
-        _ if moves => Take::Moved,
-        _ => Take::Left,
+    let cold_call = taken.caller_heat == Heat::Cold || callee.heat == Heat::Cold;
+    let caller_runs_it_often = match taken.caller_heat {
+        Heat::Hot => true,
+        Heat::Ran => in_loop,
+        Heat::Unlisted | Heat::Cold => false,
+    };
+    let hot_call = callee.heat == Heat::Hot && caller_runs_it_often;
+    let caller_added_bytes = match hot_call {
+        true => limits.hot_caller_added_bytes.max(limits.caller_added_bytes),
+        false => limits.caller_added_bytes,
+    };
+
+    let extra = callee.sig.params.len() + callee.extra_locals.len();
+    let locals_fit = taken.added_locals + extra <= limits.caller_added_locals;
+    let budget_fits = taken.added_bytes + callee.code_bytes <= caller_added_bytes && locals_fit;
+    let grown = taken.caller_bytes + taken.added_bytes + taken.moved_bytes + callee.code_bytes;
+    let moves = callee.moves && grown <= limits.moved_caller_bytes && locals_fit;
+    let adds_no_code = callee.single_call || callee.code_bytes <= limits.cold_bytes;
+    let spliced = match callee.tier {
+        Tier::EmptyVoid => return Take::Dropped,
+        Tier::AnySite => !cold_call || adds_no_code,
+        Tier::LoopOnly => hot_call || (in_loop && (!cold_call || adds_no_code)),
+        Tier::HotOnly => hot_call,
+        Tier::Moved => false,
+    };
+    match (spliced && budget_fits, moves) {
+        (true, _) => Take::Spliced,
+        (false, true) => Take::Moved,
+        (false, false) => Take::Left,
     }
 }
 

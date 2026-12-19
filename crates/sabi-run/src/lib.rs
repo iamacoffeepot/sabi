@@ -11,6 +11,7 @@ mod engine;
 mod exec;
 #[cfg(target_os = "linux")]
 mod hugepages;
+mod link_profile;
 mod log;
 mod measure;
 #[cfg(target_os = "linux")]
@@ -30,6 +31,7 @@ pub use log::{RunLog, json_text};
 pub use cores::{Among, Core, Cores, Priority};
 pub use engine::{Load, command_flags, settings as engine_settings};
 pub use exec::{CommandEnd, CommandOutcome, ProbeEngine, ProbeOutcome, exec_command};
+pub use link_profile::link_profile;
 pub use measure::{Counted, Measured, Profiled, Timed, Window, measure_command, profile_command, time_command};
 pub use profile::Function as ProfiledFunction;
 

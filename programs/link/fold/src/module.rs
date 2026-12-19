@@ -17,6 +17,11 @@ use crate::Switches;
 use crate::Through;
 use crate::Written;
 use crate::inline::Round;
+use crate::leb;
+use crate::profile::Heat;
+use crate::profile::Profile;
+use crate::sections;
+use crate::switches::Limit;
 
 /// Where a function is after a pass, in the numbering the pass gave.
 #[derive(Clone, Copy)]
@@ -75,13 +80,57 @@ pub(crate) struct Module<'a> {
     roots: Roots,
     /// For each function of the input, imports first: where it is now.
     since_read: Vec<Now>,
+    /// For each function of the input, imports first: what the link's profile says of it. Empty in a link with no
+    /// profile, where no function is listed.
+    heats: Vec<Heat>,
 }
 
 impl<'a> Module<'a> {
     pub(crate) fn read(module: &'a [u8]) -> Result<Self, Refusal> {
         let (read, roots, _) = crate::read_measured(module)?;
         let since_read = (0..read.pinned.len() as u32).map(Now::Itself).collect();
-        Ok(Module { read, roots, since_read })
+        Ok(Module { read, roots, since_read, heats: Vec::new() })
+    }
+
+    /// Finds what `profile` says of each function, by the name the input's `name` section gives it. A function with
+    /// no name there, or one the profile does not list, stays unlisted.
+    pub(crate) fn heat_by(&mut self, profile: &Profile, switches: Switches) -> Result<(), Refusal> {
+        if profile.is_none() {
+            return Ok(());
+        }
+        let hot_span_bits = switches.limit(Limit::InlineHotSpanBits);
+        let mut heats = vec![Heat::Unlisted; self.since_read.len()];
+        for section in self.read.sections.iter().filter(|section| section.id == sections::CUSTOM) {
+            let (name, contents) = sections::custom(section.payload)?;
+            if name != b"name" {
+                continue;
+            }
+            for subsection in sections::names(contents)? {
+                let sections::Names::Functions(entries) = subsection else {
+                    continue;
+                };
+                for (function, sized_name) in entries {
+                    let mut at = 0;
+                    leb::read_index(sized_name, &mut at)?;
+                    heats[function as usize] = profile.heat(&sized_name[at..], hot_span_bits);
+                }
+            }
+        }
+        self.heats = heats;
+        Ok(())
+    }
+
+    /// What the profile says of each function of the numbering now. A function that took others in a fold has the
+    /// hottest of their heats: the measured module had one function for them all.
+    pub(crate) fn heats(&self) -> Vec<Heat> {
+        let mut now = vec![Heat::Unlisted; self.read.pinned.len()];
+        for (heat, function) in self.heats.iter().zip(&self.since_read) {
+            if let Now::Itself(number) | Now::Folded(number) = function {
+                let held = &mut now[*number as usize];
+                *held = (*held).max(*heat);
+            }
+        }
+        now
     }
 
     /// Makes each call through a constant table slot a direct call (`direct.rs`). It renumbers nothing.
