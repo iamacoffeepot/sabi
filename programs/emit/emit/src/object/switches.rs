@@ -135,6 +135,23 @@ switches! {
     /// argument of a `panic!`) is copied too. Off unless named: over jaq it adds 0.68% to this program's work for
     /// 0.15% of the tree's instructions and 0.07% of jaq-json's.
     PromoteDivergingCold => "promote_diverging_cold" off,
+    /// What keeps a private slot from promotion, rewritten right before it (`sroa/`): carried addresses, small
+    /// fills and overhanging accesses, each a part below. Over the tree it is 2% of this program's time for 1.1%
+    /// of the large program's fuel and 0.5% of its bytes.
+    Sroa => "sroa",
+    /// The slot pass's carried addresses: a block parameter that holds one slot address on every way to it, an edge
+    /// of its own loop included, becomes a `stack_addr`. Off, a slot whose address a loop carries stays in memory.
+    SroaCarried => "sroa_carried",
+    /// The slot pass's fills: a `memset` of a constant byte over at most 64 constant bytes of a slot becomes stores.
+    /// Off, it is a call that holds the slot's address.
+    SroaFills => "sroa_fills",
+    /// The slot pass's overhangs: a slot grows to the end of a plain access that starts inside it. Off, such a slot
+    /// stays in memory.
+    SroaOverhangs => "sroa_overhangs",
+    /// Stores to the slots that stay in memory which no instruction can read, removed after the late load
+    /// elimination (`sroa/dead.rs`). Over the tree it is 1.5% of this program's time for 0.05% of the large
+    /// program's bytes and 0.01% of its fuel.
+    SroaDeadStores => "sroa_dead_stores",
     /// Edge threading (`thread/`): an edge whose values decide a branch further on goes straight to where that
     /// branch would send it. It runs after promotion, which makes the values, and shares the verifier's run with
     /// the step after it.
@@ -311,13 +328,13 @@ limits! {
 }
 
 /// The set holds one bit for each switch.
-const _: () = assert!(Switch::ALL.len() <= u64::BITS as usize);
+const _: () = assert!(Switch::ALL.len() <= u128::BITS as usize);
 
 /// The settings of one unit: each switch on or off, each limit's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Switches {
     /// One bit for each switch that is off, at the switch's place in the list.
-    off: u64,
+    off: u128,
     /// Each limit's value, at the limit's place in the list.
     limits: [usize; Limit::ALL.len()],
 }

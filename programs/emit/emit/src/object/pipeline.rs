@@ -22,8 +22,8 @@
 use super::inline::Inlinable;
 use super::switches::{Limit, Switch, Switches};
 use super::{
-    bounds_fold, const_loads, counted_fill, hoist, load_cse, loop_idiom, narrow_i128, promote, thread, unroll,
-    wide_compare,
+    bounds_fold, const_loads, counted_fill, hoist, load_cse, loop_idiom, narrow_i128, promote, sroa, thread,
+    unroll, wide_compare,
 };
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
@@ -214,6 +214,7 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::Inline, run: inline, check: Check::Verified },
     Step { switch: Switch::WideCompare, run: wide_compare, check: Check::Verified },
     Step { switch: Switch::NarrowI128Memory, run: narrow_i128_memory, check: Check::WithStepAfter },
+    Step { switch: Switch::Sroa, run: sroa, check: Check::WithStepAfter },
     Step { switch: Switch::Promote, run: promote, check: Check::Verified },
     Step { switch: Switch::Thread, run: thread, check: Check::WithStepAfter },
     Step { switch: Switch::ConstLoads, run: const_loads, check: Check::WithStepAfter },
@@ -223,6 +224,7 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
     Step { switch: Switch::Unroll, run: unroll, check: Check::Verified },
     Step { switch: Switch::LoadCseLate, run: load_cse, check: Check::WithStepAfter },
+    Step { switch: Switch::SroaDeadStores, run: sroa_dead_stores, check: Check::WithStepAfter },
     Step { switch: Switch::BoundsFoldLate, run: bounds_fold, check: Check::Verified },
     Step { switch: Switch::LoopIdiom, run: loop_idiom, check: Check::Verified },
     Step { switch: Switch::CountedFill, run: counted_fill, check: Check::Verified },
@@ -323,6 +325,35 @@ fn promote(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     let promoted = promote::promote(body.func(), unit.switches);
     let change = if promoted.slots > 0 {
         Change::Restructured
+    } else {
+        Change::Nothing
+    };
+    Ok(change)
+}
+
+/// What keeps a private slot from promotion, rewritten for the promotion right after it. A carried address that went
+/// took a block parameter and its arguments with it, so the body counts as restructured.
+fn sroa(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    let prepared = sroa::prepare(body.func(), unit.switches);
+    let change = if prepared.carried > 0 {
+        Change::Restructured
+    } else if prepared.any() {
+        Change::Rewrote
+    } else {
+        Change::Nothing
+    };
+    Ok(change)
+}
+
+/// The stores to slots that stay in memory which nothing can read, on the body's shared graph and dominator tree.
+fn sroa_dead_stores(_unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+    if !sroa::holds_a_slot(body.function()) {
+        return Ok(Change::Nothing);
+    }
+    let Flow { func, cfg, domtree } = body.flow();
+    let removed = sroa::sweep(func, cfg, domtree);
+    let change = if removed > 0 {
+        Change::Rewrote
     } else {
         Change::Nothing
     };

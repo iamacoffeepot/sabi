@@ -28,6 +28,7 @@ mod pipeline;
 mod promote;
 mod sections;
 mod settings;
+mod sroa;
 mod switches;
 mod symbols;
 mod thread;
