@@ -7,18 +7,23 @@
 //! this program's own passes and Cranelift's mid-end, each of which the unit's flags can turn off alone
 //! (`switches.rs`).
 
+mod arms;
 mod bounds_fold;
+mod columns;
 mod const_loads;
 mod counted_fill;
 mod custom_section;
 mod data;
 mod debug;
+mod diamonds;
 mod elf;
 mod error;
 mod function;
 mod hoist;
 mod initialisers;
 mod inline;
+#[cfg(test)]
+mod interpret;
 mod leb;
 mod left;
 mod load_cse;
@@ -140,10 +145,11 @@ pub fn emit_object_with_fallbacks(
         }
     }
     let uncalled = function::uncalled(&taken_in, &addressed, &optimisation);
+    let mut tables = data::Tables::default();
     for (symbol, one) in taken_in {
         let defined = match uncalled.contains(&one.id()) {
             true => function::define_uncalled(&mut module, one),
-            false => function::define(&mut module, one, &optimisation),
+            false => function::define(&mut module, one, &optimisation, &mut tables),
         };
         match defined {
             Ok(found) => fallbacks.extend(found),
