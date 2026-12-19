@@ -16,9 +16,12 @@
 //! fuel counted and prints one line, the ending first: `exited status=<n> fuel=<n> stdout_bytes=<n> stderr_bytes=<n>`
 //! or `trapped fuel=<n> ...` (the trap's reason on standard error). `--stdout` keeps what the module wrote.
 //!
-//! `sabi-run profile [--stdin <file>] --out <file> <module.wasm> [--] [args...]` counts that fuel by function
-//! and writes one tab-separated line per function to `--out`, most fuel first: fuel, entries, instructions, body
-//! bytes, index, name. It prints `exact fuel=<n> counted=<n> functions=<n>` when the counts add up to the run's fuel
+//! `sabi-run profile [--stdin <file>] [--out <file>] [--link-profile <file>] <module.wasm> [--] [args...]` counts
+//! that fuel by function and writes one tab-separated line per function to `--out`, most fuel first: fuel, entries,
+//! instructions, body bytes, index, name. `--link-profile` receives the entries as the one word the link program
+//! reads, so that the next build of the program takes its hot calls into their callers and leaves its cold ones
+//! (`-C llvm-args=link.profile=<word>`; measure a module built with `-C llvm-args=link.inline=off`, in which every
+//! function still has its own count). One of the two files must be asked for. It prints `exact fuel=<n> counted=<n> functions=<n>` when the counts add up to the run's fuel
 //! and the counting run wrote what the plain run wrote, and `inexact ...` when they do not.
 //!
 //! `sabi-run settings` prints the engine's settings, one line each with the status first (`on setting=<name>`,
@@ -35,8 +38,8 @@
 use sabi_contracts::{Module, Tag};
 use sabi_digest::Digest;
 use sabi_run::{
-    CommandEnd, Mode, Outcome, Request, Window, command_flags, engine_settings, exec_command, load, measure_command,
-    profile_command, run, time_command,
+    CommandEnd, Mode, Outcome, Request, Window, command_flags, engine_settings, exec_command, link_profile, load,
+    measure_command, profile_command, run, time_command,
 };
 use sabi_store::Store;
 use std::env;
@@ -291,6 +294,7 @@ struct Measuring {
     input: Vec<u8>,
     stdout_path: Option<String>,
     out_path: Option<String>,
+    link_profile_path: Option<String>,
     watched: Vec<String>,
     runs: usize,
     perf: PerfFifos,
@@ -308,6 +312,7 @@ fn measuring(arguments: &[String]) -> Result<Measuring, String> {
     let mut input = Vec::new();
     let mut stdout_path = None;
     let mut out_path = None;
+    let mut link_profile_path = None;
     let mut watched = Vec::new();
     let mut runs = 5;
     let mut perf_control = None;
@@ -321,6 +326,7 @@ fn measuring(arguments: &[String]) -> Result<Measuring, String> {
             "--stdin" => input = fs::read(value).map_err(|error| format!("{value}: {error}"))?,
             "--stdout" => stdout_path = Some(value.clone()),
             "--out" => out_path = Some(value.clone()),
+            "--link-profile" => link_profile_path = Some(value.clone()),
             "--watch" => watched.push(value.clone()),
             "--runs" => runs = value.parse().ok().filter(|count| *count > 0).ok_or("--runs takes a count above 0")?,
             "--perf-control" => perf_control = Some(value.clone()),
@@ -337,7 +343,7 @@ fn measuring(arguments: &[String]) -> Result<Measuring, String> {
         (Some(control), Some(ack)) => PerfFifos::Given { control, ack },
         _ => return Err("--perf-control and --perf-ack go together".to_owned()),
     };
-    Ok(Measuring { input, stdout_path, out_path, watched, runs, perf, module, guest_args })
+    Ok(Measuring { input, stdout_path, out_path, link_profile_path, watched, runs, perf, module, guest_args })
 }
 
 /// `sabi-run fuel`: one run with its fuel counted.
@@ -453,8 +459,8 @@ fn timing(arguments: &[String]) -> ExitCode {
 
 /// `sabi-run profile`: one run's fuel by function.
 fn profiling(arguments: &[String]) -> ExitCode {
-    let usage = "usage: sabi-run profile [--stdin <file>] [--watch <function name>]... --out <file> \
-                 <module.wasm> [--] [args...]";
+    let usage = "usage: sabi-run profile [--stdin <file>] [--watch <function name>]... [--out <file>] \
+                 [--link-profile <file>] <module.wasm> [--] [args...]";
     let given = match measuring(arguments) {
         Ok(given) => given,
         Err(error) => {
@@ -462,10 +468,10 @@ fn profiling(arguments: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(out_path) = given.out_path else {
+    if given.out_path.is_none() && given.link_profile_path.is_none() {
         eprintln!("{usage}");
         return ExitCode::from(2);
-    };
+    }
     let profiled = match profile_command(&given.module, &given.guest_args, &given.input, &given.watched) {
         Ok(profiled) => profiled,
         Err(error) => {
@@ -473,6 +479,14 @@ fn profiling(arguments: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // The word lists the functions in index order, as the profiler counted them.
+    if let Some(path) = &given.link_profile_path
+        && let Err(error) = fs::write(path, link_profile(&profiled.functions) + "\n")
+    {
+        eprintln!("sabi-run: {path}: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let mut functions = profiled.functions;
     functions.sort_by(|left, right| right.fuel.cmp(&left.fuel).then(left.function.index.cmp(&right.function.index)));
@@ -491,8 +505,10 @@ fn profiling(arguments: &[String]) -> ExitCode {
             counted.watched_calls
         );
     }
-    if let Err(error) = fs::write(&out_path, table) {
-        eprintln!("sabi-run: {out_path}: {error}");
+    if let Some(path) = &given.out_path
+        && let Err(error) = fs::write(path, table)
+    {
+        eprintln!("sabi-run: {path}: {error}");
         return ExitCode::FAILURE;
     }
 

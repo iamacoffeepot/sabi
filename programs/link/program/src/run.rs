@@ -8,6 +8,7 @@ use crate::files::ArtifactFiles;
 use crate::link;
 use crate::lint::LinkerMessages;
 use crate::settings;
+use crate::settings::Passes;
 use sabi_contracts::Blob;
 use sabi_contracts::Diagnostics;
 use sabi_contracts::LinkInput;
@@ -23,7 +24,6 @@ use sabi_link_arguments::SessionOptions;
 use sabi_link_arguments::Target;
 use sabi_link_arguments::linker_arguments;
 use sabi_link_arguments::printed_command_for;
-use sabi_link_fold::Switches;
 use sabi_program::ProgramError;
 use sabi_program::Run;
 use std::collections::BTreeMap;
@@ -44,17 +44,17 @@ pub fn run(run: &Run) -> Result<(), Fault> {
     let mut printed = String::new();
 
     let asked =
-        SessionOptions::of(&options, input.output).and_then(|session| Ok((session, settings::switches(&options)?)));
+        SessionOptions::of(&options, input.output).and_then(|session| Ok((session, settings::passes(&options)?)));
     let mut is_elf = false;
     let attempt = match asked {
         Err(message) => Attempt { module: Err(message), warnings: Vec::new() },
-        Ok((session, switches)) => {
+        Ok((session, passes)) => {
             is_elf = session.target.is_elf();
             let question = lay_out(run, &input, &libraries, &session)?;
             if prints_command {
                 printed = printed_command_for(session.target, &question.arguments);
             }
-            ask(&input, session.target, question, switches)
+            ask(&input, session.target, question, &passes)
         }
     };
 
@@ -120,12 +120,12 @@ struct Question {
 
 /// Asks the linker, unless a name stands for no library: that fails the link before the linker is asked anything,
 /// with one error for every such name, as native rustc's one failed link holds a linker line for each.
-fn ask(input: &LinkInput, target: Target, question: Question, switches: Switches) -> Attempt {
+fn ask(input: &LinkInput, target: Target, question: Question, passes: &Passes) -> Attempt {
     if !input.missing_native.is_empty() {
         return Attempt { module: Err(diagnostics::libraries_not_found(&input.missing_native)), warnings: Vec::new() };
     }
 
-    match link::link(&ArtifactFiles::new(question.files), target, &question.arguments, switches) {
+    match link::link(&ArtifactFiles::new(question.files), target, &question.arguments, passes) {
         Ok(linked) => Attempt { module: Ok(linked.module), warnings: linked.warnings },
         Err(refused) => Attempt { module: Err(refused.message), warnings: refused.warnings },
     }

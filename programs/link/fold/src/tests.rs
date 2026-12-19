@@ -4,23 +4,23 @@ const TYPES: [u8; 4] = [0x01, 0x60, 0x00, 0x00];
 const TABLE: [u8; 4] = [0x01, 0x70, 0x00, 0x05];
 const NOTHING: [u8; 3] = [0x00, 0x01, 0x0b];
 
-fn sized(content: &[u8]) -> Vec<u8> {
+pub(crate) fn sized(content: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     leb::write_sized(&mut out, content);
     out
 }
 
-fn counted(items: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn counted(items: &[Vec<u8>]) -> Vec<u8> {
     let mut out = vec![items.len() as u8];
     out.extend(items.concat());
     out
 }
 
-fn export(name: &str, function: u8) -> Vec<u8> {
+pub(crate) fn export(name: &str, function: u8) -> Vec<u8> {
     [sized(name.as_bytes()), vec![0x00, function]].concat()
 }
 
-fn names(entries: &[(u8, &str)]) -> Vec<u8> {
+pub(crate) fn names(entries: &[(u8, &str)]) -> Vec<u8> {
     let map = counted(
         &entries.iter().map(|(function, name)| [vec![*function], sized(name.as_bytes())].concat()).collect::<Vec<_>>(),
     );

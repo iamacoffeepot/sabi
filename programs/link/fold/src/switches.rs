@@ -12,6 +12,9 @@
 //! which the link's input names, so a module is never answered for a link that asked for another setting. A link
 //! that names none runs as every link before the settings existed.
 //!
+//! A third kind is not in the lists: `link.profile=<word>` gives the link what ran when the program was last
+//! measured (`profile.rs`), and the `inline_hot_` and `inline_cold_` limits say what the inliner makes of it.
+//!
 //! To add a switch, add one line to the first list below and ask [`Switches::on`] where the pass or the part
 //! runs. To add a limit, add one line to the second list and ask [`Switches::limit`] where the pass decides. A
 //! setting that is in neither list fails the link, as does a value its kind does not take: a misspelt setting must
@@ -151,6 +154,21 @@ limits! {
     /// The inliner across units: the first round (counted from 0) that moves one-call callees. A round before it
     /// leaves them, so the round that moves one carries its body with the calls the earlier rounds took in it.
     InlineMovedFromRound => "inline_moved_from_round" = 0,
+    /// The inliner across units, in a link with a profile (`profile.rs`): a function is hot that was entered within
+    /// this many bits of the function entered most (6: at least a 64th as often, to the bit). On `rp_tree_large`,
+    /// measured over 200 rounds with a profile of 5: 4 is 1.5% of processor time slower, 8 as fast and 1.4% larger.
+    InlineHotSpanBits => "inline_hot_span_bits" = 6,
+    /// The inliner across units, in a link with a profile: the most code bytes of a hot callee taken at a hot call
+    /// (in a loop of a caller that ran, or anywhere in a hot caller), however many calls it has. 640 is as fast
+    /// and 1.4% larger; 1,280 is slower.
+    InlineHotBytes => "inline_hot_bytes" = 480,
+    /// The inliner across units, in a link with a profile: the most code bytes one caller takes in over all its
+    /// calls in a round, at a hot call. The other calls keep `inline_caller_added_bytes`, which this is never below.
+    InlineHotCallerAddedBytes => "inline_hot_caller_added_bytes" = 3_200,
+    /// The inliner across units, in a link with a profile: the most code bytes of a callee with more than one call
+    /// that is still taken at a cold call (the caller or the callee never ran). A larger one stays a call there: a
+    /// copy of it in code that does not run buys nothing. 0 takes 4.7% off `rp_tree_large`; 24 takes 4.2%.
+    InlineColdBytes => "inline_cold_bytes" = 0,
 }
 
 /// The set holds one bit for each switch.
