@@ -1,30 +1,41 @@
 //! The steps an optimised function goes through before it is lowered, in the order they run.
 //!
 //! [`STEPS`] is the order, as data: each line names a switch and the function that runs the step. [`run`] takes a
-//! body through every step whose switch the unit left on. A body a step rewrote is checked by Cranelift's verifier
-//! before the next step sees it, whatever the unit's flags say, so that a fault in a pass is a refusal that names
-//! the pass and never a wrong module. Cranelift's own mid-end is the exception: it checks itself when the unit's
-//! flags ask. Edge threading is checked in one run with the step after it ([`Check::WithStepAfter`]).
+//! body through every step whose switch the unit left on.
+//!
+//! Every step of this program's own is optional, and runs through the body's [`Guard`] (`guard.rs`): it does not
+//! run on a body over the unit's budget, and a body it rewrote is checked by Cranelift's verifier before the next
+//! step sees it, whatever the unit's flags say. A step that fails, or leaves a body the check refuses, is undone:
+//! the body goes back to what it was before the first step, the fallback is kept with the body for the build's
+//! notes, and the steps run again without that one. So a fault in a pass costs a function that pass and never the
+//! build, and never gives a wrong module. A unit that turns `guard` off gets the fault as a refusal that names
+//! the pass instead, which is what a bisection wants. Cranelift's own mid-end is the exception to all of it: it
+//! is not optional, and it checks itself when the unit's flags ask. Edge threading is checked in one run with the
+//! step after it ([`Check::WithStepAfter`]), and the two are then undone together.
 //!
 //! The mid-end is in the order twice, and its second run takes only a body a step rewrote since the first
 //! ([`MidEnd`]): run again on what it left itself, it moved no workload's instruction count and cost a ninth of
 //! this program's time on the heaviest unit measured.
 //!
-//! To add a step: give it a switch (`switches.rs`), write its function below, and add its line to [`STEPS`] where
-//! it is to run. A step function calls the pass and says what the pass did as a [`Change`]. A pass that has
-//! separable parts reads their switches from [`Unit::switches`].
+//! To add a step: give it a switch (`switches.rs`), write its function below, and add its one line to [`STEPS`]
+//! where it is to run. A step function calls the pass and says what the pass did as a [`Change`], truthfully: a
+//! body it says it left alone is not checked. That line is all the guard needs. A step that can tell it has
+//! nothing to do from [`Body::function`], before it asks for the body to write to, saves the body's copy for the
+//! guard. A step must do the same to the same body every time, as every pass here does: undoing one runs the
+//! others again. A pass that has separable parts reads their switches from [`Unit::switches`].
 //!
 //! Steps share the control-flow graph, the dominator tree and the loop nest through [`Body`]: a step that needs
 //! them asks [`Body::flow`] or [`Body::loops`], which compute them only when no step has done so since the body's
 //! blocks last changed. A step keeps them for the next by returning [`Change::Rewrote`], which it may only when
 //! every block, every branch instruction and every branch destination is as it found them.
 
-use super::inline::Inlinable;
+use super::inline::{Inlinable, Plan};
 use super::switches::{Limit, Switch, Switches};
 use super::{
     bounds_fold, const_loads, counted_fill, hoist, load_cse, loop_idiom, narrow_i128, promote, thread, unroll,
     wide_compare,
 };
+use crate::guard::{Budget, Checked, Fallback, Guard};
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::dominator_tree::DominatorTree;
@@ -83,6 +94,13 @@ pub(super) struct Body {
     flow: Analysis,
     loops: Analysis,
     mid_end: MidEnd,
+    /// What the body goes back to when an optional step is undone, and the steps it is then to go without.
+    guard: Guard,
+    /// Whether an optional step is running under the guard: the body is then copied for the guard before a
+    /// step is first given it to write to.
+    guarding: bool,
+    /// Each time the body went without steps, in the order it happened.
+    fallbacks: Vec<Fallback>,
 }
 
 /// A body with its control-flow graph and dominator tree.
@@ -109,28 +127,40 @@ impl Body {
             flow: Analysis::Stale,
             loops: Analysis::Stale,
             mid_end: MidEnd::Behind,
+            guard: Guard::default(),
+            guarding: false,
+            fallbacks: Vec::new(),
         }
     }
 
-    /// The function alone, for a pass that needs no analysis or computes its own.
-    /// The function as it now is.
+    /// Each time the body went without steps so far, which the body then no longer holds.
+    pub(super) fn take_fallbacks(&mut self) -> Vec<Fallback> {
+        std::mem::take(&mut self.fallbacks)
+    }
+
+    /// The function as it now is, to read. A step that can tell from this that it has nothing to do costs the
+    /// body no copy for the guard.
     pub(super) fn function(&self) -> &ir::Function {
         &self.context.func
     }
 
+    /// The function alone, to rewrite, for a pass that needs no analysis or computes its own.
     pub(super) fn func(&mut self) -> &mut ir::Function {
+        self.before_a_write();
         &mut self.context.func
     }
 
     /// The whole compilation context, for the mid-end, the inliner and the lowering. What they leave of the
     /// analyses is not relied on: a step that hands this out returns [`Change::Restructured`] when it rewrote.
     pub(super) fn context(&mut self) -> &mut Context {
+        self.before_a_write();
         &mut self.context
     }
 
     /// The function with its control-flow graph and dominator tree, computed now unless a step computed them and
     /// every step since kept them.
     pub(super) fn flow(&mut self) -> Flow<'_> {
+        self.before_a_write();
         self.compute_flow();
         Flow { func: &mut self.context.func, cfg: &self.context.cfg, domtree: &self.context.domtree }
     }
@@ -138,6 +168,7 @@ impl Body {
     /// As [`Body::flow`], with the loop nest.
     #[expect(dead_code, reason = "the passes still compute their own analyses; each is to ask the body for them")]
     pub(super) fn loops(&mut self) -> Loops<'_> {
+        self.before_a_write();
         self.compute_flow();
         if self.loops == Analysis::Stale {
             self.context.compute_loop_analysis();
@@ -155,9 +186,18 @@ impl Body {
     /// The control-flow graph and the dominator tree are computed anew for it and describe the body afterwards,
     /// so the step may return [`Change::Rewrote`].
     pub(super) fn remove_unreachable_blocks(&mut self, unit: &Unit<'_>) -> Result<(), String> {
+        self.before_a_write();
         self.restructured();
         self.compute_flow();
         self.context.eliminate_unreachable_code(unit.isa.flags()).map_err(|error| error.to_string())
+    }
+
+    /// Every way a step gets the function to write to comes through here: under the guard, the function is
+    /// copied first, unless the guard holds its copy already.
+    fn before_a_write(&mut self) {
+        if self.guarding {
+            self.guard.snapshot(&self.context.func);
+        }
     }
 
     fn compute_flow(&mut self) {
@@ -186,7 +226,7 @@ pub(super) enum Change {
     Restructured,
 }
 
-/// Who checks a body a step rewrote.
+/// Who checks a body a step rewrote. A step checked here is optional: it runs through the guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Check {
     /// Cranelift's verifier, run here before the next step: every pass of this program.
@@ -195,9 +235,10 @@ enum Check {
     /// is not checked until the step after has run, and a refusal names whichever of the two rewrote it. For a
     /// step whose bodies the step after it nearly always rewrites as well, where a run of the verifier of its own
     /// was the larger part of what the step cost. Before a step that checks itself the body is checked at once.
+    /// The two steps are undone together when the check refuses.
     WithStepAfter,
     /// The step itself: Cranelift's mid-end, which runs the verifier between its own passes when the unit's flags
-    /// ask for it.
+    /// ask for it. Such a step is not optional: it has no budget, and its failure refuses the function.
     Own,
 }
 
@@ -230,8 +271,9 @@ const STEPS: &[Step] = &[
     Step { switch: Switch::Hoist, run: hoist, check: Check::Verified },
 ];
 
-/// Takes a body through every step the unit left on. The error is the reason of a refusal: the step that failed,
-/// or the step that left a body Cranelift's verifier refuses, with the verifier's findings.
+/// Takes a body through every step the unit left on. The error is the reason of a refusal: the mid-end failed,
+/// or the unit turned the guard off and a step failed or left a body Cranelift's verifier refuses, which the
+/// reason then names with the verifier's findings.
 pub(super) fn run(unit: &Unit<'_>, body: &mut Body) -> Result<(), String> {
     run_steps(STEPS, unit, body)
 }
@@ -247,54 +289,116 @@ pub(super) fn after_take_in(unit: &Unit<'_>, body: &mut Body) -> Result<(), Stri
     run_steps(&STEPS[1..], unit, body)
 }
 
+/// The largest body the unit's optional steps run on.
+fn budget(switches: Switches) -> Budget {
+    Budget {
+        instructions: switches.limit(Limit::GuardInstructions),
+        blocks: switches.limit(Limit::GuardBlocks),
+        stack_slots: switches.limit(Limit::GuardStackSlots),
+    }
+}
+
+/// Whether a run through the steps got to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    Finished,
+    /// The guard put the body back to what it was before the first step, and withholds the steps to blame.
+    WentBack,
+}
+
+/// Takes the body through `steps`, and again from the first each time the guard undoes one: the guard then
+/// withholds at least one step more, so the last run through is of the steps the body takes without a fault.
 fn run_steps(steps: &[Step], unit: &Unit<'_>, body: &mut Body) -> Result<(), String> {
+    let mid_end_before = body.mid_end;
+    while let Attempt::WentBack = attempt(steps, unit, body)? {
+        body.restructured();
+        body.mid_end = mid_end_before;
+    }
+    // Nothing is left to undo, and a body may wait long for its next step: it does not keep a copy meanwhile.
+    let guard = std::mem::take(&mut body.guard);
+    body.fallbacks.extend(guard.into_fallbacks());
+    Ok(())
+}
+
+fn attempt(steps: &[Step], unit: &Unit<'_>, body: &mut Body) -> Result<Attempt, String> {
     let verifies = unit.switches.on(Switch::Verify);
     let verifies_each = verifies && unit.switches.on(Switch::VerifyEach);
-    let mut unverified = Vec::new();
+    let guards = unit.switches.on(Switch::Guard);
+    let budget = budget(unit.switches);
 
     let mut running = steps.iter().filter(|step| unit.switches.on(step.switch)).peekable();
     while let Some(step) = running.next() {
         let name = step.switch.name();
-        let change = (step.run)(unit, body).map_err(|reason| format!("{name}: {reason}"))?;
+        let optional = step.check != Check::Own;
+        let change = match guards && optional {
+            true => match run_guarded(step, unit, body, &budget) {
+                Some(change) => change,
+                None => return Ok(Attempt::WentBack),
+            },
+            false => (step.run)(unit, body).map_err(|reason| format!("{name}: {reason}"))?,
+        };
 
         if change == Change::Restructured {
             body.restructured();
         }
         let rewrote = change != Change::Nothing;
-        let verified_here = step.check != Check::Own;
-        if rewrote && verified_here {
+        if rewrote && optional {
             body.mid_end = MidEnd::Behind;
-            unverified.push(name);
+            if verifies {
+                body.guard.rewrote(name);
+            }
         }
 
         let next_is_checked = running.peek().is_some_and(|next| next.check != Check::Own);
         let waits_for_next = step.check == Check::WithStepAfter && next_is_checked;
         let verifies_now = verifies_each && !waits_for_next;
-        if verifies_now {
-            verify(unit, body, &mut unverified)?;
+        if verifies_now && check(unit, body)? == Attempt::WentBack {
+            return Ok(Attempt::WentBack);
         }
     }
     if verifies {
-        verify(unit, body, &mut unverified)?;
+        return check(unit, body);
     }
-    Ok(())
+    Ok(Attempt::Finished)
 }
 
-/// Runs Cranelift's verifier on the body when a step named in `unverified` rewrote it since the last run, and
-/// empties the list. The refusal names those steps.
-fn verify(unit: &Unit<'_>, body: &Body, unverified: &mut Vec<&'static str>) -> Result<(), String> {
-    if unverified.is_empty() {
-        return Ok(());
+/// Runs one optional step through the guard, which leaves a step it withholds, or a step on a body over the
+/// budget, having changed nothing. `None` when the step failed: the body went back.
+fn run_guarded(step: &Step, unit: &Unit<'_>, body: &mut Body, budget: &Budget) -> Option<Change> {
+    let name = step.switch.name();
+    if !body.guard.admit(name, budget, &body.context.func) {
+        return Some(Change::Nothing);
     }
-    let verdict = cranelift_codegen::verify_function(&body.context.func, unit.isa)
-        .map_err(|errors| format!("{} left an invalid function: {errors}", unverified.join(", ")));
-    unverified.clear();
-    verdict
+    body.guarding = true;
+    let ran = (step.run)(unit, body);
+    body.guarding = false;
+    match ran {
+        Ok(change) => Some(change),
+        Err(reason) => {
+            body.guard.failed(name, reason, &mut body.context.func);
+            None
+        }
+    }
+}
+
+/// Checks the body when a step rewrote it since the last check. A body the check refuses went back, unless the
+/// guard held nothing to go back to, which is so in a unit that turned the guard off: the finding is then a
+/// refusal that names the steps.
+fn check(unit: &Unit<'_>, body: &mut Body) -> Result<Attempt, String> {
+    match body.guard.check(&mut body.context.func, unit.isa) {
+        Checked::Sound => Ok(Attempt::Finished),
+        Checked::Undone => Ok(Attempt::WentBack),
+        Checked::Refused(fallback) => Err(fallback.to_string()),
+    }
 }
 
 fn inline(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
     let caller = body.id.as_u32();
-    let inlined = unit.inlinable.inline_into(caller, body.context()).map_err(|error| error.to_string())?;
+    let plan = unit.inlinable.plan(caller, body.function());
+    if matches!(plan, Plan::Nothing) {
+        return Ok(Change::Nothing);
+    }
+    let inlined = unit.inlinable.carry_out(plan, body.context()).map_err(|error| error.to_string())?;
     let change = if inlined {
         Change::Restructured
     } else {
@@ -382,7 +486,7 @@ fn narrow_i128_memory(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 }
 
 fn narrow_i128(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
-    if !narrow_i128::has_i128(body.func()) {
+    if !narrow_i128::has_i128(body.function()) {
         return Ok(Change::Nothing);
     }
     let flow = body.flow();
@@ -395,7 +499,7 @@ fn narrow_i128(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 }
 
 fn bounds_fold(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
-    if !bounds_fold::holds_a_test(body.func()) {
+    if !bounds_fold::holds_a_test(body.function()) {
         return Ok(Change::Nothing);
     }
     let parts = bounds_fold::Parts { implied: unit.switches.on(Switch::BoundsFoldImplied) };
@@ -493,7 +597,7 @@ fn loop_idiom(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 /// and one path of blocks back to it. A body is left before the graph is computed unless some block with
 /// parameters ends in a conditional branch, as for the loop idioms.
 fn counted_fill(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
-    if !loop_idiom::tests_a_parameter(body.func()) {
+    if !loop_idiom::tests_a_parameter(body.function()) {
         return Ok(Change::Nothing);
     }
     let limits = counted_fill::Limits { turns: unit.switches.limit(Limit::CountedFillTurns) };
@@ -537,6 +641,7 @@ fn hoist(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::{Cause, Excess, Measure};
     use clif_to_wasm::AddressType;
     use clif_to_wasm::object_module::frontend_isa;
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
@@ -704,10 +809,11 @@ mod tests {
         panic!("a step ran on a body the verifier refused");
     }
 
-    /// Catches the driver handing a body a pass broke to the next step, or on to the lowering: the fault must be
-    /// a refusal that names the step, raised before anything else sees the body.
+    /// Catches the driver handing a body a pass broke to the next step, or on to the lowering, in a unit that
+    /// turned the guard off: the fault must be a refusal that names the step, raised before anything else sees the
+    /// body.
     #[test]
-    fn a_step_that_leaves_an_invalid_function_is_refused_by_name() {
+    fn a_step_that_leaves_an_invalid_function_is_refused_by_name_without_the_guard() {
         let isa = isa();
         let text = "function u0:0(i32) system_v {
         block0(v0: i32):
@@ -720,8 +826,118 @@ mod tests {
             Step { switch: Switch::LoopIdiom, run: unreachable_step, check: Check::Verified },
         ];
 
-        let refusal = run_steps(&steps, &unit(&*isa, Switches::default()), &mut body).unwrap_err();
+        let refusal = run_steps(&steps, &unit(&*isa, switches(&[Switch::Guard])), &mut body).unwrap_err();
         assert!(refusal.starts_with("promote left an invalid function"), "{refusal}");
+    }
+
+    fn body_that_returns_nothing() -> Body {
+        let text = "function u0:0(i32) system_v {
+        block0(v0: i32):
+            return
+        }";
+        let function = cranelift_reader::parse_functions(text).unwrap().pop().unwrap();
+        Body::new(FuncId::from_u32(0), function)
+    }
+
+    /// A stand-in for a sound pass: a constant nothing uses, before the return.
+    fn add_an_unused_constant(_: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+        let func = body.func();
+        let entry = func.layout.entry_block().unwrap();
+        FuncCursor::new(func).at_last_inst(entry).ins().iconst(types::I32, 7);
+        Ok(Change::Rewrote)
+    }
+
+    fn constants(body: &mut Body) -> usize {
+        let func = body.func();
+        let instructions = func.layout.blocks().flat_map(|block| func.layout.block_insts(block));
+        instructions.filter(|&inst| func.dfg.insts[inst].opcode() == ir::Opcode::Iconst).count()
+    }
+
+    /// Catches the three ways the order could misuse the guard: a fault that still refuses the function, a fault
+    /// that costs the body what a sound step before it wrote, because the steps are not run again once the body
+    /// went back, and a fault that stops the steps after it.
+    #[test]
+    fn a_step_that_leaves_an_invalid_function_is_undone_and_the_steps_around_it_stand() {
+        let isa = isa();
+        let mut body = body_that_returns_nothing();
+        let steps = [
+            Step { switch: Switch::WideCompare, run: add_an_unused_constant, check: Check::Verified },
+            Step { switch: Switch::Promote, run: break_the_return, check: Check::Verified },
+            Step { switch: Switch::LoopIdiom, run: add_an_unused_constant, check: Check::Verified },
+        ];
+
+        run_steps(&steps, &unit(&*isa, Switches::default()), &mut body).unwrap();
+
+        cranelift_codegen::verify_function(body.function(), &*isa).unwrap();
+        assert_eq!(constants(&mut body), 2);
+        let fallbacks = body.take_fallbacks();
+        let [fallback] = fallbacks.as_slice() else {
+            panic!("{fallbacks:?}");
+        };
+        assert_eq!(fallback.passes, ["promote"]);
+        assert!(matches!(fallback.cause, Cause::Invalid { .. }), "{fallback}");
+    }
+
+    fn give_up(unit: &Unit<'_>, body: &mut Body) -> Result<Change, String> {
+        add_an_unused_constant(unit, body)?;
+        Err("no room".to_owned())
+    }
+
+    /// Catches a step's own failure refusing the function under the guard, or leaving what the step had written
+    /// before it gave up.
+    #[test]
+    fn a_step_that_fails_is_undone() {
+        let isa = isa();
+        let mut body = body_that_returns_nothing();
+        let steps = [Step { switch: Switch::Promote, run: give_up, check: Check::Verified }];
+
+        run_steps(&steps, &unit(&*isa, Switches::default()), &mut body).unwrap();
+
+        assert_eq!(constants(&mut body), 0);
+        let cause = Cause::Failed { reason: "no room".to_owned() };
+        assert_eq!(body.take_fallbacks(), [Fallback { passes: vec!["promote"], cause }]);
+    }
+
+    /// Catches a step that shares the check of the step after it being left in the body when that check refuses:
+    /// the fault may be in either, so both go, and the step after them still runs.
+    #[test]
+    fn steps_checked_together_are_undone_together() {
+        let isa = isa();
+        let mut body = body_that_returns_nothing();
+        let steps = [
+            Step { switch: Switch::Thread, run: add_an_unused_constant, check: Check::WithStepAfter },
+            Step { switch: Switch::BoundsFoldEarly, run: break_the_return, check: Check::Verified },
+            Step { switch: Switch::LoopIdiom, run: add_an_unused_constant, check: Check::Verified },
+        ];
+
+        run_steps(&steps, &unit(&*isa, Switches::default()), &mut body).unwrap();
+
+        cranelift_codegen::verify_function(body.function(), &*isa).unwrap();
+        assert_eq!(constants(&mut body), 1);
+        let passes: Vec<_> = body.take_fallbacks().into_iter().map(|fallback| fallback.passes).collect();
+        assert_eq!(passes, [["thread", "bounds_fold_early"]]);
+    }
+
+    /// Catches a budget the unit sets that the order does not read, or reads for the wrong count, and a budget
+    /// kept on the mid-end, which is not optional: its work on the body is what shows it ran.
+    #[test]
+    fn a_body_over_the_units_budget_skips_the_optional_steps_and_keeps_the_mid_end() {
+        let isa = isa();
+        let flags = [("emit.guard_instructions".to_owned(), "1".to_owned())];
+        let one_instruction = super::super::switches::tell(&flags).unwrap().switches;
+        let steps = [
+            Step { switch: Switch::LoopIdiom, run: unreachable_step, check: Check::Verified },
+            Step { switch: Switch::MidEndEarly, run: mid_end, check: Check::Own },
+        ];
+
+        let mut body = body_that_returns_its_parameter();
+        add_zero_to_the_result(&unit(&*isa, one_instruction), &mut body).unwrap();
+        run_steps(&steps, &unit(&*isa, one_instruction), &mut body).unwrap();
+
+        assert_eq!(additions(&mut body), 0);
+        // The body's three instructions, and the return the stand-in replaced.
+        let excess = Excess { measure: Measure::Instructions, count: 4, limit: 1 };
+        assert_eq!(body.take_fallbacks(), [Fallback { passes: vec!["loop_idiom"], cause: Cause::OverBudget(excess) }]);
     }
 
     fn rewrite_nothing(_: &Unit<'_>, _: &mut Body) -> Result<Change, String> {
@@ -745,7 +961,7 @@ mod tests {
             Step { switch: Switch::LoopIdiom, run: rewrite_nothing, check: Check::Verified },
         ];
 
-        let once = unit(&*isa, switches(&[Switch::VerifyEach]));
+        let once = unit(&*isa, switches(&[Switch::VerifyEach, Switch::Guard]));
         let refusal = run_steps(&steps, &once, &mut body).unwrap_err();
         assert!(refusal.starts_with("promote, loop_idiom left an invalid function"), "{refusal}");
     }
@@ -762,7 +978,7 @@ mod tests {
             return
         }";
         let body = || Body::new(FuncId::from_u32(0), cranelift_reader::parse_functions(text).unwrap().pop().unwrap());
-        let unit = unit(&*isa, Switches::default());
+        let unit = unit(&*isa, switches(&[Switch::Guard]));
 
         let shared = [
             Step { switch: Switch::Promote, run: break_the_return, check: Check::WithStepAfter },

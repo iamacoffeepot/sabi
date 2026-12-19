@@ -5,6 +5,7 @@ use super::inline;
 use super::pipeline::{self, Body, Unit};
 use super::switches::Switch;
 use super::symbols::{Declared, Symbols};
+use crate::guard::FunctionFallback;
 use crate::unit_ir::{Function, FunctionEncoding, Linkage, UnitIr};
 use clif_to_wasm::BodySrcLoc;
 use clif_to_wasm::object_module::WasmObjectModule;
@@ -86,6 +87,12 @@ impl TakenIn {
     }
 }
 
+/// Each time the body went without steps, under the function's name.
+fn fallbacks(name: &str, body: &mut Body) -> Vec<FunctionFallback> {
+    let found = body.take_fallbacks().into_iter();
+    found.map(|fallback| FunctionFallback { function: name.to_owned(), fallback }).collect()
+}
+
 /// Takes one prepared function through the inlining step, when `optimisation` runs it.
 pub(super) fn take_in(prepared: Prepared, optimisation: &Optimisation<'_>) -> Result<TakenIn, EmitError> {
     let Prepared { name, id, local, body, .. } = prepared;
@@ -120,12 +127,12 @@ pub(super) fn uncalled(
 /// Compiles one function after the inlining step, through the steps after it as `optimisation` says.
 ///
 /// The module only lowers: its flags have no optimisation level (`settings.rs`), so the mid-end runs where
-/// `pipeline.rs` places it and nowhere else.
+/// `pipeline.rs` places it and nowhere else. What is returned is each time the function went without steps.
 pub(super) fn define(
     module: &mut WasmObjectModule,
     taken_in: TakenIn,
     optimisation: &Optimisation<'_>,
-) -> Result<(), EmitError> {
+) -> Result<Vec<FunctionFallback>, EmitError> {
     let TakenIn { name, mut body, .. } = taken_in;
     let failed = |reason: String| EmitError::Function { symbol: name.clone(), reason };
 
@@ -133,13 +140,18 @@ pub(super) fn define(
         pipeline::after_take_in(unit, &mut body).map_err(failed)?;
     }
     let id = body.id;
-    module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))
+    module.define_function(id, body.context()).map_err(|error| failed(describe(&error)))?;
+    Ok(fallbacks(&name, &mut body))
 }
 
 /// Defines a function [`uncalled`] found as one trap, so that its symbol stays defined for the object's symbol
 /// table and its debug information while none of its body is compiled. Nothing calls it and the linker drops it.
-pub(super) fn define_uncalled(module: &mut WasmObjectModule, taken_in: TakenIn) -> Result<(), EmitError> {
-    let TakenIn { name, body, .. } = taken_in;
+/// What is returned is each time the function went without the inlining step.
+pub(super) fn define_uncalled(
+    module: &mut WasmObjectModule,
+    taken_in: TakenIn,
+) -> Result<Vec<FunctionFallback>, EmitError> {
+    let TakenIn { name, mut body, .. } = taken_in;
     let function = body.function();
     let mut trap = ir::Function::with_name_signature(function.name.clone(), function.signature.clone());
     let entry = trap.dfg.make_block();
@@ -152,7 +164,8 @@ pub(super) fn define_uncalled(module: &mut WasmObjectModule, taken_in: TakenIn) 
     let id = body.id;
     let mut context = Context::for_function(trap);
     let failed = |error| EmitError::Function { symbol: name.clone(), reason: describe(&error) };
-    module.define_function(id, &mut context).map_err(failed)
+    module.define_function(id, &mut context).map_err(failed)?;
+    Ok(fallbacks(&name, &mut body))
 }
 
 /// A run of one function's code, and the unit's source location of the instruction it was lowered from.
