@@ -8,10 +8,11 @@
 //! is read from, where intermediate files go, and which backend lowers the crate.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{env, panic, thread};
 
-use rustc_driver_impl::{Callbacks, Compilation};
+pub use rustc_driver_impl::Compilation;
+use rustc_driver_impl::Callbacks;
 use rustc_errors::FatalErrorMarker;
 use rustc_interface::interface;
 use rustc_middle::ty::TyCtxt;
@@ -187,6 +188,37 @@ fn command_line(arguments: Vec<String>, root: String) -> Vec<String> {
     line
 }
 
+/// Callback invoked inside `Callbacks::after_analysis` after rustc analysis completes.
+///
+/// Returning [`Compilation::Stop`] halts code generation cleanly (for example, after an analysis pass emits hard
+/// compiler diagnostics).
+pub type AfterAnalysisHook = for<'tcx> fn(TyCtxt<'tcx>) -> Compilation;
+
+static AFTER_ANALYSIS_HOOKS: Mutex<Vec<AfterAnalysisHook>> = Mutex::new(Vec::new());
+
+/// Registers an `after_analysis` callback to run in registration order before code generation.
+///
+/// Downstream driver binaries can compose custom `TyCtxt` passes into one `analyse.wasm` without forking
+/// `sabi-analyse-driver`.
+pub fn register_after_analysis_hook(hook: AfterAnalysisHook) {
+    if let Ok(mut hooks) = AFTER_ANALYSIS_HOOKS.lock() {
+        hooks.push(hook);
+    }
+}
+
+fn run_after_analysis_hooks<'tcx>(tcx: TyCtxt<'tcx>) -> Compilation {
+    let hooks = match AFTER_ANALYSIS_HOOKS.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return Compilation::Continue,
+    };
+    for hook in hooks {
+        if hook(tcx) == Compilation::Stop {
+            return Compilation::Stop;
+        }
+    }
+    Compilation::Continue
+}
+
 /// What the driver sets on upstream's configuration, handed over when upstream asks for it.
 struct Settings {
     ice_file: IceFileOff,
@@ -249,6 +281,9 @@ impl Callbacks for Hooks {
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         self.sink.set_linker_lints(linker_lints::at_crate_root(tcx));
         self.sink.set_metadata_file(tcx.output_filenames(()).path(OutputType::Metadata).as_path().to_path_buf());
+        if run_after_analysis_hooks(tcx) == Compilation::Stop {
+            return Compilation::Stop;
+        }
         self.pauses.answer(Pause::AfterAnalysis, tcx)
     }
 }

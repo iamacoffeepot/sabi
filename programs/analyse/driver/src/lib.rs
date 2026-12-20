@@ -54,6 +54,6 @@ mod relocate;
 pub mod request;
 pub mod source;
 
-pub use compile::{Outcome, Status, compile};
+pub use compile::{AfterAnalysisHook, Compilation, Outcome, Status, compile, register_after_analysis_hook};
 pub use request::Request;
 pub use source::SourceTree;
