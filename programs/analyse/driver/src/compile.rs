@@ -63,6 +63,8 @@ pub struct Outcome {
     pub units_by_tasks: Vec<Ref<UnitIr>>,
     /// What the link program needs to know, when the crate compiled.
     pub link: LinkDirectives,
+    /// rustc's own object for the linker (`Compiled.symbols`).
+    pub symbols: Option<Vec<u8>>,
     /// The crate types rustc resolved, in its order and its words, when the crate compiled.
     pub crate_types: Vec<String>,
     /// The Rust crates rustc hands the linker, in its order, each as the position of its library in the request's
@@ -161,6 +163,7 @@ impl Underway {
             units: if compiled { collected.units } else { Vec::new() },
             units_by_tasks: if compiled { collected.units_by_tasks } else { Vec::new() },
             link: if compiled { collected.link } else { LinkDirectives::default() },
+            symbols: collected.symbols.filter(|_| compiled),
             crate_types: if compiled { collected.crate_types } else { Vec::new() },
             linked_libraries,
             metadata_file: collected.metadata_file,

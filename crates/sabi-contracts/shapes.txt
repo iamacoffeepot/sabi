@@ -34,5 +34,7 @@ sabi.analyse.task.optimise_group.v1 35e903f46003db1e OptimiseGroupTask{group:u64
 # the contracts, and a run given one faults (`InputKind`).
 # library_set.v2: a library may have its metadata and no code (`LibraryCode::Metadata`), a crate checked with
 # `--emit=metadata`; analyse.input.v2 refers to it.
+sabi.analyse.result.v2 1c147e1962ef67db AnalyseResult{diagnostics:ref(sabi.diagnostics.v1),outcome:AnalyseOutcome[Failed=0{},Compiled=1{metadata:ref(sabi.crate_metadata.v1),units:seq(ref(sabi.unit_ir.v1)),link:LinkDirectives{exported_symbols:seq(string),link_args:seq(string),native_libraries:seq(NamedNativeLibrary{name:string,kind:option(string),modifiers:seq(string),}),linker_lints:seq(LinkerLint{name:string,level:LintLevel[Allow=0,Expect=1,Warn=2,ForceWarn=3,Deny=4,Forbid=5,],notes:seq(string),}),},crate_types:seq(string),linked_libraries:seq(u32),symbols:option(ref(sabi.object.v1)),},Stopped=2{},],standard_output:ref(sabi.blob.v1),standard_error:ref(sabi.blob.v1),outputs:seq(OutputFile{name:string,bytes:ref(sabi.blob.v1),}),}
 superseded sabi.library_set.v1 sabi.library_set.v2
 superseded sabi.analyse.input.v1 sabi.analyse.input.v2
+superseded sabi.analyse.result.v1 sabi.analyse.result.v2

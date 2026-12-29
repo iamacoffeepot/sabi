@@ -243,6 +243,8 @@ struct Compiled {
     directives: LinkDirectives,
     /// The libraries rustc links the crate with, as indexes into the input's set, in link order.
     linked_libraries: Vec<u32>,
+    /// The object that names what the link must take from the libraries, linked before the crate's own.
+    symbols: Option<Ref<Object>>,
     /// The object of each unit emit lowered, by the unit's digest.
     objects: BTreeMap<Digest, Ref<Object>>,
     /// What emit refused, in the order the results arrived.
@@ -516,7 +518,7 @@ impl<'a> Reactor<'a> {
         match result.outcome {
             AnalyseOutcome::Failed {} => self.stage = Stage::Done(Finished::AnalyseFailed),
             AnalyseOutcome::Stopped {} => self.stage = Stage::Done(Finished::Stopped),
-            AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries } => {
+            AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries, symbols } => {
                 let end = match request::crate_end(&crate_types, &emit) {
                     CrateEnd::Analysis => {
                         self.stage = Stage::Done(Finished::Analysed { units: units.len() });
@@ -546,6 +548,7 @@ impl<'a> Reactor<'a> {
                     units,
                     directives: link,
                     linked_libraries,
+                    symbols,
                     objects: BTreeMap::new(),
                     refusals: Vec::new(),
                     answered: 0,
@@ -643,6 +646,7 @@ impl<'a> Reactor<'a> {
             .map_err(|unlinkable| store_error(format!("analyse links {unlinkable}")))?;
         let libraries = self.store.put_kind(&linked).map_err(store_error)?;
 
+        objects.splice(0..0, compiled.symbols);
         let named = self.natives.for_link(&compiled.directives.native_libraries);
         let link_input = LinkInput {
             output,

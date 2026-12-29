@@ -20,6 +20,7 @@ pub fn outcome(refused: &Refused) -> Outcome {
         units: Vec::new(),
         units_by_tasks: Vec::new(),
         link: LinkDirectives::default(),
+        symbols: None,
         crate_types: Vec::new(),
         linked_libraries: Vec::new(),
         metadata_file: None,

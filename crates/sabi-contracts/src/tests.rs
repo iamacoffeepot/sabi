@@ -35,7 +35,7 @@ fn tags_are_the_bytes_the_contract_prints() {
     assert_eq!(hex(&SourceTree::TAG.bytes()), "c71ba67682f19c8b");
     assert_eq!(hex(&UnitIr::TAG.bytes()), "992004d57bd20f8e");
     assert_eq!(hex(&Module::TAG.bytes()), "f9482485d1f7ec44");
-    assert_eq!(hex(&AnalyseResult::TAG.bytes()), "35197e1962f267db");
+    assert_eq!(hex(&AnalyseResult::TAG.bytes()), "1c147e1962ef67db");
 }
 
 #[test]
@@ -63,6 +63,7 @@ fn an_analyse_result_has_the_bytes_the_contract_states() {
             },
             crate_types: vec!["cdylib".to_string()],
             linked_libraries: vec![2, 0],
+            symbols: Some(Ref::new(digest_of_byte(0xf4))),
         },
         standard_output: Ref::new(digest_of_byte(0x01)),
         standard_error: Ref::new(digest_of_byte(0x02)),
@@ -101,13 +102,17 @@ fn an_analyse_result_has_the_bytes_the_contract_states() {
     expected.extend_from_slice(&1_u32.to_le_bytes());
     expected.extend_from_slice(&2_u32.to_le_bytes());
     expected.extend_from_slice(b"{}");
-    // The resolved crate types and then the linked libraries end `Compiled`.
+    // The resolved crate types and then the linked libraries.
     expected.extend_from_slice(&1_u32.to_le_bytes());
     expected.extend_from_slice(&6_u32.to_le_bytes());
     expected.extend_from_slice(b"cdylib");
     expected.extend_from_slice(&2_u32.to_le_bytes());
     expected.extend_from_slice(&2_u32.to_le_bytes());
     expected.extend_from_slice(&0_u32.to_le_bytes());
+    // The object that names symbols, present, ends `Compiled`.
+    expected.push(1);
+    expected.extend_from_slice(&Object::TAG.bytes());
+    expected.extend_from_slice(&[0xf4; 32]);
     // The two printed texts and then the output files end the result.
     expected.extend_from_slice(&Blob::TAG.bytes());
     expected.extend_from_slice(&[0x01; 32]);
@@ -159,6 +164,7 @@ fn an_analyse_result_has_the_bytes_the_contract_states() {
             link: link.clone(),
             crate_types: crate_types.iter().map(ToString::to_string).collect(),
             linked_libraries: linked_libraries.to_vec(),
+            symbols: None,
         },
         ..stopped.clone()
     };

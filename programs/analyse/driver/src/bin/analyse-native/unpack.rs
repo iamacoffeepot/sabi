@@ -96,7 +96,7 @@ pub fn unpack(flags: &Flags) -> Result<(), Failure> {
     let (status, unit_count) = match result.outcome {
         AnalyseOutcome::Failed {} => ("errors", 0),
         AnalyseOutcome::Stopped {} => ("stopped", 0),
-        AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries } => {
+        AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries, .. } => {
             let CrateMetadata(metadata) = staged(&run, metadata)?;
             if !metadata.is_empty() {
                 fs::write(out.join("crate.rmeta"), metadata)?;
