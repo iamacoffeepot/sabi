@@ -15,10 +15,12 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 
 pub mod aliases;
 pub mod assembly;
 pub mod backend;
+pub mod exports;
 pub mod facts;
 pub mod locations;
 pub mod module;
