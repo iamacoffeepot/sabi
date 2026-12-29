@@ -1,0 +1,60 @@
+# 0009-linked-symbol-object: the object that names the symbols a link must take is made apart from where it is written.
+diff --git a/compiler/rustc_codegen_ssa/src/back/link.rs b/compiler/rustc_codegen_ssa/src/back/link.rs
+index a9c9df9..fad186e 100644
+--- a/compiler/rustc_codegen_ssa/src/back/link.rs
++++ b/compiler/rustc_codegen_ssa/src/back/link.rs
+@@ -2498,24 +2498,22 @@ fn add_post_link_args(cmd: &mut dyn Linker, sess: &Session, flavor: LinkerFlavor
+ /// like `rust_begin_unwind` but libstd ends up defining it. To get this
+ /// circular dependence to work correctly we declare some of these things
+ /// in this synthetic object.
+-fn add_linked_symbol_object(
+-    cmd: &mut dyn Linker,
++pub fn linked_symbol_object(
+     sess: &Session,
+-    tmpdir: &Path,
+     crate_type: CrateType,
+     linked_symbols: &[(String, SymbolExportKind)],
+     exported_symbols: &[SymbolExport],
+-) {
++) -> Option<Vec<u8>> {
+     let should_export_symbols = sess.target.is_like_msvc
+         && !exported_symbols.is_empty()
+         && (crate_type != CrateType::Executable
+             || sess.opts.unstable_opts.export_executable_symbols);
+     if linked_symbols.is_empty() && !should_export_symbols {
+-        return;
++        return None;
+     }
+ 
+     let Some(mut file) = super::metadata::create_object_file(sess) else {
+-        return;
++        return None;
+     };
+ 
+     if file.format() == object::BinaryFormat::Coff {
+@@ -2636,8 +2634,24 @@ fn add_linked_symbol_object(
+         file.append_section_data(section, drectve.as_bytes(), 1);
+     }
+ 
++    Some(file.write().unwrap())
++}
++
++fn add_linked_symbol_object(
++    cmd: &mut dyn Linker,
++    sess: &Session,
++    tmpdir: &Path,
++    crate_type: CrateType,
++    linked_symbols: &[(String, SymbolExportKind)],
++    exported_symbols: &[SymbolExport],
++) {
++    let Some(object) =
++        linked_symbol_object(sess, crate_type, linked_symbols, exported_symbols)
++    else {
++        return;
++    };
+     let path = tmpdir.join("symbols.o");
+-    let result = std::fs::write(&path, file.write().unwrap());
++    let result = std::fs::write(&path, object);
+     if let Err(error) = result {
+         sess.dcx().emit_fatal(diagnostics::FailedToWrite { path, error });
+     }

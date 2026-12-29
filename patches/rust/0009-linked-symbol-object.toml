@@ -1,0 +1,4 @@
+upstream = "rust@1.100.1:compiler/rustc_codegen_ssa/src/back/link.rs:2472-2645"
+hole = "Upstream hands the linker one object of its own, `symbols.o` (`add_linked_symbol_object`): it holds no code and names, as undefined, the symbols the link must take from the libraries though nothing calls them, `#[used]` and `#[no_mangle]` items among them. It makes the object and writes it into the linker's directory in one function, which is reached only on the way to starting a linker, and this compiler starts none: the object was never made, and a start-up hook in a library was left out of the program without a word. The patch cuts the function in two, with upstream's statements unchanged: `linked_symbol_object` makes the object's bytes, and `add_linked_symbol_object` calls it and writes them. Our driver calls the first and hands the bytes to the pipeline (`Compiled.symbols`)."
+filled_by = "programs/analyse/driver/src/backend.rs"
+upstream_candidate = false

@@ -2,7 +2,7 @@
 
 use super::{ascends, require};
 use crate::artifact::plain_kind;
-use crate::kinds::leaf::{Blob, CrateMetadata};
+use crate::kinds::leaf::{Blob, CrateMetadata, Object};
 use crate::kinds::library::LibrarySet;
 use crate::kinds::options::{LintLevel, Options};
 use crate::kinds::source::{Diagnostics, SourceTree, is_tree_path};
@@ -90,6 +90,7 @@ impl LinkDirectives {
 
 plain_enum! {
     /// How a compilation ended.
+    #[allow(clippy::large_enum_variant, reason = "one value a run, and nearly always the large one")]
     pub enum AnalyseOutcome {
         /// An error stopped it. The diagnostics say which.
         Failed = 0 {},
@@ -109,6 +110,10 @@ plain_enum! {
             /// does not link are not): each an index into `libraries` of the `LibrarySet` the crate was analysed
             /// against, none twice. Empty for a crate that is not linked.
             linked_libraries: Vec<u32>,
+            /// For a crate that is linked, an object with no code that names the symbols the link must take from the
+            /// libraries though nothing calls them, a `#[used]` start-up hook among them. It is linked before the
+            /// crate's own objects. None when there is nothing to name, or the target's linker is told another way.
+            symbols: Option<Ref<Object>>,
         },
         /// The compiler ended without an error and without producing a crate, because an option asked it to stop
         /// before then (`--version`, `--help`, `--explain`, most of `--print`, `-Z unpretty`, `-Z no-analysis`): the
@@ -174,4 +179,4 @@ impl AnalyseResult {
     }
 }
 
-plain_kind!(AnalyseResult, "sabi.analyse.result.v1", AnalyseResult::check);
+plain_kind!(AnalyseResult, "sabi.analyse.result.v2", AnalyseResult::check);

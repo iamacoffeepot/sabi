@@ -458,13 +458,14 @@ fn pack_link_inner(input: &[u8]) -> Result<Vec<u8>, String> {
     }
 
     let analyse: AnalyseResult = unframe(analyse_bytes).map_err(|error| format!("unframe AnalyseResult: {error}"))?;
-    let AnalyseOutcome::Compiled { link, linked_libraries, .. } = analyse.outcome else {
+    let AnalyseOutcome::Compiled { link, linked_libraries, symbols, .. } = analyse.outcome else {
         return Err("cannot link an uncompiled AnalyseResult".to_owned());
     };
     let library_set: LibrarySet = unframe(library_set_bytes).map_err(|error| format!("unframe LibrarySet: {error}"))?;
     let link_libraries = LinkLibraries::of(&library_set, &linked_libraries)
         .map_err(|index| format!("linked library index {index} out of bounds"))?;
     let (libs_ref, libs_framed) = frame_artifact(&link_libraries)?;
+    objects.splice(0..0, symbols);
 
     let link_input = LinkInput {
         output: LinkOutput::Component,

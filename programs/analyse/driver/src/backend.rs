@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use sabi_contracts::{LinkerLint, NamedNativeLibrary, Ref, UnitIr};
+use rustc_codegen_ssa::back::link::linked_symbol_object;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use rustc_metadata::EncodedMetadata;
@@ -46,6 +47,8 @@ pub struct Collected {
     /// otherwise, and `units` then holds them.
     pub units_by_tasks: Vec<Ref<UnitIr>>,
     pub link: LinkDirectives,
+    /// rustc's own object for the linker, when the crate is linked and has one (`Compiled.symbols`).
+    pub symbols: Option<Vec<u8>>,
     /// The crate types rustc resolved for the crate, in its order and its words (`rlib`, `bin`, `proc-macro`).
     pub crate_types: Vec<String>,
     /// The file of each Rust crate rustc would hand the linker, in its order (`crate::linked_crates`).
@@ -148,6 +151,11 @@ impl Sink {
         collected.link.native_libraries = named.libraries;
         collected.crate_types = crate_info.crate_types.iter().map(ToString::to_string).collect();
         collected.linked_crate_files = crate::linked_crates::files(sess, crate_info);
+        // Upstream makes it as it writes the linker's command (`linker_with_args`). The symbols exported are for MSVC.
+        collected.symbols = crate_info
+            .linked_symbols
+            .iter()
+            .find_map(|(crate_type, symbols)| linked_symbol_object(sess, *crate_type, symbols, &[]));
         collected.linked = true;
     }
 

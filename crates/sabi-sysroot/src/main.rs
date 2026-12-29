@@ -344,9 +344,12 @@ fn link(store: &Store, flags: &Flags<'_>) -> Result<String, String> {
         Some("command") => LinkOutput::Command,
         Some(other) => return Err(format!("--output is component or command, not `{other}`")),
     };
+    let symbols = analysed.symbols.iter().map(|object| store.put_kind(object).map_err(store_error));
+    let mut objects = symbols.collect::<Result<Vec<_>, _>>()?;
+    objects.extend(tally.objects);
     let input = LinkInput {
         output,
-        objects: tally.objects,
+        objects,
         libraries,
         directives: analysed.link,
         options: store.put_kind(&analysed.options).map_err(store_error)?,

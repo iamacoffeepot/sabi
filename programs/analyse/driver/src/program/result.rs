@@ -1,6 +1,6 @@
 //! Stages what a compilation produced and writes the result artifact.
 
-use sabi_contracts::{AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Diagnostics, LinkDirectives, OutputFile};
+use sabi_contracts::{AnalyseOutcome, AnalyseResult, Blob, CrateMetadata, Diagnostics, LinkDirectives, Object, OutputFile};
 use sabi_program::Run;
 
 use crate::compile::{Outcome, Status};
@@ -37,7 +37,8 @@ pub fn write(run: &Run, outcome: Outcome, texts: Texts, written: Vec<Written>) -
             };
             let crate_types = outcome.crate_types;
             let linked_libraries = outcome.linked_libraries;
-            AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries }
+            let symbols = outcome.symbols.map(|object| run.stage(&Object(object))).transpose()?;
+            AnalyseOutcome::Compiled { metadata, units, link, crate_types, linked_libraries, symbols }
         }
     };
 

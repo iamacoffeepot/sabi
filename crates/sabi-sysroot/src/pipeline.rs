@@ -18,6 +18,8 @@ pub struct Analysed {
     pub link: LinkDirectives,
     /// The libraries rustc links the crate with, as indexes into the set it was analysed against, in link order.
     pub linked_libraries: Vec<u32>,
+    /// The object that names what the link must take from the libraries.
+    pub symbols: Option<Object>,
     pub options: Options,
 }
 
@@ -25,7 +27,7 @@ pub struct Analysed {
 /// nothing to emit.
 pub fn analysed(run: &Path) -> Result<Analysed, String> {
     let result: AnalyseResult = decoded(&run.join("out/result"))?;
-    let AnalyseOutcome::Compiled { metadata, units, link, linked_libraries, .. } = result.outcome else {
+    let AnalyseOutcome::Compiled { metadata, units, link, linked_libraries, symbols, .. } = result.outcome else {
         return Err(format!("{}: the crate did not compile", run.display()));
     };
 
@@ -38,6 +40,7 @@ pub fn analysed(run: &Path) -> Result<Analysed, String> {
         units,
         link,
         linked_libraries,
+        symbols: symbols.map(|object| decoded(&staged(object.digest()))).transpose()?,
         options: decoded(&run.join("store").join(&options_name[..2]).join(&options_name))?,
     })
 }
