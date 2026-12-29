@@ -44,6 +44,7 @@ rustc_metadata = { path = "../../../factory/rust/compiler/rustc_metadata" }
 rustc_middle = { path = "../../../factory/rust/compiler/rustc_middle" }
 rustc_session = { path = "../../../factory/rust/compiler/rustc_session" }
 rustc_span = { path = "../../../factory/rust/compiler/rustc_span" }
+rustc_structures = { path = "../../../factory/rust/compiler/rustc_structures" }
 
 [dev-dependencies]
 # Tests parse the units' text back with Cranelift's own reader and build small functions.

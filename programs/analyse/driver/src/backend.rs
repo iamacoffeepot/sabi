@@ -128,15 +128,9 @@ impl Sink {
     /// Upstream turns each exported symbol into an `--export` argument for the linker process
     /// (`WasmLd::export_symbols`); here the names leave as data for the link program.
     pub fn set_link(&self, sess: &Session, crate_info: &CrateInfo) {
-        let mut exported_symbols: Vec<String> = crate_info
-            .crate_types
-            .iter()
-            .filter_map(|crate_type| crate_info.exported_symbols.get(crate_type))
-            .flatten()
-            .map(|symbol| symbol.name.clone())
-            .collect();
-        exported_symbols.sort();
-        exported_symbols.dedup();
+        let exports_of = |crate_type| Some((crate_type, crate_info.exported_symbols.get(&crate_type)?.as_slice()));
+        let exported_symbols =
+            sabi_analyse_lower::exports::of_linked_types(crate_info.crate_types.iter().copied().filter_map(exports_of));
 
         let named = crate::native_libraries::named(sess, crate_info);
         let mut link_args = named.link_args;
